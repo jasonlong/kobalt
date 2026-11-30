@@ -2,6 +2,7 @@
 #include "profile_database.h"
 #include "bookmark_store.h"
 #include "support/diagnostics.h"
+#include "support/qt_compat.h"
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -67,7 +68,7 @@ ReadingHistory::ReadingHistory(QString directory, QString identity, QByteArray f
 
 ReadingHistory::~ReadingHistory() = default;
 
-void ReadingHistory::start(qint64 activeMilliseconds, const QString &position)
+void ReadingHistory::start(qint64 activeMilliseconds, const QString &position, double fraction)
 {
     if (!pending.isEmpty() && pending.last().status == "active") {
         if (paused)
@@ -86,12 +87,14 @@ void ReadingHistory::start(qint64 activeMilliseconds, const QString &position)
                      now,
                      now,
                      0,
-                     {} });
+                     { },
+                     fraction,
+                     fraction });
     dirty = true;
     ++generation;
 }
 
-void ReadingHistory::update(qint64 activeMilliseconds, const QString &position)
+void ReadingHistory::update(qint64 activeMilliseconds, const QString &position, double fraction)
 {
     if (paused || pending.isEmpty() || pending.last().status != "active")
         return;
@@ -102,13 +105,15 @@ void ReadingHistory::update(qint64 activeMilliseconds, const QString &position)
                  activeMilliseconds >= baseline ? activeMilliseconds - baseline : 0);
     interval.observed = qMax(interval.observed, utc());
     interval.endPosition = bounded(position);
+    if (std::isfinite(fraction) && fraction >= 0 && fraction <= 1)
+        interval.endFraction = fraction;
     dirty = true;
     ++generation;
 }
 
-void ReadingHistory::stop(qint64 activeMilliseconds, const QString &position)
+void ReadingHistory::stop(qint64 activeMilliseconds, const QString &position, double fraction)
 {
-    update(activeMilliseconds, position);
+    update(activeMilliseconds, position, fraction);
     paused = false;
     if (!pending.isEmpty() && pending.last().status == "active") {
         pending.last().status = "completed";
@@ -117,11 +122,11 @@ void ReadingHistory::stop(qint64 activeMilliseconds, const QString &position)
     }
 }
 
-void ReadingHistory::pause(qint64 activeMilliseconds, const QString &position)
+void ReadingHistory::pause(qint64 activeMilliseconds, const QString &position, double fraction)
 {
     if (paused || pending.isEmpty() || pending.last().status != "active")
         return;
-    update(activeMilliseconds, position);
+    update(activeMilliseconds, position, fraction);
     paused = true;
 }
 
@@ -261,6 +266,36 @@ ReadingHistory::Snapshot ReadingHistory::snapshot()
                 update.addBindValue(utf8(interval.status));
                 if (!update.exec() || update.numRowsAffected() != 1)
                     return false;
+                if (std::isfinite(interval.startFraction) && std::isfinite(interval.endFraction)
+                    && interval.startFraction >= 0 && interval.startFraction <= 1
+                    && interval.endFraction >= 0 && interval.endFraction <= 1) {
+                    const auto name = QStringLiteral("reading-percent:") + interval.id;
+                    QSqlQuery read(db);
+                    read.prepare("SELECT format,payload FROM profile_state WHERE name=?");
+                    read.addBindValue(name);
+                    if (!read.exec())
+                        return false;
+                    QJsonObject progress;
+                    bool supported = true;
+                    if (read.next()) {
+                        const auto bytes = read.value(1).toByteArray();
+                        const auto document = bytes.size() <= 16384 ? QJsonDocument::fromJson(bytes)
+                                                                    : QJsonDocument();
+                        supported = read.value(0).toInt() == 1 && document.isObject();
+                        progress = document.object();
+                    }
+                    if (supported) {
+                        progress["start"] = interval.startFraction;
+                        progress["end"] = interval.endFraction;
+                        QSqlQuery write(db);
+                        write.prepare(
+                                "INSERT OR REPLACE INTO profile_state(name,format,revision,payload) VALUES(?,1,0,CAST(? AS TEXT))");
+                        write.addBindValue(name);
+                        write.addBindValue(QJsonDocument(progress).toJson(QJsonDocument::Compact));
+                        if (!write.exec())
+                            return false;
+                    }
+                }
                 for (auto day = interval.hours.cbegin(); day != interval.hours.cend(); ++day) {
                     QJsonObject hours;
                     for (auto hour = day.value().cbegin(); hour != day.value().cend(); ++hour)

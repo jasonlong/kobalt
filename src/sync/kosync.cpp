@@ -1,4 +1,5 @@
 #include "kosync.h"
+#include "readwise.h"
 #include "support/main_thread.h"
 #include "support/qt_compat.h"
 #include <fcntl.h>
@@ -7,6 +8,8 @@
 #include "storage/record_writer.h"
 #include "support/strings.h"
 #include <QCryptographicHash>
+#include <QCoreApplication>
+#include <QBuffer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -281,6 +284,8 @@ bool basicSystem(const QString &system)
 
 int accountSchema(const QByteArray &key)
 {
+    if (key.startsWith("Token "))
+        return storage::readwiseSyncAccountSchema;
     return key.startsWith("Basic ") ? storage::basicSyncAccountSchema : 1;
 }
 
@@ -304,13 +309,16 @@ bool validAccount(const QJsonObject &object, const QUrl &url, const QByteArray &
         || (!key.isEmpty()
             && (!(key.startsWith("Basic ")
                           ? validBasicKey(url, object.value("username").toString(), key)
+                          : key.startsWith("Token ")
+                          ? readwise::isServer(url) && readwise::validToken(key.mid(6))
                           : hexDigest(key))
                 || url.isEmpty() || object.value("username").toString().trimmed().isEmpty()))
         || object.value("device_id").toString().isEmpty() || !object.value("automatic").isBool()
         || (object.contains("device_name")
             && (!object.value("device_name").isString()
                 || !validDeviceName(object.value("device_name").toString())))
-        || !validMatching(object))
+        || !validMatching(object)
+        || (object.contains("readwise_books") && !object.value("readwise_books").isObject()))
         return false;
     return true;
 }
@@ -318,6 +326,8 @@ bool validAccount(const QJsonObject &object, const QUrl &url, const QByteArray &
 
 QString Client::serverSystemLabel() const
 {
+    if (readwise())
+        return QStringLiteral("Readwise Books / Reader");
     const auto label =
             systemLabel(officialServer(server_) ? QStringLiteral("koreader") : serverSystem_);
     return label.isEmpty() && signedIn() ? strings::get("kosync.system_compatible") : label;
@@ -404,6 +414,9 @@ QDateTime Client::lastSync() const
 
 QJsonObject Client::deferredAccount() const
 {
+    // Android's deferred worker only implements KOSync authentication and positions.
+    if (readwise())
+        return { };
     // Informational last_sync writes do not revoke queued progress. Account
     // identity and policy edits do. Never copy the authentication key to jobs.
     const auto account = qt::object(
@@ -465,6 +478,7 @@ Client::Client(QString accountPath, QObject *parent, QNetworkAccessManager *netw
     filenameMatching_ = object.value("match_method").toString() == "filename";
     // Optional, and off when missing or invalid. It does not block writes.
     sendMetadata_ = object.value("send_metadata").toBool(false);
+    readwiseBooks_ = object.value("readwise_books").toObject();
     // The schedule fields are optional. Invalid values use the defaults and
     // do not block writes, because they only tune background syncs.
     const auto minutes = object.value("sync_interval_minutes");
@@ -496,6 +510,9 @@ Client::~Client()
 
 void Client::cancel()
 {
+    ++readwiseEpoch_;
+    readwiseLinkPending_ = false;
+    readwiseSessionPending_ = false;
     if (busy())
         networkUse().activity.start();
     if (lookup_)
@@ -563,6 +580,7 @@ struct Account
     QDateTime lastSync;
     Schedule schedule;
     QString system;
+    QJsonObject readwiseBooks;
 };
 
 // Runs on the writer thread. Fields the client does not know are kept.
@@ -580,6 +598,17 @@ bool writeAccount(const QString &path, const Account &account)
     object["server"] = account.server.toString();
     object["username"] = account.username;
     object["key"] = QString::fromLatin1(account.key);
+    if (account.key.startsWith("Token ")) {
+        // Schedule/name edits can originate from a client opened before a
+        // newer acknowledgement. Preserve disk baselines for unchanged links.
+        auto books = previous.object.value("key").toString().toLatin1() == account.key
+                ? previous.object.value("readwise_books").toObject()
+                : QJsonObject();
+        for (auto it = account.readwiseBooks.begin(); it != account.readwiseBooks.end(); ++it)
+            if (books.value(it.key()).toObject().value("id") != it.value().toObject().value("id"))
+                books[it.key()] = it.value();
+        object["readwise_books"] = books;
+    }
     if (account.system.isEmpty())
         object.remove("server_system");
     else
@@ -604,7 +633,8 @@ bool writeAccount(const QString &path, const Account &account)
         object["last_sync"] = account.lastSync.toUTC().toString(Qt::ISODate);
     else
         object.remove("last_sync");
-    return writeAccountFile(path, QJsonDocument(object).toJson(QJsonDocument::Compact));
+    const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    return bytes.size() <= storage::maxJsonBytes && writeAccountFile(path, bytes);
 }
 } // namespace
 
@@ -618,10 +648,9 @@ bool Client::save(const QUrl &server, const QString &username, const QByteArray 
     // Known exception: sign-in and account settings wait for their write, so
     // the page can show a storage error and keep the previous values.
     mainthread::AllowBlocking allow("kosync account settings");
-    const Account account{ server,           username,     deviceId_,
-                           deviceName,       key,          automatic,
-                           filenameMatching, sendMetadata, manualExplanation,
-                           lastSync,         schedule,     system };
+    const Account account{ server,    username,         deviceId_,     deviceName,        key,
+                           automatic, filenameMatching, sendMetadata,  manualExplanation, lastSync,
+                           schedule,  system,           readwiseBooks_ };
     if (!accountWriter().writeNow(
                 [path = accountPath_, account] { return writeAccount(path, account); })) {
         storageError_ = message("kosync.storage_error");
@@ -761,6 +790,91 @@ void Client::queueSyncTime()
     });
 }
 
+void Client::rememberReadwise(const QByteArray &document, const QString &position, double fraction)
+{
+    const auto hash = QString::fromLatin1(document);
+    auto mapping = readwiseBooks_.value(hash).toObject();
+    if (mapping.value("id").toString().isEmpty())
+        return;
+    mapping["position"] = position;
+    mapping["fraction"] = fraction;
+    readwiseBooks_[hash] = mapping;
+    const auto id = mapping.value("id").toString();
+    // Queue only this book's acknowledgement. A late write may not restore an
+    // old token, relinked book, schedule or another reader's account.
+    accountWriter().post(
+            [path = accountPath_, key = key_, hash, id, mapping] {
+                const auto read = storage::readJsonFile(path);
+                if (read.status != storage::ReadStatus::Ok)
+                    return false;
+                auto object = read.object;
+                auto books = object.value("readwise_books").toObject();
+                if (object.value("schema").toInt() != storage::readwiseSyncAccountSchema
+                    || object.value("key").toString().toLatin1() != key
+                    || books.value(hash).toObject().value("id").toString() != id)
+                    return false;
+                books[hash] = mapping;
+                object["readwise_books"] = books;
+                const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
+                return bytes.size() <= storage::maxJsonBytes && writeAccountFile(path, bytes);
+            },
+            [](bool saved) {
+                if (!saved)
+                    diagnostic("readwise-position-unsaved", { }, DiagnosticSeverity::Warning);
+            });
+}
+
+void Client::linkReadwiseBook(const QString &id, Done done)
+{
+    if (busy()) {
+        done(message("kosync.busy"));
+        return;
+    }
+    if (!readwise() || !signedIn() || activeDocument_.isEmpty() || readwise::bookId(id) != id
+        || id.isEmpty()) {
+        done(message("readwise.invalid_book"));
+        return;
+    }
+    const auto hash = QString::fromLatin1(activeDocument_);
+    const auto previous = readwiseBooks_.value(hash).toObject().value("id").toString();
+    const auto epoch = readwiseEpoch_;
+    readwiseLinkPending_ = true;
+    QPointer<Client> guard(this);
+    accountWriter().post(
+            [path = accountPath_, key = key_, hash, id, previous] {
+                const auto read = storage::readJsonFile(path);
+                auto object = read.object;
+                auto books = object.value("readwise_books").toObject();
+                if (read.status != storage::ReadStatus::Ok
+                    || object.value("schema").toInt() != storage::readwiseSyncAccountSchema
+                    || object.value("key").toString().toLatin1() != key
+                    || books.value(hash).toObject().value("id").toString() != previous)
+                    return false;
+                books[hash] = qt::object({ { "id", id } });
+                object["readwise_books"] = books;
+                object.remove("last_sync");
+                const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
+                return bytes.size() <= storage::maxJsonBytes && writeAccountFile(path, bytes);
+            },
+            [guard, epoch, hash, id, done](bool saved) {
+                qt::invoke(
+                        QCoreApplication::instance(),
+                        [guard, epoch, hash, id, done, saved] {
+                            if (!guard || guard->readwiseEpoch_ != epoch)
+                                return;
+                            guard->readwiseLinkPending_ = false;
+                            if (saved) {
+                                guard->readwiseBooks_[hash] = qt::object({ { "id", id } });
+                                guard->readwiseFraction_ = -1;
+                                guard->lastSync_ = { };
+                                guard->syncTimeDirty_ = false;
+                            }
+                            done(saved ? QString() : message("kosync.storage_error"));
+                        },
+                        Qt::QueuedConnection);
+            });
+}
+
 void Client::request(const QByteArray &method, const QString &path, const QUrl &server,
                      const QString &username, const QByteArray &key, const QJsonObject &body,
                      Response done, bool retryTransient)
@@ -882,12 +996,22 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
         return;
     }
     QUrl url = server;
-    url.setPath(server.path() + path);
+    if (key.startsWith("Token ")) {
+        if (!readwise::isServer(server)) {
+            done(0, { }, message("kosync.invalid_server"));
+            return;
+        }
+        // The path and query are constructed internally, never from a pasted book URL.
+        url = server.resolved(QUrl(path));
+    } else
+        url.setPath(server.path() + path);
     QNetworkRequest request(url);
-    request.setRawHeader("Accept", "application/vnd.koreader.v1+json");
+    request.setRawHeader("Accept",
+                         key.startsWith("Token ") ? "application/json"
+                                                  : "application/vnd.koreader.v1+json");
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-    if (key.startsWith("Basic ")) {
+    if (key.startsWith("Basic ") || key.startsWith("Token ")) {
         request.setRawHeader("Authorization", key);
     } else {
         request.setRawHeader("x-auth-user", username.toUtf8());
@@ -897,9 +1021,21 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::ManualRedirectPolicy);
 #endif
-    auto *reply = method == "GET"
-            ? network_->get(request)
-            : network_->put(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    QNetworkReply *reply;
+    if (method == "GET")
+        reply = network_->get(request);
+    else if (method == "POST")
+        reply = network_->post(request, payload);
+    else if (method == "PATCH") {
+        // The QByteArray overload arrived after Kobo's Qt 5.2 SDK.
+        auto *data = new QBuffer;
+        data->setData(payload);
+        data->open(QIODevice::ReadOnly);
+        reply = network_->sendCustomRequest(request, "PATCH", data);
+        data->setParent(reply);
+    } else
+        reply = network_->put(request, payload);
     reply_ = reply;
     diagnostic("kosync-request-started",
                qt::object({ { "phase", requestPhase(path, method) },
@@ -929,17 +1065,24 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
         reply->abort();
     });
     timeout->start(qMax(1, 10000 - int(requestElapsed_.elapsed())));
-    reply->setReadBufferSize(storage::maxJsonBytes + 1);
+    // A complete EPUB library page is larger than one saved progress record.
+    const int responseLimit = key.startsWith("Token ")
+                    && (path.startsWith("/api/v3/list/?category=epub&")
+                        || path.startsWith("/books/api/v1/books?")
+                        || path.startsWith("/books/api/v1/sessions?"))
+            ? 512 * 1024
+            : storage::maxJsonBytes;
+    reply->setReadBufferSize(responseLimit + 1);
     auto bytes = std::make_shared<QByteArray>();
-    auto drain = [reply, bytes] {
-        bytes->append(reply->read(storage::maxJsonBytes + 1 - bytes->size()));
-        if (bytes->size() > storage::maxJsonBytes)
+    auto drain = [reply, bytes, responseLimit] {
+        bytes->append(reply->read(responseLimit + 1 - bytes->size()));
+        if (bytes->size() > responseLimit)
             reply->abort();
     };
     connect(reply, &QNetworkReply::readyRead, this, drain);
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, bytes, drain, done, method, path, server, username, key, body, attempt,
-             timedOut, timeout] {
+             timedOut, timeout, responseLimit] {
                 if (reply_ != reply)
                     return;
                 timeout->stop();
@@ -965,7 +1108,7 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
                 }
                 // Retry only reads whose transport failed. A PUT may already have reached
                 // the server; authentication, TLS and HTTP failures need an explicit fix.
-                if (!*timedOut && bytes->size() <= storage::maxJsonBytes && status == 0
+                if (!*timedOut && bytes->size() <= responseLimit && status == 0
                     && transientNetworkError(reply->error())
                     && retryRequest(method, path, server, username, key, body, done, attempt))
                     return;
@@ -973,7 +1116,7 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
                 // without progress. Other 404s can mean a wrong route and must not
                 // permit an upload. Qt reports an HTTP 404 as ContentNotFoundError.
                 if (method == "GET" && path.startsWith("/syncs/progress/") && status == 404
-                    && !*timedOut && bytes->size() <= storage::maxJsonBytes
+                    && !*timedOut && bytes->size() <= responseLimit
                     && (reply->error() == QNetworkReply::NoError
                         || reply->error() == QNetworkReply::ContentNotFoundError)) {
                     QJsonParseError error;
@@ -997,7 +1140,7 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
                     }
                 }
                 if (reply->error() != QNetworkReply::NoError || status != 200
-                    || bytes->size() > storage::maxJsonBytes) {
+                    || bytes->size() > responseLimit) {
                     // Qt opens sockets on its own thread, so errno here says nothing.
                     // A transport failure checks whether descriptors ran out now.
                     if (status == 0) {
@@ -1007,9 +1150,9 @@ void Client::sendRequest(const QByteArray &method, const QString &path, const QU
                         else
                             reportDescriptorExhaustion("kosync-request");
                     }
-                    const auto code = status >= 300                 ? httpFailure(status)
-                            : bytes->size() > storage::maxJsonBytes ? "kosync.response_too_large"
-                            : *timedOut                             ? "kosync.timeout_error"
+                    const auto code = status >= 300         ? httpFailure(status)
+                            : bytes->size() > responseLimit ? "kosync.response_too_large"
+                            : *timedOut                     ? "kosync.timeout_error"
                             : reply->error() != QNetworkReply::NoError
                             ? transportFailure(reply->error())
                             : httpFailure(status);
@@ -1060,6 +1203,10 @@ QString loginError(const QString &server, const QString &username, const QString
 void Client::login(const QString &server, const QString &username, const QString &password,
                    Done done, ServerDetected detected)
 {
+    if (readwise::isServer(QUrl(server))) {
+        loginReadwise(username, password, std::move(done));
+        return;
+    }
     const auto error = loginError(server, username, password);
     if (!error.isEmpty()) {
         done(error);
@@ -1089,6 +1236,8 @@ void Client::login(const QString &server, const QString &username, const QString
 
 void Client::detectSavedServer(ServerDetected detected)
 {
+    if (readwise())
+        return;
     if (!signedIn() || !writable_ || officialServer(server_) || !serverSystem_.isEmpty()
         || probeReply_)
         return;
@@ -1262,6 +1411,10 @@ void Client::loginAt(const QUrl &url, const QString &system, const QString &user
 void Client::pull(const QByteArray &document, std::function<void(Progress, QString)> done,
                   bool retryTransient)
 {
+    if (readwise()) {
+        pullReadwise(document, std::move(done));
+        return;
+    }
     if (!signedIn() || !hexDigest(document)) {
         done({}, message("kosync.unavailable"));
         return;
@@ -1283,6 +1436,10 @@ void Client::pull(const QByteArray &document, std::function<void(Progress, QStri
 void Client::push(const QByteArray &document, const Progress &progress, const Metadata &metadata,
                   Done done)
 {
+    if (readwise()) {
+        pushReadwise(document, progress, std::move(done));
+        return;
+    }
     if (!signedIn() || !hexDigest(document) || progress.position.isEmpty()
         || progress.position.size() > 4096 || !std::isfinite(progress.percentage)
         || progress.percentage < 0 || progress.percentage > 1) {

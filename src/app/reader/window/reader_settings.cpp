@@ -677,9 +677,7 @@ void Reader::showSettingsPage(SettingsPage section)
         showSettingsFonts(section);
         break;
     case SettingsPage::Kosync:
-        kosyncPage->setAccount(kosyncClient->server(), kosyncClient->username(),
-                               kosyncClient->signedIn(), kosyncClient->automatic(),
-                               kosyncClient->serverSystemLabel());
+        refreshKosyncAccount();
         kosyncPage->setLastSync(kosyncClient->lastSync());
         kosyncPage->setFilenameMatching(kosyncClient->filenameMatching());
         kosyncPage->setSendMetadata(kosyncClient->sendMetadata());

@@ -4,6 +4,20 @@ System > Hidden features > KOSync hides the Sync page and manual button and stop
 
 - Applying it cancels an active request and discards a pending remote-position choice. Account credentials remain saved. Uncheck it to make KOSync available again. On Kobo and Tolino, the device’s own sync stays active.
 
+## Direct Readwise sync
+
+- Open Settings → Sync → Sync service → Readwise Books / Reader. Enter your personal access token from [Readwise](https://readwise.io/access_token) and connect. The token is reused across books. Connecting replaces the active KOSync account; CrossPoint is not involved.
+- On the first sync of an unlinked book, Kobalt looks for one EPUB with the same title and author in Reader. Matching ignores case, punctuation and spacing. Missing authors, different metadata and duplicate matches require a choice; Kobalt never guesses between editions. Use the same edition on both devices.
+- Choose Readwise book opens a searchable list to link or correct the current book. Search accepts a title or author. The optional Reader link field also accepts a document ID.
+- Readwise library lists the account's EPUBs for download. Selecting one opens its original file in Kobo's browser, using the existing download and library import flow. Readwise's temporary file URL does not contain the account token. Some books, including previews, do not offer a downloadable original. The native browser's download and import behavior needs a physical Kobo check.
+- Progress goes directly to the [Reader API](https://readwise.io/reader_api), with the full decimal fraction. The existing automatic schedule, manual button and conflict choice apply in both directions. A phone update can move the Kobo forward or backward after confirmation.
+- Resume positions are approximate. Readwise exposes a fraction rather than an exact EPUB passage; the readers can calculate percentages differently. Kobalt remembers the resulting exact local passage so an unchanged remote percentage does not prompt again.
+- Uploads recheck remote progress before writing and stop if it changed during the attempt. The API has no conditional update, so simultaneous edits between that check and the write can still race. Opening the phone app and its refresh behavior need device testing.
+- Completed reading sessions with at least two minutes of active reading are sent through the [Books API](https://readwise.io/books_api), on the next successful regular progress sync. Each sync sends up to three sessions. Closing and sleep save sessions locally without delaying shutdown to upload them; open, wake or Sync now can send them later.
+- Sessions include start and end percentages, elapsed time minus pauses, and device vendor Kobo, type E-Reader and model such as `Libra (modded Kobalt)`. They are not published to the social feed. A unique title and author must also match in Books; unmatched sessions stay local. Older sessions without recorded percentages stay local as well.
+- Session deliveries are recorded before sending. If a response is lost, Kobalt checks the remote session list before acknowledging it. An ambiguous delivery stays pending instead of automatically creating a second session. Session reporting errors do not undo a successful progress sync.
+- The Android deferred background worker does not support direct Readwise accounts; foreground sync uses the shared client. Kobo sync follows the normal Wi-Fi and sleep schedule.
+
 ## KOSync accounts
 
 - Open Settings → Sync to sign in with an existing KOSync account.

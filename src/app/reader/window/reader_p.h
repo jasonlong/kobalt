@@ -440,7 +440,7 @@ private:
     void buildKosync();
     void buildKosyncPage();
     void connectKosyncSchedule(SettingsPanel &settings);
-    void refreshKosyncAccount();
+    void refreshKosyncAccount(bool preserveDraft = true);
     void dismissKosyncEditors();
     void requestManualKosync();
     void updateKosyncToolbar();

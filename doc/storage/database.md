@@ -109,6 +109,8 @@ Android, desktop and Kobo record foreground reading intervals in `reading_sessio
 - There is no foreign key to annotations or the Library. Removing a book or marking it unread keeps its sessions.
 - Migration creates no rows for reading before sessions existed.
 
+Optional `reading-percent:<UUID>` records in `profile_state` store start and end fractions for direct Readwise session reporting. Delivery records and sent markers also live in `profile_state`; see [Readwise session delivery](sync-and-android.md#readwise-session-delivery). These format-1 records preserve supported unknown fields and do not change the database schema.
+
 ### Timing
 
 - Duration comes from the reading timer. UTC timestamps give the order and never go backward within an interval.
@@ -188,7 +190,7 @@ The Stats caption reads daily totals and session timing on the writer thread. It
 
 Profile preparation checks saved data before anything uses it. On Kobo it runs when the first book opens. On Android and desktop it runs when the reader controller starts, and again before a book opens if storage failed.
 
-- Invalid JSON, files over 16 KiB and unsupported schemas are unusable. Reader settings support schema 1. Settings without a schema are upgraded. KOSync accounts support schemas 1 and 2.
+- Invalid JSON, files over 16 KiB and unsupported schemas are unusable. Reader settings support schema 1. Settings without a schema are upgraded. Sync accounts support schemas 1 and 2 for KOSync and schema 3 for Readwise.
 - `kobalt.sqlite` is unusable when it has Kobalt's application ID and an unsupported version, or is damaged, empty, foreign or in another encoding.
 - A lock or an I/O error does not make a file unusable.
 - Kobalt renames an unusable file into `backups/` in the profile directory, so the bytes stay the same. A newer file gets `.bak`. A damaged file gets `.corrupted.bak`. A number keeps backups from replacing each other, for example `reader-settings.json.corrupted.2.bak`.

@@ -534,7 +534,7 @@ int main(int argc, char **argv)
         const QString backups = recovery.path() + "/backups/";
         execute(recovery.path(), "PRAGMA user_version=5");
         write(recover.preferences(), "{\"schema\":1,");
-        write(recover.syncAccount(), "{\"schema\":3,\"server\":\"https://sync.invented\"}");
+        write(recover.syncAccount(), "{\"schema\":4,\"server\":\"https://sync.invented\"}");
         const auto settingsBytes = bytes(recover.preferences());
         const auto accountBytes = bytes(recover.syncAccount());
         const auto databaseBytes = bytes(recover.database());
@@ -564,6 +564,13 @@ int main(int argc, char **argv)
         require(storage::prepareProfile(recover, &result) && !result.recovered()
                         && bytes(recover.syncAccount()) == basicAccount,
                 "Supported account schema was moved aside");
+        const QByteArray readwiseAccount =
+                R"({"schema":3,"server":"https://readwise.io","username":"Readwise","key":"Token fixture","readwise_books":{}})";
+        write(recover.syncAccount(), readwiseAccount);
+        result = { };
+        require(storage::prepareProfile(recover, &result) && !result.recovered()
+                        && bytes(recover.syncAccount()) == readwiseAccount,
+                "Readwise account must survive profile preparation");
         // A second failure keeps the first backup. SQLite drops the log of a
         // file that is not a database when it opens it, so only the main file
         // reaches the backup; no stale log stays beside the new database.

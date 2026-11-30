@@ -8368,6 +8368,79 @@ private slots:
             QCOMPARE(accountBytes(), original);
     }
 
+    // Reopening settings preserves Readwise setup and shows the linked book after sign-in.
+    void kosyncReadwiseSetup()
+    {
+        const auto paths = testPaths();
+        QVERIFY(storage::writeJson(paths.syncAccount(),
+                                   { { "schema", 1 },
+                                     { "server", "https://sync.invalid" },
+                                     { "username", "reader" },
+                                     { "key", QString(32, 'a') },
+                                     { "automatic", false },
+                                     { "device_id", "readwise-setup" },
+                                     { "sync_on_open", false } }));
+        const QString id = "01m889j5q86dzfyy97cw53x0md";
+        auto http = std::make_shared<KosyncHttpState>();
+        http->readBody = QByteArray("{\"results\":[{\"id\":\"") + id.toUtf8()
+                + "\",\"category\":\"epub\",\"reading_progress\":0.25}]}";
+        ReaderFixture host(paths, testFonts, testPlaceholder);
+        host.configureServices = [&](ReaderHostServices &services) {
+            services.kosyncHttp = [http] { return std::make_unique<KosyncHttp>(http); };
+        };
+        CloseHost cleanup{ host };
+        QSignalSpy opened(&host, &ReaderFixture::opened);
+        host.open(textBook, nativeSize);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+        auto *window = host.window();
+        Canvas canvas(window, nativeSize);
+        canvas.resize(900, 900);
+        canvas.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+        const auto openSync = [&] {
+            auto *open = window->findChild<QPushButton *>("readingMenuSettings");
+            if (!open->isVisible() || !open->isEnabled())
+                QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
+            QTRY_VERIFY(open->isVisible() && open->isEnabled());
+            QVERIFY(click(canvas, open));
+            QTRY_VERIFY(window->findChild<QWidget *>("settingsPanel")->isVisible());
+            window->findChild<QPushButton *>("settingsKosync")->click();
+        };
+        openSync();
+        window->findChild<QPushButton *>("syncService")->click();
+        window->findChild<QCheckBox *>("syncReadwise")->click();
+        auto *page = window->findChild<QWidget *>("kosyncPage");
+        auto *service =
+                dynamic_cast<ui::CaptionButton *>(page->findChild<QWidget *>("syncService"));
+        const auto edit = [&](const char *field, const QString &text) {
+            window->findChild<QPushButton *>(field)->click();
+            QPointer<QLineEdit> input = window->findChild<QLineEdit *>("kosyncInput");
+            QVERIFY(input);
+            input->setText(text);
+            window->findChild<QPushButton *>("kosyncEditSave")->click();
+            QTRY_VERIFY(!input);
+        };
+        edit("kosyncUsername", id);
+        window->findChild<QPushButton *>("settingsClose")->click();
+        QTRY_VERIFY(window->findChild<QWidget *>("settingsPanel")->isHidden()
+                    && !host.session()->busy());
+        openSync();
+        QCOMPARE(service->caption(), strings::get("readwise.service"));
+        auto *book =
+                dynamic_cast<ui::CaptionButton *>(page->findChild<QWidget *>("kosyncUsername"));
+        QCOMPARE(book->caption(), id);
+        edit("kosyncPassword", "fixture-token");
+        window->findChild<QPushButton *>("kosyncLogin")->click();
+        QTRY_COMPARE(storage::readJsonFile(paths.syncAccount()).object.value("schema").toInt(), 3);
+        window->findChild<QPushButton *>("settingsClose")->click();
+        QTRY_VERIFY(window->findChild<QWidget *>("settingsPanel")->isHidden()
+                    && !host.session()->busy());
+        openSync();
+        QCOMPARE(service->caption(), strings::get("readwise.service"));
+        QCOMPARE(book->caption(), id);
+        QVERIFY(window->findChild<QPushButton *>("kosyncLogin")->isHidden());
+    }
+
     // Missing fields do not submit. Failed sign-in keeps the draft for an explicit retry.
     void kosyncSignInValidation_data()
     {

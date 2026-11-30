@@ -2,17 +2,18 @@
 
 ## KOSync account
 
-`kosync.json` holds the optional KOSync account, apart from book data and caches. Standard KOSync uses schema 1. Basic accounts use schema 2.
+`kosync.json` holds the optional sync account, apart from book data and caches. Standard KOSync uses schema 1. Basic accounts use schema 2. Direct Readwise uses schema 3.
 
 - It holds the server URL (HTTP or HTTPS), the username, a reusable authentication key, a persistent device ID and the automatic-sync preference.
 - For standard KOSync, the key is the MD5 derived from the password. For Calibre-Web Basic authentication, the key is the Base64-encoded username and password after a `Basic ` prefix. Base64 is reversible. Where supported, use a revocable app password. Basic credentials require an HTTPS URL.
 - Successful Basic sign-in upgrades the account to schema 2 and keeps its device ID and settings. Signing out removes the credential and writes schema 1 again. An older Kobalt build moves a schema 2 account into profile backups.
+- Readwise stores the personal access token with a `Token ` prefix and permits it only for `https://readwise.io`. It is a reusable plaintext credential. Older builds move schema 3 into backups; reading data stays separate.
 - A missing file means signed out. An empty server URL is valid only when signed out. Signing out clears the key.
 - Writes are atomic and ask for owner-only permissions where the file system allows it. Kobo's FAT profile stays readable over USB. This is a profile file, not a system credential store.
 - Invalid or unsupported files block writes and stay as they are. Profile preparation moves invalid JSON and unsupported schemas into `backups/`.
 - Copying the file also copies the device ID. Sign in on each device instead.
 
-Optional fields survive account edits in both schemas.
+Optional fields survive supported account edits.
 
 | Field | Values | Default | Notes |
 | --- | --- | --- | --- |
@@ -26,6 +27,7 @@ Optional fields survive account edits in both schemas.
 | `wake_wifi` | Boolean | `false` | Lets periodic syncs turn on Wi-Fi. |
 | `sync_on_open`, `sync_on_sleep_wake`, `sync_on_close` | Boolean | `true` | Turn each sync moment on or off. |
 | `auto_apply_forward` | Boolean | `false` | Applies a later reading position during automatic sync. |
+| `readwise_books` | Object | empty | Document hashes map to a matched or selected Reader EPUB `id`, the last confirmed remote `fraction` and its exact local `position`. Baselines are queued on the account writer and merged with the latest file. Changing tokens clears mappings from the previous account. |
 
 - Invalid values for every field except `match_method` use the default and do not block writes.
 - Accounts saved before `sync_interval_minutes` existed sync every 15 minutes while reading. Before, they synced on every page.
@@ -38,6 +40,12 @@ Optional fields survive account edits in both schemas.
 - Sleep writes nothing if no exchange succeeded since the last write. A sync that ends while the device sleeps queues its own write and does not wait.
 - A crash can lose the time. It is informational only.
 - A delayed write keeps newer account settings and never brings back a removed or changed account.
+
+## Readwise session delivery
+
+Reading sessions remain in the profile database. Optional format-1 `reading-percent:<UUID>` records store the observed start and end fractions. `readwise-session:<UUID>` records keep an immutable request, a SHA-256 account-key identity and delivery state. They never store the token. A separate `readwise-session-sent:<UUID>` marker prevents resending confirmed deliveries after credential changes. Unsupported record formats are left untouched.
+
+The profile writer selects eligible completed sessions and writes delivery state. An uncertain request must be found in Readwise's session list before it is marked sent; it is not blindly retried. A known rejection can be retried after a remote lookup. Old sessions without fractions cannot be reconstructed reliably and remain local. No SQLite schema version changes.
 
 ## Android preferences
 

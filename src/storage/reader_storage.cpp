@@ -678,7 +678,7 @@ Damage jsonDamage(const QString &path, bool schemaRequired, int newestSchema = 1
     if (!schema.isDouble())
         return Damage::Corrupt;
     const double version = schema.toDouble();
-    if (version == 1 || version == newestSchema)
+    if (version >= 1 && version <= newestSchema && version == std::floor(version))
         return Damage::None;
     return version > newestSchema && version == std::floor(version) ? Damage::Incompatible
                                                                     : Damage::Corrupt;
@@ -774,7 +774,7 @@ bool recoverSavedData(const Paths &paths, ProfileRecovery *recovery)
         recovery->settings = true;
     }
     const auto account = QFileInfo(paths.syncAccount()).fileName();
-    switch (const auto damage = jsonDamage(paths.syncAccount(), true, basicSyncAccountSchema)) {
+    switch (const auto damage = jsonDamage(paths.syncAccount(), true, readwiseSyncAccountSchema)) {
     case Damage::None:
         break;
     case Damage::Unreadable:

@@ -4,12 +4,14 @@
 #include "ui/dialogs/modals.h"
 #include "platform/api/keyboard_controller.h"
 #include "sync/kosync_schedule.h"
+#include "sync/readwise.h"
 #include "reading/native_sync_policy.h"
 #include <QPointer>
 #include <QDateTime>
 
 namespace kobalt::reader {
 class KosyncScheduleEditor;
+class ReadwiseBookPicker;
 
 class KosyncPage final : public QWidget
 {
@@ -37,10 +39,18 @@ public:
 
     QString password() const { return password_; }
 
+    bool hasAccountDraft() const { return accountEdited_; }
+
     void clearPassword();
     void dismissEditor();
+    void showReadwiseBooks(QVector<readwise::Book> books, const QString &query,
+                           bool download = false);
     QPointer<ui::ModalOverlay> editorDialog;
     std::function<void()> loginRequested, logoutRequested, syncRequested;
+    std::function<void()> readwiseBooksRequested;
+    std::function<void()> readwiseLibraryRequested;
+    std::function<void(const QString &)> readwiseBookChosen;
+    std::function<void(const QString &)> readwiseDownloadRequested;
 
     // Zen mode's settings page offers Sync now and Automatic sync on their
     // own, only while this page could offer them.
@@ -71,6 +81,7 @@ private:
     void showSyncHelp();
     void dismissSyncHelp();
     void showMatchingChoices();
+    void showServiceChoices();
     void dismissMatchingChoices();
     void confirmLogout();
     void dismissLogoutConfirmation();
@@ -83,8 +94,10 @@ private:
     QWidget *overlayParent_;
     KeyboardFactory makeKeyboard_;
     std::unique_ptr<KeyboardController> keyboard_;
+    std::unique_ptr<ReadwiseBookPicker> readwisePicker_;
     QString server_, username_, password_, deviceName_, defaultDeviceName_;
     bool signedIn_ = false;
+    bool readwise_ = false;
     bool submitting_ = false;
     bool accountEdited_ = false;
     bool nativeCloudSync_ = false;
@@ -92,10 +105,12 @@ private:
     bool automatic_ = true;
     kosync::Schedule schedule_;
     bool sleepWake_ = false, wifi_ = false;
-    ui::CaptionButton *serverButton_, *usernameButton_, *passwordButton_, *deviceNameButton_,
-            *matchingButton_;
+    ui::CaptionButton *serviceButton_, *serverButton_, *usernameButton_, *passwordButton_,
+            *deviceNameButton_, *matchingButton_;
     ui::DescribedOption *metadataOption_;
     QPushButton *login_, *logout_, *sync_, *learnMore_;
+    QPushButton *readwiseChoose_;
+    QPushButton *readwiseLibrary_;
     ui::CaptionButton *automaticButton_;
     QLabel *description_, *sideloadGuidance_, *status_, *lastSync_;
     QWidget *syncInformation_;

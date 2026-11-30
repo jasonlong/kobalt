@@ -1479,6 +1479,35 @@ int run(int argc, char **argv)
             require(session->state().value("position").toString() == anchor
                             && session->image().cacheKey() == originalFrame,
                     "Sync previews preserve the local anchor and rendered image");
+            session->describeSyncedPosition("readwise:0.75", [&](SyncedPositionDescription value) {
+                require(value.comparison.status == PositionComparison::Status::Compared
+                                && value.comparison.direction > 0,
+                        "A Readwise percentage can be previewed without an engine XPointer");
+                opened.quit();
+            });
+            opened.exec();
+            require(session->state().value("position").toString() == anchor
+                            && session->image().cacheKey() == originalFrame,
+                    "Percentage previews do not navigate or invalidate the visible page");
+            require(session->goToSyncedPosition(
+                            "readwise:0.75",
+                            [&](QString error) {
+                                require(error.isEmpty(),
+                                        "A Readwise percentage resumes through the engine");
+                                opened.quit();
+                            }),
+                    "Begin percentage resume");
+            opened.exec();
+            require(session->page() > 0, "Percentage resume reaches a later readable page");
+            require(session->goToSyncedPosition(
+                            anchor,
+                            [&](QString error) {
+                                require(error.isEmpty(),
+                                        "Restore exact anchor after percentage resume");
+                                opened.quit();
+                            }),
+                    "Restore after percentage resume");
+            opened.exec();
             require(session->goToSyncedPosition(later,
                                                 [&](QString error) {
                                                     require(error.isEmpty(), "Open later position");

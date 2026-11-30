@@ -1,0 +1,174 @@
+#include "sync/kosync.h"
+#include "storage/reader_storage.h"
+#include "storage/reading_history.h"
+#include "storage/profile_database.h"
+#include "check.h"
+#include "kosync_reply.h"
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QEventLoop>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include <QTimer>
+
+using namespace kobalt;
+
+namespace {
+class Network final : public QNetworkAccessManager
+{
+public:
+    int writes = 0, status = 200;
+    bool commit = true, duplicate = false, invalidSessionList = false;
+    QJsonObject sent;
+    QJsonArray sessions;
+
+protected:
+    QNetworkReply *createRequest(Operation operation, const QNetworkRequest &request,
+                                 QIODevice *data) override
+    {
+        require(request.url().host() == "readwise.io"
+                        && request.rawHeader("Authorization") == "Token fixture-token",
+                "session requests keep credentials on Readwise");
+        QJsonObject result;
+        int responseStatus = 200;
+        if (operation == PostOperation) {
+            ++writes;
+            sent = QJsonDocument::fromJson(data->readAll())
+                           .object()
+                           .value("items")
+                           .toArray()
+                           .first()
+                           .toObject();
+            if (commit) {
+                auto stored = sent;
+                stored["id"] = 123456;
+                sessions.append(stored);
+            }
+            responseStatus = status;
+            result["results"] = QJsonArray{ QJsonObject{
+                    { "status", status == 200 ? "created" : "error" }, { "session_id", 123456 } } };
+        } else if (request.url().path() == "/books/api/v1/books") {
+            QJsonObject book{ { "id", 9601165 },
+                              { "title", "Public Access Afterworld" },
+                              { "author", "Jane Schoenbrun" },
+                              { "status", "currently_reading" } };
+            QJsonArray books{ book };
+            if (duplicate) {
+                book["id"] = 9601166;
+                books.append(book);
+            }
+            result = { { "results", books }, { "next", QJsonValue() } };
+        } else {
+            require(request.url().path() == "/books/api/v1/sessions",
+                    "only session metadata is requested");
+            result = { { "results", sessions }, { "next", QJsonValue() } };
+            if (invalidSessionList)
+                result["next"] = QJsonObject{ { "unexpected", true } };
+        }
+        return new test::KosyncReply(request, QJsonDocument(result).toJson(), responseStatus,
+                                     QNetworkReply::NoError, this);
+    }
+};
+
+template <typename Start>
+void finish(Start start)
+{
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop,
+                     [] { require(false, "session fixture timed out"); });
+    bool complete = false;
+    timer.start(3000);
+    start([&] {
+        complete = true;
+        loop.quit();
+    });
+    if (!complete)
+        loop.exec();
+}
+} // namespace
+
+// Finished session delivery preserves active time and reconciles uncertain responses without duplicate posts.
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    for (const auto &scenario :
+         { QString("success"), QString("lost-response"), QString("unconfirmed"), QString("retry"),
+           QString("ambiguous"), QString("invalid-session-list") }) {
+        QTemporaryDir directory;
+        storage::Paths paths;
+        paths.directory = directory.path();
+        require(storage::writeJson(paths.syncAccount(),
+                                   { { "schema", 3 },
+                                     { "server", "https://readwise.io" },
+                                     { "username", "Readwise" },
+                                     { "key", "Token fixture-token" },
+                                     { "device_id", "session-fixture" },
+                                     { "automatic", true } }),
+                "save session account fixture");
+        qint64 utc = 1796050000000;
+        ReadingHistory history(directory.path(), "book", QByteArray(64, 'a'), "book.epub",
+                               "Public Access Afterworld", "Jane Schoenbrun", [&] { return utc; });
+        history.start(0, "/begin", 0.1);
+        utc += 180000;
+        history.update(120000, "/end", 0.12);
+        history.stop(120000, "/end", 0.12);
+        require(history.save(), "save a finished two-minute session with one minute paused");
+        Network network;
+        network.status = scenario == "lost-response" || scenario == "unconfirmed" ? 500
+                : scenario == "retry"                                             ? 429
+                                                                                  : 200;
+        network.commit = scenario != "unconfirmed" && scenario != "retry";
+        network.duplicate = scenario == "ambiguous";
+        network.invalidSessionList = scenario == "invalid-session-list";
+        {
+            kosync::Client client(paths.syncAccount(), nullptr, &network);
+            client.setDefaultDeviceName("Kobo Libra Colour (Kobalt)");
+            QString error;
+            const auto sync = [&] {
+                finish([&](auto done) {
+                    client.syncReadwiseSessions([&, done](QString e) {
+                        error = e;
+                        done();
+                    });
+                });
+            };
+            sync();
+            if (scenario == "invalid-session-list") {
+                require(!error.isEmpty() && network.writes == 0,
+                        "an incomplete session lookup cannot authorize a potentially duplicate upload");
+            } else if (scenario == "ambiguous") {
+                require(!error.isEmpty() && network.writes == 0,
+                        "ambiguous Books editions do not receive session data");
+            } else {
+                require(network.writes == 1, "one completed session makes one POST");
+                require(network.sent.value("paused_seconds").toInt() == 60
+                                && network.sent.value("percent_at_start").toDouble() == 0.1
+                                && network.sent.value("percent_at_end").toDouble() == 0.12
+                                && network.sent.value("publish_to_feed").toBool(true) == false,
+                        "session duration subtracts pauses and never posts to the social feed");
+                require(network.sent.value("device").toObject().value("model").toString()
+                                == "Libra (modded Kobalt)",
+                        "the requested reader name is sent without Colour");
+                if (scenario != "success")
+                    require(!error.isEmpty(), "failed delivery does not claim success");
+                network.status = 200;
+                network.commit = true;
+                sync();
+                if (scenario == "retry")
+                    require(error.isEmpty() && network.writes == 2 && network.sessions.size() == 1,
+                            "a known rejection can retry without duplicating a stored session");
+                else if (scenario == "unconfirmed")
+                    require(!error.isEmpty() && network.writes == 1,
+                            "an uncertain delivery is not posted again when remote confirmation is absent");
+                else
+                    require(error.isEmpty() && network.writes == 1,
+                            "confirmed or remotely recovered sessions are never posted twice");
+            }
+        }
+        storage::closeProfile();
+    }
+    return 0;
+}

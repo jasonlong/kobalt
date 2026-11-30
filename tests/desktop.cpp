@@ -22632,6 +22632,91 @@ private slots:
         }
     }
 
+    void kosyncReadwise_data() { screenshotVariants(); }
+
+    // Direct Readwise uses the existing settings rows and masked account editor.
+    void kosyncReadwise()
+    {
+        QFETCH(int, preset);
+        QFETCH(bool, dark);
+        Fixture fixture(dark);
+        QVERIFY(fixture.prepared);
+        selectPreview(fixture, preset);
+        const auto name = screenshotDevice(preset) + ('-' + screenshotTheme(dark));
+        QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+        fixture.window.openBook(book);
+        QTRY_COMPARE(opened.count(), 1);
+        QTRY_VERIFY(!fixture.state().value("busy").toBool());
+        openPrologueBody(fixture);
+        if (!fixture.visible("readingMenuControlsTop"))
+            QVERIFY(fixture.press("readingPage"));
+        QVERIFY(fixture.press("readingMenuSettings"));
+        QVERIFY(fixture.press("settingsKosync"));
+        QVERIFY(fixture.press("syncService"));
+        QTRY_VERIFY(fixture.visible("syncServiceDialog"));
+        QVERIFY(capture(fixture, name + "-kosync-services"));
+        QVERIFY(fixture.press("syncReadwise"));
+        QTRY_VERIFY(!fixture.visible("syncServiceDialog"));
+        QVERIFY(!fixture.visible("kosyncServer"));
+        QVERIFY(!fixture.visible("kosyncMatching"));
+        capturePages(fixture, name + "-kosync-readwise", "settingsOptions");
+        // Return to the first page before opening the shared masked editor.
+        while (auto *previous =
+                       qobject_cast<QPushButton *>(fixture.widget("settingsOptionsPrevious"))) {
+            if (!previous->isVisible() || !previous->isEnabled())
+                break;
+            QVERIFY(fixture.click(previous));
+        }
+        QVERIFY(fixture.press("kosyncPassword"));
+        QTRY_VERIFY(fixture.visible("kosyncInput"));
+        auto *input = qobject_cast<QLineEdit *>(fixture.widget("kosyncInput"));
+        QVERIFY(input);
+        QCOMPARE(input->echoMode(), QLineEdit::Password);
+        QVERIFY(capture(fixture, name + "-kosync-readwise-token"));
+        QVERIFY(fixture.press("kosyncEditCancel"));
+        auto *syncPage = dynamic_cast<reader::KosyncPage *>(fixture.widget("kosyncPage"));
+        QVERIFY(syncPage);
+        syncPage->setAccount("https://readwise.io", "01m889j5q86dzfyy97cw53x0md", true, true);
+        QVector<readwise::Book> library{
+            { "01m889j5q86dzfyy97cw53x0md", 0.2439, true, "Public Access Afterworld",
+              "Jane Schoenbrun" },
+            { "01m6abp9t4hg5xbf6bckcn2bhe", 0.12, true, "Protocols", "Annie McClanahan" },
+            { "01m889j5q86dzfyy97cw53x0zz", 0, false, "The Dispossessed", "Ursula K. Le Guin" }
+        };
+        syncPage->readwiseBooksRequested = [syncPage, library] {
+            syncPage->showReadwiseBooks(library, { });
+        };
+        QString selected;
+        syncPage->readwiseBookChosen = [&](const QString &id) { selected = id; };
+        QVERIFY(fixture.press("readwiseChooseBook"));
+        QTRY_VERIFY(fixture.visible("readwiseBooksPopup"));
+        QVERIFY(capture(fixture, name + "-readwise-book-picker"));
+        QVERIFY(fixture.press("readwiseSearch"));
+        QTRY_VERIFY(fixture.visible("readwiseSearchInput"));
+        QVERIFY(capture(fixture, name + "-readwise-book-search"));
+        auto *query = qobject_cast<QLineEdit *>(fixture.widget("readwiseSearchInput"));
+        QVERIFY(query);
+        query->setText("Le Guin");
+        QVERIFY(fixture.press("readwiseSearchSubmit"));
+        QTRY_VERIFY(!fixture.visible("readwiseSearchDialog"));
+        QTRY_VERIFY(fixture.visible("readwiseBook0"));
+        QVERIFY(capture(fixture, name + "-readwise-book-filtered"));
+        QVERIFY(fixture.press("readwiseBook0"));
+        QCOMPARE(selected, QString("01m889j5q86dzfyy97cw53x0zz"));
+        syncPage->readwiseLibraryRequested = [syncPage, library] {
+            syncPage->showReadwiseBooks(library, { }, true);
+        };
+        QString download;
+        syncPage->readwiseDownloadRequested = [&](const QString &id) { download = id; };
+        for (int turn = 0; turn < 10 && !fixture.visible("readwiseLibrary"); ++turn)
+            QVERIFY(fixture.press("settingsOptionsNext"));
+        QVERIFY(fixture.press("readwiseLibrary"));
+        QTRY_VERIFY(fixture.visible("readwiseBooksPopup"));
+        QVERIFY(capture(fixture, name + "-readwise-library"));
+        QVERIFY(fixture.press("readwiseBook0"));
+        QCOMPARE(download, QString("01m6abp9t4hg5xbf6bckcn2bhe"));
+    }
+
     void kosyncManual_data() { screenshotVariants(); }
 
     void kosyncManual()

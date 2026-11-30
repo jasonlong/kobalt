@@ -1,11 +1,13 @@
 #include "ui/style/fonts.h"
 #include "kosync_page.h"
 #include "kosync_schedule_sheet.h"
+#include "readwise_book_picker.h"
 #include "ui/controls/text.h"
 #include "ui/style/styles.h"
 #include "ui/style/theme.h"
 #include "support/qt_compat.h"
 #include "support/strings.h"
+#include "sync/readwise.h"
 #include <QHideEvent>
 #include <QDynamicPropertyChangeEvent>
 #include <QVariant>
@@ -52,10 +54,31 @@ KosyncPage::KosyncPage(QWidget *parent, QWidget *overlayParent, KeyboardFactory 
     rows->addWidget(sideloadGuidance_);
     learnMore_ = ui::makeButton(this, rows, "kosyncLearnMore", strings::get("kosync.learn_more"),
                                 [this] { showSyncHelp(); });
+    serviceButton_ = ui::makeCaptionButton(this, rows, "syncService", strings::get("sync.service"),
+                                           [this] { showServiceChoices(); });
     serverButton_ = ui::makeCaptionButton(this, rows, "kosyncServer", strings::get("kosync.server"),
                                           [this] { edit(0); });
     usernameButton_ = ui::makeCaptionButton(this, rows, "kosyncUsername",
                                             strings::get("kosync.username"), [this] { edit(1); });
+    readwiseChoose_ = ui::makeButton(this, rows, "readwiseChooseBook",
+                                     strings::get("readwise.choose"), [this] {
+                                         if (readwiseBooksRequested)
+                                             readwiseBooksRequested();
+                                     });
+    readwisePicker_ = std::make_unique<ReadwiseBookPicker>(overlayParent_, makeKeyboard_);
+    readwisePicker_->chosen = [this](const QString &id) {
+        if (readwiseBookChosen)
+            readwiseBookChosen(id);
+    };
+    readwiseLibrary_ =
+            ui::makeButton(this, rows, "readwiseLibrary", strings::get("readwise.library"), [this] {
+                if (readwiseLibraryRequested)
+                    readwiseLibraryRequested();
+            });
+    readwisePicker_->downloadChosen = [this](const QString &id) {
+        if (readwiseDownloadRequested)
+            readwiseDownloadRequested(id);
+    };
     passwordButton_ = ui::makeCaptionButton(this, rows, "kosyncPassword",
                                             strings::get("kosync.password"), [this] { edit(2); });
     deviceNameButton_ =
@@ -108,8 +131,8 @@ KosyncPage::KosyncPage(QWidget *parent, QWidget *overlayParent, KeyboardFactory 
                     "background:palette(window);color:palette(window-text);} QPushButton:pressed{background:palette(midlight);}")
                     .arg(int(metrics::chrome::labelText))
                     .arg(int(metrics::chrome::inset));
-    for (auto *field : { serverButton_, usernameButton_, passwordButton_, deviceNameButton_,
-                         matchingButton_, automaticButton_ }) {
+    for (auto *field : { serviceButton_, serverButton_, usernameButton_, passwordButton_,
+                         deviceNameButton_, matchingButton_, automaticButton_ }) {
         // Override Nickel's button limits and let the server row fit its description.
         const int height = metrics::chrome::actionHeight;
         const int maximumHeight = field == serverButton_ ? QWIDGETSIZE_MAX : height;
@@ -124,7 +147,7 @@ KosyncPage::KosyncPage(QWidget *parent, QWidget *overlayParent, KeyboardFactory 
         field->setValueCaption(true);
         field->setFixedHeight(metrics::chrome::actionHeight);
     }
-    for (auto *action : { login_, sync_, logout_, learnMore_ }) {
+    for (auto *action : { login_, sync_, logout_, learnMore_, readwiseChoose_, readwiseLibrary_ }) {
         static_cast<ui::Button *>(action)->setContentAlignment(Qt::AlignLeft);
         // Match the visible leading edge of the icon to the other settings rows.
         const int inset =
@@ -191,6 +214,7 @@ void KosyncPage::setAccount(const QString &server, const QString &username, bool
                             bool automatic, const QString &system)
 {
     server_ = server;
+    readwise_ = readwise::isServer(QUrl(server));
     setServerSystem(system);
     username_ = username;
     signedIn_ = signedIn;
@@ -263,8 +287,18 @@ void KosyncPage::showSchedule()
 
 void KosyncPage::updateCaptions()
 {
+    serviceButton_->setCaption(strings::get(readwise_ ? "readwise.service" : "sync.kosync"));
+    usernameButton_->setText(strings::get(readwise_ ? "readwise.book" : "kosync.username"));
+    passwordButton_->setText(strings::get(readwise_ ? "readwise.token" : "kosync.password"));
+    login_->setText(strings::get(readwise_ ? "readwise.connect_account" : "kosync.login"));
+    if (!nativeCloudSync_)
+        description_->setText(
+                strings::get(readwise_ ? "readwise.description" : "kosync.description"));
     serverButton_->setCaption(server_.isEmpty() ? strings::get("kosync.not_set") : server_);
-    usernameButton_->setCaption(username_.isEmpty() ? strings::get("kosync.not_set") : username_);
+    usernameButton_->setCaption(
+            username_.isEmpty()
+                    ? strings::get(readwise_ ? "readwise.automatic_match" : "kosync.not_set")
+                    : username_);
     passwordButton_->setCaption(password_.isEmpty() ? strings::get("kosync.not_set")
                                                     : QStringLiteral("••••••••"));
     deviceNameButton_->setCaption(deviceName_.isEmpty() ? defaultDeviceName_ : deviceName_);
@@ -338,15 +372,21 @@ void KosyncPage::setStatus(const QString &status, bool busy)
     learnMore_->setVisible(nativeCloudSync_);
     status_->setText(status);
     status_->setVisible(!status.isEmpty());
-    serverButton_->setVisible(!nativeCloudSync_);
-    usernameButton_->setVisible(!nativeCloudSync_);
-    deviceNameButton_->setVisible(!nativeCloudSync_);
-    matchingButton_->setVisible(!nativeCloudSync_);
-    metadataOption_->setVisible(!nativeCloudSync_);
+    serviceButton_->setVisible(!nativeCloudSync_);
+    serviceButton_->setEnabled(!busy);
+    serverButton_->setVisible(!nativeCloudSync_ && !readwise_);
+    usernameButton_->setVisible(!nativeCloudSync_ && (!readwise_ || !signedIn_ || accountEdited_));
+    deviceNameButton_->setVisible(!nativeCloudSync_ && !readwise_);
+    matchingButton_->setVisible(!nativeCloudSync_ && !readwise_);
+    metadataOption_->setVisible(!nativeCloudSync_ && !readwise_);
     metadataOption_->setEnabled(!busy);
     syncInformation_->setVisible(!nativeCloudSync_);
     const bool authenticating = !nativeCloudSync_ && (!signedIn_ || accountEdited_);
     passwordButton_->setVisible(authenticating);
+    readwiseChoose_->setVisible(!nativeCloudSync_ && readwise_ && signedIn_ && !accountEdited_);
+    readwiseChoose_->setEnabled(!busy);
+    readwiseLibrary_->setVisible(!nativeCloudSync_ && readwise_ && signedIn_ && !accountEdited_);
+    readwiseLibrary_->setEnabled(!busy);
     login_->setVisible(authenticating);
     automaticButton_->setVisible(!nativeCloudSync_ && signedIn_ && !accountEdited_);
     sync_->setVisible(!nativeCloudSync_ && signedIn_ && !accountEdited_);
@@ -384,10 +424,11 @@ void KosyncPage::edit(int field)
     if (editorDialog || !makeKeyboard_)
         return;
     submitting_ = false;
-    const auto titleText = strings::get(field == 0           ? "kosync.server"
-                                                : field == 1 ? "kosync.username"
-                                                : field == 2 ? "kosync.password"
-                                                             : "kosync.device_name_title");
+    const auto titleText =
+            strings::get(field == 0           ? "kosync.server"
+                                 : field == 1 ? (readwise_ ? "readwise.book" : "kosync.username")
+                                 : field == 2 ? (readwise_ ? "readwise.token" : "kosync.password")
+                                              : "kosync.device_name_title");
     auto *dialog = new ui::ChoiceModal(overlayParent_, { {}, titleText, {} },
                                        { strings::get("common.cancel"), "kosyncEditCancel" },
                                        { strings::get("common.ok"), "kosyncEditSave" });
@@ -402,7 +443,10 @@ void KosyncPage::edit(int field)
     // Native keys have no click focus. Keep their focus fallback on the input
     // instead of repainting the modal backdrop on every press and release.
     editorDialog->setFocusProxy(editor);
-    editor->setMaxLength(field == 0 ? 2048 : field == 3 ? 128 : 256);
+    editor->setMaxLength(field == 0                        ? 2048
+                                 : field == 3              ? 128
+                                 : field == 2 && readwise_ ? 1024
+                                                           : 256);
     editor->setText(field == 0           ? server_
                             : field == 1 ? username_
                             : field == 2 ? password_
@@ -491,7 +535,9 @@ void KosyncPage::edit(int field)
             if (field == 0)
                 setServerSystem({});
             accountEdited_ = true;
-            setStatus(strings::get("kosync.account_changed"), false);
+            setStatus(
+                    strings::get(readwise_ ? "readwise.account_changed" : "kosync.account_changed"),
+                    false);
         }
         // Native submission runs inside the controller. Destroy it only after
         // its callback and any duplicate Return signal have returned.
@@ -553,6 +599,8 @@ void KosyncPage::dismissLogoutConfirmation()
 
 void KosyncPage::dismissEditor()
 {
+    if (readwisePicker_)
+        readwisePicker_->dismiss();
     dismissLogoutConfirmation();
     dismissSyncHelp();
     dismissMatchingChoices();
@@ -566,6 +614,12 @@ void KosyncPage::dismissEditor()
     keyboard_.reset();
     editorDialog->deleteLater();
     editorDialog = nullptr;
+}
+
+void KosyncPage::showReadwiseBooks(QVector<readwise::Book> books, const QString &query,
+                                   bool download)
+{
+    readwisePicker_->open(std::move(books), username_, query, download);
 }
 
 void KosyncPage::maskPassword()
@@ -598,6 +652,46 @@ void KosyncPage::showMatchingChoices()
         dismissMatchingChoices();
         if (filenameMatchingChanged)
             filenameMatchingChanged(index == 1);
+    };
+    dialog->card()->rows()->insertWidget(1, choices);
+    const int width = qMin<int>(metrics::notice::cardWidth,
+                                overlayParent_->width() - 2 * metrics::notice::sideClearance);
+    choices->setFixedHeight(choices->heightForWidth(width - 2 * metrics::control::border));
+    connect(dialog->primaryButton(), &QPushButton::clicked, this,
+            [this] { dismissMatchingChoices(); });
+    dialog->dismissed = [this] { dismissMatchingChoices(); };
+    dialog->show();
+    dialog->raise();
+}
+
+void KosyncPage::showServiceChoices()
+{
+    if (matchingDialog_)
+        return;
+    auto *dialog = new ui::NoticeModal(overlayParent_, { { }, strings::get("sync.service"), { } },
+                                       { strings::get("common.cancel"), "syncServiceCancel" });
+    matchingDialog_ = dialog;
+    dialog->setObjectName("syncServiceDialog");
+    dialog->setDimmed(true);
+    dialog->setGeometry(overlayParent_->rect());
+    auto *choices = new ui::RadioList(dialog->card());
+    choices->setMinimumRowHeight(metrics::chrome::listActionHeight);
+    choices->add("syncKosync", strings::get("sync.kosync"));
+    choices->add("syncReadwise", strings::get("readwise.service"));
+    choices->setCurrent(readwise_ ? 1 : 0);
+    choices->chosen = [this](int index) {
+        dismissMatchingChoices();
+        if (readwise_ == (index == 1))
+            return;
+        readwise_ = index == 1;
+        server_ = readwise_ ? QStringLiteral("https://readwise.io") : QString();
+        username_.clear();
+        clearPassword();
+        accountEdited_ = true;
+        setServerSystem({ });
+        updateCaptions();
+        setStatus(strings::get(readwise_ ? "readwise.account_changed" : "kosync.account_changed"),
+                  false);
     };
     dialog->card()->rows()->insertWidget(1, choices);
     const int width = qMin<int>(metrics::notice::cardWidth,

@@ -1,6 +1,7 @@
 #pragma once
 #include "kosync_lookup.h"
 #include "kosync_schedule.h"
+#include "readwise.h"
 #include <QJsonObject>
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -9,9 +10,14 @@
 #include <QPointer>
 #include <QUrl>
 #include <functional>
+#include <QSet>
 
 class QIODevice;
 class QNetworkReply;
+
+namespace kobalt::storage {
+struct ReadwiseSessionRecord;
+}
 
 namespace kobalt::kosync {
 // KOReader hashes 1 KiB samples at exponentially spaced offsets, not the whole archive.
@@ -102,8 +108,9 @@ public:
 
     bool busy() const
     {
-        return !reply_.isNull() || (!probeReply_.isNull() && !checkingSavedServer_)
-                || retryTimer_.isActive() || (lookup_ && lookup_->busy());
+        return readwiseLinkPending_ || readwiseSessionPending_ || !reply_.isNull()
+                || (!probeReply_.isNull() && !checkingSavedServer_) || retryTimer_.isActive()
+                || (lookup_ && lookup_->busy());
     }
 
     bool automatic() const { return automatic_; }
@@ -111,6 +118,31 @@ public:
     QString server() const { return server_.toString(); }
 
     QString username() const { return username_; }
+
+    bool readwise() const;
+    using Done = std::function<void(QString error)>;
+
+    void setDocument(const QByteArray &document)
+    {
+        if (activeDocument_ != document)
+            readwiseFraction_ = -1;
+        activeDocument_ = document;
+    }
+
+    QString readwiseBook() const;
+
+    void setBookMetadata(const Metadata &metadata) { readwiseMetadata_ = metadata; }
+
+    using ReadwiseLibrary = std::function<void(QVector<kobalt::readwise::Book>, QString)>;
+    void readwiseLibrary(ReadwiseLibrary done, bool refresh = false);
+    void readwiseSource(const QString &id, std::function<void(QUrl, QString)> done);
+    void linkReadwiseBook(const QString &id, Done done);
+    void syncReadwiseSessions(Done done);
+
+    int readwiseSessionsSynced() const { return readwiseSessionCount_; }
+
+    // Remember the exact Kobo anchor reached after accepting a percentage-only position.
+    void acceptedPosition(const QString &position);
 
     QString serverSystemLabel() const;
 
@@ -136,7 +168,6 @@ public:
 
     QString storageError() const { return storageError_; }
 
-    using Done = std::function<void(QString error)>;
     using ServerDetected = std::function<void(const QString &label)>;
     void login(const QString &server, const QString &username, const QString &password, Done done,
                ServerDetected detected = {});
@@ -170,6 +201,28 @@ public:
               Done done);
 
 private:
+    void loginReadwise(const QString &book, const QString &token, Done done);
+    void pullReadwise(const QByteArray &document, std::function<void(Progress, QString)> done);
+    void pushReadwise(const QByteArray &document, const Progress &progress, Done done);
+    void rememberReadwise(const QByteArray &document, const QString &position, double fraction);
+    void fetchReadwiseLibrary(const QByteArray &key, QVector<kobalt::readwise::Book> books,
+                              QSet<QString> cursors, const QString &cursor, ReadwiseLibrary done);
+    QJsonObject readwiseBooks_;
+    Metadata readwiseMetadata_;
+    bool readwiseLinkPending_ = false;
+    bool readwiseSessionPending_ = false;
+    int readwiseSessionCount_ = 0;
+    quint64 readwiseEpoch_ = 0;
+    void readwiseSessionWork(std::function<bool()> work, Done done);
+    void readwiseSessionBatch(int remaining, Done done);
+    void findReadwiseSessionBook(kobalt::storage::ReadwiseSessionRecord record,
+                                 const QString &cursor, qint64 match, QSet<QString> cursors,
+                                 Done done);
+    void checkReadwiseSession(kobalt::storage::ReadwiseSessionRecord record, Done done);
+    void sendReadwiseSession(kobalt::storage::ReadwiseSessionRecord record, Done done);
+    QByteArray activeDocument_;
+    double readwiseFraction_ = -1;
+    bool readwiseHasProgress_ = false;
     using Response = std::function<void(int, QJsonObject, QString)>;
     void observeNetworkState();
     using Discovery = std::function<void(const QUrl &, const QString &system)>;
