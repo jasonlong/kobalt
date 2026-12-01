@@ -43,6 +43,23 @@ QString profileDirectory(const QString &account)
     return QFileInfo(account).absolutePath();
 }
 
+bool optionalMiddleInitial(const QString &left, const QString &right)
+{
+    const auto a = kobalt::readwise::normalized(left);
+    const auto b = kobalt::readwise::normalized(right);
+    const auto withoutInitials = [](const QString &name) {
+        auto parts = name.split(' ');
+        for (int index = parts.size() - 2; index > 0; --index)
+            if (parts[index].size() == 1 && parts[index].at(0).isLetter())
+                parts.removeAt(index);
+        return parts.join(' ');
+    };
+    const auto shortA = withoutInitials(a), shortB = withoutInitials(b);
+    // Explicitly different initials identify different authors. Only accept
+    // an omitted initial, with the rest of the full name unchanged.
+    return !shortA.isEmpty() && shortA == shortB && (shortA == a || shortB == b);
+}
+
 QJsonObject sessionRequest(const Session &session, qint64 book, QString device)
 {
     device.replace(QStringLiteral(" Colour"), QString());
@@ -61,7 +78,7 @@ QJsonObject sessionRequest(const Session &session, qint64 book, QString device)
                         { "format", QStringLiteral("ebook") },
                         { "percent_at_start", session.startFraction },
                         { "percent_at_end", session.endFraction },
-                        { "publish_to_feed", false },
+                        { "publish_to_feed", true },
                         { "device",
                           qt::object({ { "vendor", QStringLiteral("Kobo") },
                                        { "type", QStringLiteral("E-Reader") },
@@ -147,18 +164,19 @@ void Client::readwiseSessionBatch(int remaining, Done done)
                 if (record->delivery.value("request").isObject())
                     checkReadwiseSession(*record, completed);
                 else
-                    findReadwiseSessionBook(*record, { }, 0, { }, completed);
+                    findReadwiseSessionBook(*record, { }, 0, 0, { }, completed);
             });
 }
 
 void Client::findReadwiseSessionBook(Session record, const QString &cursor, qint64 match,
-                                     QSet<QString> cursors, Done done)
+                                     qint64 ebookMatch, QSet<QString> cursors, Done done)
 {
     auto path = QStringLiteral("/books/api/v1/books?limit=100");
     if (!cursor.isEmpty())
         path += QStringLiteral("&cursor=") + encoded(cursor);
     request("GET", path, server_, { }, key_, { },
-            [this, record, match, cursors, done](int, QJsonObject result, QString error) mutable {
+            [this, record, match, ebookMatch, cursors, done](int, QJsonObject result,
+                                                             QString error) mutable {
                 if (error.isEmpty()
                     && (!result.value("results").isArray()
                         || (!result.value("next").isNull() && !result.value("next").isString())))
@@ -167,14 +185,20 @@ void Client::findReadwiseSessionBook(Session record, const QString &cursor, qint
                     const auto book = value.toObject();
                     if (book.value("status").toString() == "deleted"
                         || kobalt::readwise::normalized(book.value("title").toString())
-                                != kobalt::readwise::normalized(record.title)
-                        || kobalt::readwise::normalized(book.value("author").toString())
-                                != kobalt::readwise::normalized(record.author))
+                                != kobalt::readwise::normalized(record.title))
                         continue;
                     const auto id = qint64(book.value("id").toDouble());
-                    if (id <= 0 || (match && match != id))
-                        error = strings::get("readwise.session_no_book");
-                    match = id;
+                    const auto author = book.value("author").toString();
+                    if (kobalt::readwise::normalized(author)
+                        == kobalt::readwise::normalized(record.author)) {
+                        if (id <= 0 || (match && match != id))
+                            error = strings::get("readwise.session_no_book");
+                        match = id;
+                    } else if (book.value("product").toObject().value("format").toString()
+                                       == "ebook"
+                               && optionalMiddleInitial(author, record.author)) {
+                        ebookMatch = id > 0 && (!ebookMatch || ebookMatch == id) ? id : -1;
+                    }
                 }
                 const auto next = result.value("next");
                 if (!error.isEmpty()) {
@@ -192,9 +216,11 @@ void Client::findReadwiseSessionBook(Session record, const QString &cursor, qint
                         return;
                     }
                     cursors.insert(cursor);
-                    findReadwiseSessionBook(record, cursor, match, cursors, done);
+                    findReadwiseSessionBook(record, cursor, match, ebookMatch, cursors, done);
                     return;
                 }
+                if (!match && ebookMatch > 0)
+                    match = ebookMatch;
                 if (!match) {
                     done(strings::get("readwise.session_no_book"));
                     return;
@@ -254,6 +280,12 @@ void Client::checkReadwiseSession(Session record, Done done)
 
 void Client::sendReadwiseSession(Session record, Done done)
 {
+    // A known rejection may have been queued by the older private-session
+    // build. Only a confirmed-absent request reaches this send path; uncertain
+    // deliveries still require reconciliation instead of another POST.
+    auto body = record.delivery.value("request").toObject();
+    body["publish_to_feed"] = true;
+    record.delivery["request"] = body;
     record.delivery["state"] = QStringLiteral("uncertain");
     readwiseSessionWork(
             [directory = profileDirectory(accountPath_), record] {

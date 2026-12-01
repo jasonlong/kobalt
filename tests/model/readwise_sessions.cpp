@@ -2,6 +2,7 @@
 #include "storage/reader_storage.h"
 #include "storage/reading_history.h"
 #include "storage/profile_database.h"
+#include "storage/readwise_sessions.h"
 #include "check.h"
 #include "kosync_reply.h"
 #include <QCoreApplication>
@@ -19,7 +20,7 @@ class Network final : public QNetworkAccessManager
 {
 public:
     int writes = 0, status = 200;
-    bool commit = true, duplicate = false, invalidSessionList = false;
+    bool commit = true, duplicate = false, invalidSessionList = false, middleInitial = false;
     QJsonObject sent;
     QJsonArray sessions;
 
@@ -53,9 +54,18 @@ protected:
                               { "title", "Public Access Afterworld" },
                               { "author", "Jane Schoenbrun" },
                               { "status", "currently_reading" } };
+            if (middleInitial) {
+                book["author"] = QStringLiteral("Jane Q. Schoenbrun");
+                book["product"] = QJsonObject{ { "format", "ebook" } };
+            }
             QJsonArray books{ book };
             if (duplicate) {
                 book["id"] = 9601166;
+                books.append(book);
+            }
+            if (middleInitial) {
+                book["id"] = 9601167;
+                book["product"] = QJsonObject{ { "format", "hardback" } };
                 books.append(book);
             }
             result = { { "results", books }, { "next", QJsonValue() } };
@@ -96,7 +106,9 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     for (const auto &scenario :
          { QString("success"), QString("lost-response"), QString("unconfirmed"), QString("retry"),
-           QString("ambiguous"), QString("invalid-session-list") }) {
+           QString("ambiguous"), QString("invalid-session-list"), QString("short"),
+           QString("middle-initial"), QString("ambiguous-initial"),
+           QString("different-initial") }) {
         QTemporaryDir directory;
         storage::Paths paths;
         paths.directory = directory.path();
@@ -109,20 +121,26 @@ int main(int argc, char **argv)
                                      { "automatic", true } }),
                 "save session account fixture");
         qint64 utc = 1796050000000;
+        const qint64 active = scenario == "short" ? 10000 : 120000;
+        const qint64 wall = scenario == "short" ? 10000 : 180000;
         ReadingHistory history(directory.path(), "book", QByteArray(64, 'a'), "book.epub",
-                               "Public Access Afterworld", "Jane Schoenbrun", [&] { return utc; });
+                               "Public Access Afterworld",
+                               scenario == "different-initial" ? "Jane R. Schoenbrun"
+                                                               : "Jane Schoenbrun",
+                               [&] { return utc; });
         history.start(0, "/begin", 0.1);
-        utc += 180000;
-        history.update(120000, "/end", 0.12);
-        history.stop(120000, "/end", 0.12);
-        require(history.save(), "save a finished two-minute session with one minute paused");
+        utc += wall;
+        history.update(active, "/end", 0.12);
+        history.stop(active, "/end", 0.12);
+        require(history.save(), "save a completed session with observed timing and progress");
         Network network;
         network.status = scenario == "lost-response" || scenario == "unconfirmed" ? 500
                 : scenario == "retry"                                             ? 429
                                                                                   : 200;
         network.commit = scenario != "unconfirmed" && scenario != "retry";
-        network.duplicate = scenario == "ambiguous";
+        network.duplicate = scenario == "ambiguous" || scenario == "ambiguous-initial";
         network.invalidSessionList = scenario == "invalid-session-list";
+        network.middleInitial = scenario.endsWith("initial");
         {
             kosync::Client client(paths.syncAccount(), nullptr, &network);
             client.setDefaultDeviceName("Kobo Libra Colour (Kobalt)");
@@ -139,27 +157,49 @@ int main(int argc, char **argv)
             if (scenario == "invalid-session-list") {
                 require(!error.isEmpty() && network.writes == 0,
                         "an incomplete session lookup cannot authorize a potentially duplicate upload");
-            } else if (scenario == "ambiguous") {
+            } else if (network.duplicate || scenario == "different-initial") {
                 require(!error.isEmpty() && network.writes == 0,
-                        "ambiguous Books editions do not receive session data");
+                        "ambiguous editions and explicitly different authors do not receive session data");
             } else {
                 require(network.writes == 1, "one completed session makes one POST");
-                require(network.sent.value("paused_seconds").toInt() == 60
+                require(network.sent.value("paused_seconds").toInt() == (wall - active) / 1000
+                                && network.sent.value("book_id").toInt() == 9601165
                                 && network.sent.value("percent_at_start").toDouble() == 0.1
                                 && network.sent.value("percent_at_end").toDouble() == 0.12
-                                && network.sent.value("publish_to_feed").toBool(true) == false,
-                        "session duration subtracts pauses and never posts to the social feed");
+                                && network.sent.value("publish_to_feed").isBool()
+                                && network.sent.value("publish_to_feed").toBool(),
+                        "session duration subtracts pauses and publishes to the feed like native reading");
                 require(network.sent.value("device").toObject().value("model").toString()
                                 == "Libra (modded Kobalt)",
                         "the requested reader name is sent without Colour");
-                if (scenario != "success")
+                if (network.status != 200)
                     require(!error.isEmpty(), "failed delivery does not claim success");
+                else
+                    require(error.isEmpty(),
+                            "short sessions and unique ebook matches are delivered");
+                if (scenario == "retry") {
+                    storage::RecordWriter writer;
+                    require(writer.writeNow([&] {
+                        storage::ReadwiseSessionRecord record;
+                        bool found = false;
+                        if (!storage::nextReadwiseSession(directory.path(), &record, &found)
+                            || !found)
+                            return false;
+                        auto request = record.delivery.value("request").toObject();
+                        request["publish_to_feed"] = false;
+                        record.delivery["request"] = request;
+                        return storage::saveReadwiseSessionDelivery(directory.path(), record.id,
+                                                                    record.delivery);
+                    }),
+                            "represent a rejected private request queued by the older fork");
+                }
                 network.status = 200;
                 network.commit = true;
                 sync();
                 if (scenario == "retry")
-                    require(error.isEmpty() && network.writes == 2 && network.sessions.size() == 1,
-                            "a known rejection can retry without duplicating a stored session");
+                    require(error.isEmpty() && network.writes == 2 && network.sessions.size() == 1
+                                    && network.sent.value("publish_to_feed").toBool(),
+                            "a rejected legacy request retries with publication and no duplicate session");
                 else if (scenario == "unconfirmed")
                     require(!error.isEmpty() && network.writes == 1,
                             "an uncertain delivery is not posted again when remote confirmation is absent");

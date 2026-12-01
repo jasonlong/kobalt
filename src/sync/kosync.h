@@ -216,8 +216,8 @@ private:
     void readwiseSessionWork(std::function<bool()> work, Done done);
     void readwiseSessionBatch(int remaining, Done done);
     void findReadwiseSessionBook(kobalt::storage::ReadwiseSessionRecord record,
-                                 const QString &cursor, qint64 match, QSet<QString> cursors,
-                                 Done done);
+                                 const QString &cursor, qint64 match, qint64 ebookMatch,
+                                 QSet<QString> cursors, Done done);
     void checkReadwiseSession(kobalt::storage::ReadwiseSessionRecord record, Done done);
     void sendReadwiseSession(kobalt::storage::ReadwiseSessionRecord record, Done done);
     QByteArray activeDocument_;

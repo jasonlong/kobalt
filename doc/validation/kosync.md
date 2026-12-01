@@ -12,7 +12,7 @@ These checks cover KOSync accounts, automatic and manual sync, sync moments and 
 | --- | --- |
 | `model.kosync` | The sync client: document identity, accounts, schedule, the opt-in document metadata, responses, retries and hostname lookups |
 | `model.readwise` | Direct Reader API transport, conservative paginated book discovery, selected links, original-file URL checks, fractional progress, phone-change conflicts and persisted local acknowledgements |
-| `model.readwise-sessions` | Completed-session fractions and timing, Books matching, private session payloads, durable acknowledgements and duplicate protection after lost responses or rejected requests |
+| `model.readwise-sessions` | Completed-session fractions and timing, Books matching, feed publication, durable acknowledgements and duplicate protection after lost responses or rejected requests |
 | `desktop.kosyncReadwise` | Service selection, the masked token editor, searchable book linking and library selection across gallery viewports |
 | `model.sync-coordinator` | Book-scoped attempts, late connection answers, hidden readiness, final-upload handoffs and the reader's document metadata in uploads, without a reader window |
 | `desktop.syncChoiceView` | The choice's scales and their thresholds, the jump label, chapter starts and parents in nested contents, and the sync time text, with a long synthetic book |

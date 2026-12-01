@@ -21,7 +21,7 @@ bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record
                     "FROM reading_sessions r JOIN profile_state p ON p.name='reading-percent:'||r.id "
                     "LEFT JOIN profile_state s ON s.name='readwise-session-sent:'||r.id "
                     "LEFT JOIN profile_state d ON d.name='readwise-session:'||r.id "
-                    "WHERE r.status IN ('completed','interrupted') AND r.active_ms>=120000 AND s.name IS NULL "
+                    "WHERE r.status IN ('completed','interrupted') AND r.active_ms>=1000 AND s.name IS NULL "
                     "ORDER BY r.started DESC,r.id"))
             return false;
         while (query.next()) {
