@@ -45,7 +45,7 @@ Optional fields survive supported account edits.
 
 Reading sessions remain in the profile database. Optional format-1 `reading-percent:<UUID>` records store the observed start and end fractions. `readwise-session:<UUID>` records keep an immutable request, a SHA-256 account-key identity and delivery state. They never store the token. A separate `readwise-session-sent:<UUID>` marker prevents resending confirmed deliveries after credential changes. Unsupported record formats are left untouched.
 
-The profile writer selects eligible completed sessions and writes delivery state. An uncertain request must be found in Readwise's session list before it is marked sent; it is not blindly retried. A known rejection can be retried after a remote lookup. Old sessions without fractions cannot be reconstructed reliably and remain local. No SQLite schema version changes.
+The profile writer selects eligible completed sessions and writes delivery state. Reading duration uses a monotonic clock, independently of the UTC observations. A duration slightly longer than the UTC interval does not discard the session: the upload keeps the recorded UTC boundaries and clamps pause time to zero. An uncertain request must be found in Readwise's session list before it is marked sent; it is not blindly retried. A known rejection can be retried after a remote lookup. Old sessions without fractions cannot be reconstructed reliably and remain local. No SQLite schema version changes.
 
 ## Android preferences
 

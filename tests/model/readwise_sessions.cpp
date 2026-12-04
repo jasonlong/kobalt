@@ -107,8 +107,8 @@ int main(int argc, char **argv)
     for (const auto &scenario :
          { QString("success"), QString("lost-response"), QString("unconfirmed"), QString("retry"),
            QString("ambiguous"), QString("invalid-session-list"), QString("short"),
-           QString("middle-initial"), QString("ambiguous-initial"),
-           QString("different-initial") }) {
+           QString("middle-initial"), QString("ambiguous-initial"), QString("different-initial"),
+           QString("clock-drift"), QString("clock-jump") }) {
         QTemporaryDir directory;
         storage::Paths paths;
         paths.directory = directory.path();
@@ -120,9 +120,15 @@ int main(int argc, char **argv)
                                      { "device_id", "session-fixture" },
                                      { "automatic", true } }),
                 "save session account fixture");
-        qint64 utc = 1796050000000;
-        const qint64 active = scenario == "short" ? 10000 : 120000;
-        const qint64 wall = scenario == "short" ? 10000 : 180000;
+        qint64 utc = scenario == "clock-drift" ? 1796050000281 : 1796050000000;
+        const qint64 active = scenario == "short" ? 10000
+                : scenario == "clock-drift"       ? 1472141
+                                                  : 120000;
+        const qint64 wall = scenario == "short" ? 10000
+                : scenario == "clock-drift"     ? 1471896
+                : scenario == "clock-jump"      ? 90000
+                                                : 180000;
+        const int expectedPaused = scenario == "short" || scenario.startsWith("clock-") ? 0 : 60;
         ReadingHistory history(directory.path(), "book", QByteArray(64, 'a'), "book.epub",
                                "Public Access Afterworld",
                                scenario == "different-initial" ? "Jane R. Schoenbrun"
@@ -162,13 +168,21 @@ int main(int argc, char **argv)
                         "ambiguous editions and explicitly different authors do not receive session data");
             } else {
                 require(network.writes == 1, "one completed session makes one POST");
-                require(network.sent.value("paused_seconds").toInt() == (wall - active) / 1000
+                require(network.sent.value("paused_seconds").toInt() == expectedPaused
                                 && network.sent.value("book_id").toInt() == 9601165
                                 && network.sent.value("percent_at_start").toDouble() == 0.1
                                 && network.sent.value("percent_at_end").toDouble() == 0.12
                                 && network.sent.value("publish_to_feed").isBool()
                                 && network.sent.value("publish_to_feed").toBool(),
                         "session duration subtracts pauses and publishes to the feed like native reading");
+                if (scenario.startsWith("clock-")) {
+                    const auto start = QDateTime::fromString(
+                            network.sent.value("started_at").toString(), Qt::ISODate);
+                    const auto end = QDateTime::fromString(
+                            network.sent.value("ended_at").toString(), Qt::ISODate);
+                    require(start.secsTo(end) == (scenario == "clock-drift" ? 1472 : 90),
+                            "clock-adjusted sessions preserve their observed UTC boundaries");
+                }
                 require(network.sent.value("device").toObject().value("model").toString()
                                 == "Libra (modded Kobalt)",
                         "the requested reader name is sent without Colour");

@@ -44,8 +44,11 @@ bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record
             row.active = query.value(5).toLongLong();
             row.startFraction = first.toDouble();
             row.endFraction = last.toDouble();
+            // Active reading uses a monotonic clock; UTC observations can
+            // drift or be corrected independently. The request clamps pause
+            // time to zero without discarding the recorded session.
             if (row.id.isEmpty() || row.title.isEmpty() || row.author.isEmpty() || row.started <= 0
-                || row.ended <= row.started || row.active > row.ended - row.started)
+                || row.ended <= row.started)
                 continue;
             if (!query.value(8).isNull()) {
                 const auto delivery = query.value(9).toByteArray();
