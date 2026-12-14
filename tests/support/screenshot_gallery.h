@@ -404,6 +404,8 @@ inline QMap<QString, QString> makeScreenshotTitles()
         { "readwise-book-search", "Search Readwise books" },
         { "readwise-book-filtered", "Filtered Readwise book choice" },
         { "readwise-library", "Download from the Readwise library" },
+        { "readwise-store", "Choose a Readwise EPUB for a Kobo purchase" },
+        { "readwise-store-linked", "Readwise sync for a linked Kobo purchase" },
         { "kosync-logout", "KOSync sign-out confirmation" },
         { "kosync-failure", "Sync failure guidance" },
         { "kosync-no-connection", "Sync without a connection" },

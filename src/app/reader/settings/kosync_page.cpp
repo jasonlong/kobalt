@@ -259,10 +259,12 @@ void KosyncPage::detach()
     readwiseDownloadRequested = {};
 }
 
-void KosyncPage::setNativeCloudSync(const NativeSyncPolicy &policy, ReaderBrand brand)
+void KosyncPage::setNativeCloudSync(const NativeSyncPolicy &policy, ReaderBrand brand,
+                                    bool storeReadwise)
 {
     dismissEditor();
     nativeCloudSync_ = policy.enabled;
+    storeReadwise_ = nativeCloudSync_ && storeReadwise;
     if (nativeCloudSync_) {
         const auto key = policy.descriptionKey;
         const bool builtIn = key.isEmpty() || key == QLatin1String("kosync.native_sync");
@@ -357,7 +359,10 @@ void KosyncPage::updateCaptions()
     usernameButton_->setText(strings::get(readwise_ ? "readwise.book" : "kosync.username"));
     passwordButton_->setText(strings::get(readwise_ ? "readwise.token" : "kosync.password"));
     login_->setText(strings::get(readwise_ ? "readwise.connect_account" : "kosync.login"));
-    if (!nativeCloudSync_)
+    if (storeReadwise_)
+        description_->setText(strings::get(username_.isEmpty() ? "readwise.store_choose"
+                                                               : "readwise.store_linked"));
+    else if (!nativeCloudSync_)
         description_->setText(
                 strings::get(readwise_ ? "readwise.description" : "kosync.description"));
     serverButton_->setCaption(server_.isEmpty() ? strings::get("kosync.not_set") : server_);
@@ -434,8 +439,9 @@ void KosyncPage::syncNow()
 
 void KosyncPage::setStatus(const QString &status, bool busy)
 {
-    description_->setVisible(!nativeCloudSync_);
-    nativeSyncNotice_->setVisible(nativeCloudSync_);
+    const bool nativeNotice = nativeCloudSync_ && !storeReadwise_;
+    description_->setVisible(!nativeNotice);
+    nativeSyncNotice_->setVisible(nativeNotice);
     status_->setText(status);
     status_->setVisible(!status.isEmpty());
     serviceButton_->setVisible(!nativeCloudSync_);
@@ -446,26 +452,26 @@ void KosyncPage::setStatus(const QString &status, bool busy)
     matchingButton_->setVisible(!nativeCloudSync_ && !readwise_);
     metadataOption_->setVisible(!nativeCloudSync_ && !readwise_);
     metadataOption_->setEnabled(!busy);
-    syncInformation_->setVisible(!nativeCloudSync_);
+    syncInformation_->setVisible(!nativeNotice);
     const bool authenticating = !nativeCloudSync_ && (!signedIn_ || accountEdited_);
     passwordButton_->setVisible(authenticating);
-    readwiseChoose_->setVisible(!nativeCloudSync_ && readwise_ && signedIn_ && !accountEdited_);
+    readwiseChoose_->setVisible(!nativeNotice && readwise_ && signedIn_ && !accountEdited_);
     readwiseChoose_->setEnabled(!busy);
-    readwiseLibrary_->setVisible(!nativeCloudSync_ && readwise_ && signedIn_ && !accountEdited_);
+    readwiseLibrary_->setVisible(!nativeNotice && readwise_ && signedIn_ && !accountEdited_);
     readwiseLibrary_->setEnabled(!busy);
     login_->setVisible(authenticating);
-    automaticButton_->setVisible(!nativeCloudSync_ && signedIn_ && !accountEdited_);
-    sync_->setVisible(!nativeCloudSync_ && signedIn_ && !accountEdited_);
+    automaticButton_->setVisible(syncReady());
+    sync_->setVisible(syncReady());
     logout_->setVisible(!nativeCloudSync_ && signedIn_);
-    lastSync_->setVisible(signedIn_ && !accountEdited_);
+    lastSync_->setVisible(syncReady());
     for (auto *button :
          { static_cast<QPushButton *>(serverButton_), static_cast<QPushButton *>(usernameButton_),
            static_cast<QPushButton *>(passwordButton_),
            static_cast<QPushButton *>(deviceNameButton_),
            static_cast<QPushButton *>(matchingButton_), login_ })
         button->setEnabled(!busy);
-    automaticButton_->setEnabled(!busy && signedIn_ && !accountEdited_);
-    sync_->setEnabled(!busy && signedIn_ && !accountEdited_);
+    automaticButton_->setEnabled(!busy && syncReady());
+    sync_->setEnabled(!busy && syncReady());
     logout_->setEnabled(!busy && signedIn_);
     if (!logout_->isEnabled() || nativeCloudSync_)
         dismissLogoutConfirmation();

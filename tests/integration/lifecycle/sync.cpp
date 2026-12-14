@@ -1,5 +1,6 @@
 #include "suite.h"
 #include "fixture.h"
+#include "app/reader/settings/kosync_page.h"
 
 using namespace lifecycle;
 
@@ -205,6 +206,71 @@ void ReaderLifecycleTests::kosyncReadwiseSetup()
     QCOMPARE(service->caption(), strings::get("readwise.service"));
     QCOMPARE(book->caption(), id);
     QVERIFY(window->findChild<QPushButton *>("kosyncLogin")->isHidden());
+}
+
+// A Kobo purchase needs an explicit Reader link before its first progress exchange.
+void ReaderLifecycleTests::kosyncReadwiseStore()
+{
+    const auto paths = testPaths();
+    QVERIFY(storage::writeJson(paths.syncAccount(),
+                               { { "schema", 3 },
+                                 { "server", "https://readwise.io" },
+                                 { "username", "Readwise" },
+                                 { "key", "Token fixture-token" },
+                                 { "automatic", true },
+                                 { "device_id", "store-reader" } }));
+    const QString id = "01m889j5q86dzfyy97cw53x0md";
+    auto http = std::make_shared<KosyncHttpState>();
+    http->readBody = QByteArray("{\"results\":[{\"id\":\"") + id.toUtf8()
+            + "\",\"category\":\"epub\",\"reading_progress\":0.25}]}";
+    ReaderFixture host(paths, testFonts, testPlaceholder);
+    host.progress = std::make_shared<test::HostProgress>();
+    host.progress->current.book = "kobo-store-id";
+    host.configureServices = [&](ReaderHostServices &services) {
+        services.hardware.brand = ReaderBrand::Kobo;
+        services.integrations.kosyncHttp = [http] { return std::make_unique<KosyncHttp>(http); };
+    };
+    CloseHost cleanup{ host };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(textBook, nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    QVERIFY(host.book()->usesNativeCloudSync());
+    bool ready = false;
+    host.window()->preparePresentation([&](bool presented) { ready = presented; });
+    QVERIFY(ready);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QVERIFY(buildKosyncPage(host));
+    auto *page =
+            dynamic_cast<reader::KosyncPage *>(host.window()->findChild<QWidget *>("kosyncPage"));
+    QVERIFY(page);
+    auto *choose = page->findChild<QPushButton *>("readwiseChooseBook");
+    auto *now = page->findChild<QPushButton *>("kosyncNow");
+    QVERIFY(choose && !choose->isHidden());
+    QVERIFY(now && now->isHidden() && !page->syncReady());
+    QCOMPARE(http->requests, 0);
+    page->readwiseBookChosen(id);
+    QTRY_VERIFY(page->syncReady() && !now->isHidden() && now->isEnabled());
+    kosync::Client saved(paths.syncAccount());
+    saved.setDocument(host.session()->syncDigest());
+    QVERIFY(saved.readwiseBook().isEmpty());
+    saved.setDocument("kobo:" + host.session()->syncDigest());
+    QCOMPARE(saved.readwiseBook(), id);
+    QCOMPARE(http->requests, 0);
+    const auto before = host.session()->state().value("position").toString();
+    now->click();
+    QTRY_VERIFY(host.window()->findChild<QWidget *>("kosyncChoice"));
+    QCOMPARE(host.session()->state().value("position").toString(), before);
+    QCOMPARE(http->requests, 1);
+    QCOMPARE(http->uploads, 0);
+    auto *resume = host.window()->findChild<QPushButton *>("kosyncResume");
+    QTRY_VERIFY(resume && resume->isEnabled());
+    resume->click();
+    QTRY_VERIFY(!host.session()->busy()
+                && host.session()->state().value("position").toString() != before);
+    QCOMPARE(http->uploads, 0);
+    QVERIFY(host.book()->usesNativeCloudSync());
 }
 
 void ReaderLifecycleTests::kosyncSignInValidation_data()

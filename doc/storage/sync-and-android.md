@@ -27,7 +27,7 @@ Optional fields survive supported account edits.
 | `wake_wifi` | Boolean | `false` | Lets periodic syncs turn on Wi-Fi. |
 | `sync_on_open`, `sync_on_sleep_wake`, `sync_on_close` | Boolean | `true` | Turn each sync moment on or off. |
 | `auto_apply_forward` | Boolean | `false` | Applies a later reading position during automatic sync. |
-| `readwise_books` | Object | empty | Document hashes map to a matched or selected Reader EPUB `id`, the last confirmed remote `fraction` and its exact local `position`. Baselines are queued on the account writer and merged with the latest file. Changing tokens clears mappings from the previous account. |
+| `readwise_books` | Object | empty | Document hashes map to a matched or selected Reader EPUB `id`, the last confirmed remote `fraction` and its exact local `position`. A Kobo purchase uses the binary digest prefixed with `kobo:` so it cannot inherit a sideloaded copy’s automatic link. Baselines are queued on the account writer and merged with the latest file. Changing tokens clears mappings from the previous account. |
 
 - Invalid values for every field except `match_method` use the default and do not block writes.
 - Accounts saved before `sync_interval_minutes` existed sync every 15 minutes while reading. Before, they synced on every page.

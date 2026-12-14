@@ -181,6 +181,7 @@ private slots:
     void kosyncAccountGating_data();
     void kosyncAccountGating();
     void kosyncReadwiseSetup();
+    void kosyncReadwiseStore();
     void kosyncSignInValidation_data();
     void kosyncSignInValidation();
     void kosyncAutoApplyForward_data();

@@ -125,6 +125,8 @@ private:
     bool promptDeferred = false;
     bool comparing = false;
 
+    bool storeReadwise() const;
+    bool nativeOnly() const;
     bool automatic() const;
     QByteArray document() const;
     double percentage() const;

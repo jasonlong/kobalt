@@ -48,6 +48,21 @@ KosyncController::~KosyncController()
     }
 }
 
+bool KosyncController::storeReadwise() const
+{
+    return book.usesNativeCloudSync() && brand == ReaderBrand::Kobo && client->signedIn()
+            && client->readwise();
+}
+
+bool KosyncController::nativeOnly() const
+{
+    // Store copies have their own progress service. Never auto-match them to
+    // a Reader EPUB or send progress until the reader has chosen an edition.
+    if (!book.usesNativeCloudSync())
+        return false;
+    return !storeReadwise() || readwise::bookId(client->readwiseBook()).isEmpty();
+}
+
 bool KosyncController::automatic() const
 {
     // Performance runs can pause automatic syncs for the whole process.
@@ -63,7 +78,7 @@ bool KosyncController::automaticAccount() const
 bool KosyncController::manualAvailable() const
 {
     return client && features::enabled(preferences, features::Kosync) && client->signedIn()
-            && !client->automatic() && !book.usesNativeCloudSync();
+            && !client->automatic() && !nativeOnly();
 }
 
 bool KosyncController::busy() const
@@ -218,6 +233,9 @@ void KosyncController::showSettings()
 
 QByteArray KosyncController::document() const
 {
+    // An identical sideloaded EPUB may already have an automatic link.
+    if (storeReadwise() && !session->syncDigest().isEmpty())
+        return QByteArray("kobo:") + session->syncDigest();
     return client->filenameMatching() ? session->syncFilenameDigest() : session->syncDigest();
 }
 
@@ -261,6 +279,7 @@ void KosyncController::initialize(ReadingPage &readingPage, const ReaderIntegrat
     if (integrations.kosyncHttp)
         http = integrations.kosyncHttp();
     client = std::make_unique<kosync::Client>(book.paths().syncAccount(), nullptr, http.get());
+    client->setDocument(document());
     using Coordinator = kosync::SyncCoordinator;
     coordinator = std::make_unique<Coordinator>(
             *client, integrations.syncNetwork,
@@ -324,14 +343,12 @@ void KosyncController::initialize(ReadingPage &readingPage, const ReaderIntegrat
                 }
                 }
             },
-            features::enabled(preferences, features::Kosync) && client->signedIn()
-                    && !book.usesNativeCloudSync(),
+            features::enabled(preferences, features::Kosync) && client->signedIn() && !nativeOnly(),
             &surface);
-    client->setDocument(document());
     client->setBookMetadata({ session->syncFilename(), session->title(), session->author() });
     client->setDefaultDeviceName(deviceName.isEmpty() ? QStringLiteral("Kobalt")
                                                       : deviceName + QStringLiteral(" (Kobalt)"));
-    const auto status = book.usesNativeCloudSync()
+    const auto status = book.usesNativeCloudSync() && !storeReadwise()
             ? strings::get("kosync.native_sync")
             : strings::get(client->signedIn() ? "kosync.signed_in" : "kosync.signed_out");
     setStatus(client->storageError().isEmpty() ? status : client->storageError());
@@ -364,7 +381,7 @@ void KosyncController::attachSettings(SettingsPanel &settings)
     };
     settings.zenPage.syncRequested = [this] { synchronize(true); };
     settings.zenPage.scheduleRequested = [this, &settings] {
-        if (!client->signedIn() || book.nativeSyncPolicy().enabled || coordinator->busy())
+        if (!client->signedIn() || nativeOnly() || coordinator->busy())
             return;
         const bool preview = callbacks.ereaderPreview();
         settings.kosyncSchedule.open(
@@ -409,7 +426,7 @@ void KosyncController::attachPage(KosyncPage &panel)
     settingsPage = &panel;
     settingsPage->tabOpened = [this] { detectServer(); };
     settingsPage->stateChanged = [this] { callbacks.showZenSettings(); };
-    settingsPage->setNativeCloudSync(book.nativeSyncPolicy(), brand);
+    settingsPage->setNativeCloudSync(book.nativeSyncPolicy(), brand, storeReadwise());
     refreshAccount();
     const auto library = [this](bool download) {
         if (coordinator->busy())
@@ -579,7 +596,7 @@ void KosyncController::showZenSync(SettingsPanel &settings)
         settings.setZenSync(settingsPage->syncReady(), settingsPage->syncEnabled(),
                             settingsPage->lastSyncText(), settingsPage->automaticCaption());
     } else {
-        const bool ready = client->signedIn() && !book.nativeSyncPolicy().enabled;
+        const bool ready = client->signedIn() && !nativeOnly();
         settings.setZenSync(
                 ready, ready && !coordinator->busy(), KosyncPage::lastSyncText(client->lastSync()),
                 KosyncPage::automaticCaption(client->automatic(), client->schedule(),
@@ -635,10 +652,9 @@ void KosyncController::requestManual()
 
 void KosyncController::preparePresentation(std::function<void(bool)> finished)
 {
-    if (brand == ReaderBrand::PocketBook || syncStarted || book.usesNativeCloudSync()
-        || !client->signedIn() || !automatic() || !client->schedule().onOpen
-        || book.pendingProgress() || book.deviceTransition() || session->pages() <= 0
-        || session->temporaryTypography()) {
+    if (brand == ReaderBrand::PocketBook || syncStarted || nativeOnly() || !client->signedIn()
+        || !automatic() || !client->schedule().onOpen || book.pendingProgress()
+        || book.deviceTransition() || session->pages() <= 0 || session->temporaryTypography()) {
         finished(true);
         return;
     }
@@ -666,7 +682,7 @@ void KosyncController::synchronize(bool interactive)
         syncStarted = true;
         return;
     }
-    if (book.usesNativeCloudSync()) {
+    if (nativeOnly()) {
         syncStarted = true;
         if (interactive)
             setStatus(strings::get("kosync.native_sync"));
@@ -819,10 +835,9 @@ void KosyncController::flush(std::function<void()> finished, bool enabled)
 {
     // Lifecycle policy stays here. The coordinator owns cancellation, the
     // existing connection and the bounded handoff from an older upload.
-    const bool eligible = enabled && !book.usesNativeCloudSync() && client->signedIn()
-            && automatic() && !book.pendingProgress() && !session->temporaryTypography()
-            && session->pages() > 0 && !document().isEmpty()
-            && !session->state().value("position").toString().isEmpty();
+    const bool eligible = enabled && !nativeOnly() && client->signedIn() && automatic()
+            && !book.pendingProgress() && !session->temporaryTypography() && session->pages() > 0
+            && !document().isEmpty() && !session->state().value("position").toString().isEmpty();
     coordinator->flush(eligible, std::move(finished));
 }
 
@@ -837,7 +852,8 @@ bool KosyncController::choiceReady() const
 
 bool KosyncController::canAutoApply() const
 {
-    return coordinator->automaticCandidate() && automatic() && client->schedule().autoApplyForward;
+    return !storeReadwise() && coordinator->automaticCandidate() && automatic()
+            && client->schedule().autoApplyForward;
 }
 
 void KosyncController::showChoice()

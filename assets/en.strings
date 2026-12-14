@@ -89,6 +89,8 @@
 "readwise.connect" = "Connect this book";
 "readwise.connect_account" = "Connect Readwise";
 "readwise.automatic_match" = "Match automatically by title and author";
+"readwise.store_choose" = "Kobo syncs this book. Choose the matching EPUB to sync your reading position with Readwise Books too.";
+"readwise.store_linked" = "Kobo and Readwise Books both sync this book. If the positions differ, you can choose where to resume.";
 "readwise.choose" = "Choose Readwise book";
 "readwise.choose_hint" = "Choose the same edition you are reading on this device.";
 "readwise.library" = "Readwise library";

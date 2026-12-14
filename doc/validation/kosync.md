@@ -20,6 +20,7 @@ These checks cover KOSync accounts, automatic and manual sync, sync moments and 
 | `component.kosync-ui` | The KOSync Settings tab with the Send document metadata checkbox, the Automatic sync sheet, the password editor, late editor callbacks and the sync notice |
 | `platform.native-sync-network` | The Kobo connection controller, Wi-Fi release, the Kobo side of the Wi-Fi power saver and the hold on Nickel's background connections |
 | `lifecycle.kosyncAccountGating` | No sync work without a usable account, and the toolbar sync button |
+| `lifecycle.kosyncReadwiseStore` | Explicit Reader linking and position choice on a Kobo-managed book |
 | `lifecycle.kosyncSignInValidation` | Missing password, retries with retained drafts after a failed sign-in, unchanged account edits, and clearing the draft on sign-in and sign-out |
 | `lifecycle.kosyncPasswordSleep` | Sleep dismisses the editor and clears its draft before wake |
 | `lifecycle.kosyncBackgroundWifi` | Periodic syncs and their silent Wi-Fi connection |

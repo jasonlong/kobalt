@@ -8,6 +8,7 @@ System > Hidden features > KOSync hides the Sync page and manual button and stop
 
 - Open Settings → Sync → Sync service → Readwise Books / Reader. Enter your personal access token from [Readwise](https://readwise.io/access_token) and connect. The token is reused across books. Connecting replaces the active KOSync account; CrossPoint is not involved.
 - On the first sync of an unlinked book, Kobalt looks for one EPUB with the same title and author in Reader. Matching ignores case, punctuation and spacing. Missing authors, different metadata and duplicate matches require a choice; Kobalt never guesses between editions. Use the same edition on both devices.
+- For a Kobo Store or Kobo Cloud book, sign in to Readwise on a sideloaded book first. Open the Kobo copy, go to Settings → Sync → Choose Readwise book and select the matching EPUB. Tap Sync now and close Settings to choose where to resume. Kobo still syncs the book. When positions conflict, the reader asks before jumping, even if automatic forward jumps are enabled.
 - Choose Readwise book opens a searchable list to link or correct the current book. Search accepts a title or author. The optional Reader link field also accepts a document ID.
 - Readwise library lists the account's EPUBs for download. Selecting one opens its original file in Kobo's browser, using the existing download and library import flow. Readwise's temporary file URL does not contain the account token. Some books, including previews, do not offer a downloadable original. The native browser's download and import behavior needs a physical Kobo check.
 - Progress goes directly to the [Reader API](https://readwise.io/reader_api), with the full decimal fraction. The existing automatic schedule, manual button and conflict choice apply in both directions. A phone update can move the Kobo forward or backward after confirmation.
@@ -43,8 +44,8 @@ System > Hidden features > KOSync hides the Sync page and manual button and stop
 - The password editor starts with masked text. Tap Show to reveal the password and Hide to mask it again. Both actions keep the cursor, selection and keyboard in place. Closing the editor or moving the app to the background masks the password. Reopening the editor always starts masked. The visibility choice is not saved.
 
 - Downloaded Kobo titles, including Kobo Cloud EPUBs, use Kobo's own progress sync.
-  - The Sync tab names the service that syncs the open book, says that KOSync is disabled for it, and explains that Kobalt keeps annotations, bookmarks and saved words on this device.
-  - Account fields, sync controls and KOSync status are hidden for these books. Sideloaded EPUB and KEPUB files remain eligible for KOSync, including when opened from Kobo's library. Their local Nickel progress continues to be saved. Standalone desktop and Android books use KOSync.
+  - With a signed-in Readwise account, you can also link an EPUB as described above. Otherwise, the Sync tab names the service that syncs the open book, says that KOSync is disabled for it, and explains that Kobalt keeps annotations, bookmarks and saved words on this device.
+  - KOSync account fields, controls and status are hidden for these books. Sideloaded EPUB and KEPUB files remain eligible for KOSync, including when opened from Kobo's library. Their local Nickel progress continues to be saved. Standalone desktop and Android books use KOSync.
 
 ## Automatic and manual sync
 

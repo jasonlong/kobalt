@@ -350,6 +350,20 @@ void ScreenshotTests::kosyncReadwise()
     QVERIFY(capture(fixture, name + "-readwise-library"));
     QVERIFY(fixture.press("readwiseBook0"));
     QCOMPARE(download, QString("01m6abp9t4hg5xbf6bckcn2bhe"));
+
+    // A Kobo purchase uses the same picker, but requires an explicit link.
+    QTRY_VERIFY(!fixture.visible("readwiseBooksPopup"));
+    auto *settings = static_cast<reader::SettingsPanel *>(fixture.widget("settingsPanel"));
+    syncPage->setNativeCloudSync({ true, QStringLiteral("kosync.native_sync") }, ReaderBrand::Kobo,
+                                 true);
+    for (const auto &id : { QString(), selected }) {
+        syncPage->setAccount("https://readwise.io", id, true, true);
+        settings->fitContent(settings->size());
+        QCoreApplication::processEvents();
+        QCOMPARE(syncPage->syncReady(), !id.isEmpty());
+        capturePages(fixture, name + (id.isEmpty() ? "-readwise-store" : "-readwise-store-linked"),
+                     "settingsOptions");
+    }
 }
 
 void ScreenshotTests::kosyncChoice_data()

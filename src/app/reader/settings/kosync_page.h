@@ -27,7 +27,8 @@ public:
     void setSchedule(const kosync::Schedule &schedule);
     // Which platform moments the Automatic sync sheet offers.
     void setScheduleFeatures(bool sleepWake, bool wifi);
-    void setNativeCloudSync(const NativeSyncPolicy &policy, ReaderBrand brand);
+    void setNativeCloudSync(const NativeSyncPolicy &policy, ReaderBrand brand,
+                            bool storeReadwise = false);
     void setLastSync(const QDateTime &time);
     void setDeviceName(const QString &name, const QString &defaultName);
     void setFilenameMatching(bool enabled);
@@ -59,7 +60,11 @@ public:
 
     // Zen mode's settings page offers Sync now and Automatic sync on their
     // own, only while this page could offer them.
-    bool syncReady() const { return signedIn_ && !nativeCloudSync_ && !accountEdited_; }
+    bool syncReady() const
+    {
+        return signedIn_ && !accountEdited_
+                && (!nativeCloudSync_ || (storeReadwise_ && !username_.isEmpty()));
+    }
 
     bool syncEnabled() const;
     static QString lastSyncText(const QDateTime &time);
@@ -103,6 +108,7 @@ private:
     bool submitting_ = false;
     bool accountEdited_ = false;
     bool nativeCloudSync_ = false;
+    bool storeReadwise_ = false;
     bool filenameMatching_ = false;
     bool automatic_ = true;
     kosync::Schedule schedule_;
