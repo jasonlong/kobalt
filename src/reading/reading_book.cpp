@@ -227,7 +227,7 @@ void ReadingBook::setReadingMenuPaused(bool paused)
             // Credit the page to the hour it was read, even if the menu stays open overnight.
             if (history)
                 history->update(completedReadingMilliseconds,
-                                session_->state().value("position").toString());
+                                session_->state().value("position").toString(), historyFraction());
         } else {
             activeReading.start();
         }
@@ -258,7 +258,8 @@ void ReadingBook::observeReading(bool learnPace)
             if (sleepingTimeout > 0 && now >= sleepingAt && now - sleepingAt >= sleepingTimeout) {
                 if (history)
                     history->stop(completedReadingMilliseconds,
-                                  session_->state().value("position").toString());
+                                  session_->state().value("position").toString(),
+                                  historyFraction());
                 sessionBaseline = completedReadingMilliseconds;
                 pageTurns = 0;
             }
@@ -267,7 +268,7 @@ void ReadingBook::observeReading(bool learnPace)
         activeReading.start();
         if (history) {
             history->start(completedReadingMilliseconds,
-                           session_->state().value("position").toString());
+                           session_->state().value("position").toString(), historyFraction());
         }
     }
     if (speed) {
@@ -340,6 +341,16 @@ void ReadingBook::sleepReading(const QJsonObject &preferences)
     stopReading();
 }
 
+double ReadingBook::historyFraction() const
+{
+    const auto fraction = session_->progressFraction();
+    if (fraction >= 0 && fraction <= 1)
+        return fraction;
+    if (session_->pages() > 1)
+        return double(session_->page()) / (session_->pages() - 1);
+    return session_->image().isNull() ? -1 : 0;
+}
+
 void ReadingBook::stopReading(bool background, bool nativeAllowed)
 {
     if (activeReading.isValid()) {
@@ -350,9 +361,9 @@ void ReadingBook::stopReading(bool background, bool nativeAllowed)
     if (history) {
         const auto position = session_->state().value("position").toString();
         if (sleepingReading)
-            history->pause(completedReadingMilliseconds, position);
+            history->pause(completedReadingMilliseconds, position, historyFraction());
         else
-            history->stop(completedReadingMilliseconds, position);
+            history->stop(completedReadingMilliseconds, position, historyFraction());
     }
     // Pause the host's interval. Kobo ends it at the boundary, inside the
     // transaction that saves the host's progress, as Nickel's reader does.
@@ -412,7 +423,8 @@ qint64 ReadingBook::readingDayMilliseconds()
 {
     loadTodayReading();
     if (history && activeReading.isValid())
-        history->update(readingMilliseconds(), session_->state().value("position").toString());
+        history->update(readingMilliseconds(), session_->state().value("position").toString(),
+                        historyFraction());
     return qMax<qint64>(0, todayReadingFinished)
             + (history ? history->dayMilliseconds(readingDay()) : 0);
 }
@@ -423,7 +435,8 @@ QMap<QDate, qint64> ReadingBook::readingDays()
     if (!history)
         return result;
     if (activeReading.isValid())
-        history->update(readingMilliseconds(), session_->state().value("position").toString());
+        history->update(readingMilliseconds(), session_->state().value("position").toString(),
+                        historyFraction());
     const auto &days = history->dayTotals();
     for (auto it = days.cbegin(); it != days.cend(); ++it)
         result.insert(QDate::fromString(it.key(), Qt::ISODate), it.value());

@@ -686,6 +686,11 @@ void DesktopTests::libraryAbout()
     view->findChild<QPushButton *>("libraryMoreAbout")->click();
     auto *about = view->findChild<QWidget *>("libraryAbout");
     QTRY_VERIFY(about && about->isVisible());
+    auto *wordmark = about->findChild<QLabel *>("aboutWordmark");
+    auto *forkNotice = about->findChild<QLabel *>("aboutPlatform");
+    QVERIFY(wordmark && forkNotice);
+    QCOMPARE(wordmark->text(), QStringLiteral("Cobalt Reader"));
+    QVERIFY(forkNotice->text().contains(QStringLiteral("A fork of Kobalt")));
     QVERIFY(!fixture.window.readerWindow());
     QCoreApplication::processEvents();
     start->libraryCanvas()->viewport()->repaint();

@@ -291,7 +291,8 @@ bool ReadingBook::Persistence::checkpoint(QJsonObject *snapshot, bool background
         writer->flush();
     bool layoutSaved = true;
     if (source.history && source.activeReading.isValid())
-        source.history->update(source.readingMilliseconds(), state.value("position").toString());
+        source.history->update(source.readingMilliseconds(), state.value("position").toString(),
+                               source.historyFraction());
     const auto historySnapshot =
             source.history ? source.history->snapshot() : ReadingHistory::Snapshot();
     const auto speedState =
@@ -365,7 +366,8 @@ void ReadingBook::Persistence::checkpointForClose(std::function<void(bool)> done
     const bool writeSpeed = source.speed && source.speed->dirty();
     const auto speedState = writeSpeed ? source.speed->state() : QJsonObject();
     if (source.history && source.activeReading.isValid())
-        source.history->update(source.readingMilliseconds(), state.value("position").toString());
+        source.history->update(source.readingMilliseconds(), state.value("position").toString(),
+                               source.historyFraction());
     const auto historySnapshot =
             source.history ? source.history->snapshot() : ReadingHistory::Snapshot();
     const CloseCheckpoint save{ checkpoint, speedState, rememberedAppearance, beginCheckpoint(),

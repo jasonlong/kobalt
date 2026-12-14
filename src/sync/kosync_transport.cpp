@@ -1,3 +1,5 @@
+#include "readwise.h"
+#include <QBuffer>
 #include "kosync_transport.h"
 #include "kosync_progress.h"
 #include "storage/reader_storage.h"
@@ -316,12 +318,22 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
         return;
     }
     QUrl url = server;
-    url.setPath(server.path() + path);
+    if (key.startsWith("Token ")) {
+        if (!readwise::isServer(server)) {
+            done(0, {}, failure("kosync.invalid_server", requestPhase(path, method)));
+            return;
+        }
+        // The path and query are constructed internally, never from a pasted book URL.
+        url = server.resolved(QUrl(path));
+    } else
+        url.setPath(server.path() + path);
     QNetworkRequest request(url);
-    request.setRawHeader("Accept", "application/vnd.koreader.v1+json");
+    request.setRawHeader("Accept",
+                         key.startsWith("Token ") ? "application/json"
+                                                  : "application/vnd.koreader.v1+json");
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-    if (key.startsWith("Basic ")) {
+    if (key.startsWith("Basic ") || key.startsWith("Token ")) {
         request.setRawHeader("Authorization", key);
     } else {
         request.setRawHeader("x-auth-user", username.toUtf8());
@@ -331,9 +343,21 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::ManualRedirectPolicy);
 #endif
-    auto *reply = method == "GET"
-            ? network_->get(request)
-            : network_->put(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    QNetworkReply *reply;
+    if (method == "GET")
+        reply = network_->get(request);
+    else if (method == "POST")
+        reply = network_->post(request, payload);
+    else if (method == "PATCH") {
+        // The QByteArray overload arrived after Kobo's Qt 5.2 SDK.
+        auto *data = new QBuffer;
+        data->setData(payload);
+        data->open(QIODevice::ReadOnly);
+        reply = network_->sendCustomRequest(request, "PATCH", data);
+        data->setParent(reply);
+    } else
+        reply = network_->put(request, payload);
     reply_ = reply;
     diagnostic("kosync-request-started",
                qt::object({ { "phase", requestPhase(path, method) },
@@ -364,18 +388,25 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
         reply->abort();
     });
     timeout->start(qMax(1, 10000 - int(requestElapsed_.elapsed())));
-    reply->setReadBufferSize(storage::maxJsonBytes + 1);
+    // A complete EPUB library page is larger than one saved progress record.
+    const int responseLimit = key.startsWith("Token ")
+                    && (path.startsWith("/api/v3/list/?category=epub&")
+                        || path.startsWith("/books/api/v1/books?")
+                        || path.startsWith("/books/api/v1/sessions?"))
+            ? 512 * 1024
+            : storage::maxJsonBytes;
+    reply->setReadBufferSize(responseLimit + 1);
     auto bytes = std::make_shared<QByteArray>();
-    auto drain = [reply, bytes] {
-        bytes->append(reply->read(storage::maxJsonBytes + 1 - bytes->size()));
-        if (bytes->size() > storage::maxJsonBytes)
+    auto drain = [reply, bytes, responseLimit] {
+        bytes->append(reply->read(responseLimit + 1 - bytes->size()));
+        if (bytes->size() > responseLimit)
             reply->abort();
     };
     QObject::connect(reply, &QNetworkReply::readyRead, &context_, drain);
     QObject::connect(
             reply, &QNetworkReply::finished, &context_,
             [this, reply, bytes, drain, done, method, path, server, username, key, body, attempt,
-             timedOut, timeout] {
+             timedOut, timeout, responseLimit] {
                 if (reply_ != reply)
                     return;
                 timeout->stop();
@@ -401,14 +432,14 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
                 }
                 // Retry only reads whose transport failed. A PUT may already have reached
                 // the server; authentication, TLS and HTTP failures need an explicit fix.
-                if (!*timedOut && bytes->size() <= storage::maxJsonBytes && status == 0
+                if (!*timedOut && bytes->size() <= responseLimit && status == 0
                     && transientNetworkError(reply->error())
                     && retryRequest(method, path, server, username, key, body, done, attempt))
                     return;
                 // Only a known missing-progress response permits an upload.
                 // Qt reports an HTTP 404 as ContentNotFoundError.
                 if (method == "GET" && path.startsWith("/syncs/progress/") && status == 404
-                    && !*timedOut && bytes->size() <= storage::maxJsonBytes
+                    && !*timedOut && bytes->size() <= responseLimit
                     && (reply->error() == QNetworkReply::NoError
                         || reply->error() == QNetworkReply::ContentNotFoundError)) {
                     QJsonParseError error;
@@ -420,7 +451,7 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
                     }
                 }
                 if (reply->error() != QNetworkReply::NoError || status != 200
-                    || bytes->size() > storage::maxJsonBytes) {
+                    || bytes->size() > responseLimit) {
                     // Qt opens sockets on its own thread, so errno here says nothing.
                     // A transport failure checks whether descriptors ran out now.
                     if (status == 0) {
@@ -430,9 +461,9 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
                         else
                             reportDescriptorExhaustion("kosync-request");
                     }
-                    const auto code = status >= 300                 ? httpFailure(status)
-                            : bytes->size() > storage::maxJsonBytes ? "kosync.response_too_large"
-                            : *timedOut                             ? "kosync.timeout_error"
+                    const auto code = status >= 300         ? httpFailure(status)
+                            : bytes->size() > responseLimit ? "kosync.response_too_large"
+                            : *timedOut                     ? "kosync.timeout_error"
                             : reply->error() != QNetworkReply::NoError
                             ? transportFailure(reply->error())
                             : httpFailure(status);

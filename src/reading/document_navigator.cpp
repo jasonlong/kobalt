@@ -1,3 +1,4 @@
+#include "sync/readwise.h"
 #include "reader_query.h"
 #include "opening_job.h"
 #include "header_footer.h"
@@ -170,8 +171,14 @@ bool ReaderSession::DocumentNavigator::importPosition(const QString &location, b
         QString error;
         if (native)
             engine->goToPlatform(positions, location, &error);
-        else if (!engine->goTo(location))
-            error = strings::get("kosync.position_error");
+        else {
+            double fraction = 0;
+            const bool moved = readwise::fraction(location, &fraction)
+                    ? engine->goToFraction(fraction)
+                    : engine->goTo(location);
+            if (!moved)
+                error = strings::get("kosync.position_error");
+        }
         auto result = capture(*engine, positions, true, markup, markupGeneration, printed);
         diagnostic("native-import-end", { { "failed", !error.isEmpty() } });
         EngineScheduler::deliver([guard, result, error, finished, job, lease] {
@@ -229,13 +236,29 @@ void ReaderSession::DocumentNavigator::describeSyncedPosition(
         EngineJob activity;
         SyncedPositionDescription result;
         if (ready && lease && !lease->revoked()) {
-            result.comparison.direction = engine->describePosition(
-                    position, &result.chapter, &result.page, &result.comparison.error,
-                    [lease] { return !lease->revoked(); });
-            if (result.comparison.error.isEmpty()) {
+            double fraction = 0;
+            if (readwise::fraction(position, &fraction)) {
+                // Comparing a percentage must not seek or change the engine's
+                // layout behind the visible page. The choice shows approximate
+                // whole-book pages; accepting it performs the seek on this worker.
+                const auto currentFraction = engine->bookFraction();
+                const int pages = engine->wholeBookPageCount();
+                const double here = currentFraction >= 0 ? currentFraction
+                        : engine->pages() > 1 ? double(engine->page()) / (engine->pages() - 1)
+                                              : 0;
+                result.comparison.direction = fraction > here ? 1 : fraction < here ? -1 : 0;
+                result.page = pages > 0 ? qMin(pages - 1, int(fraction * pages)) : -1;
                 result.comparison.status = PositionComparison::Status::Compared;
-                if (printed)
-                    result.printedPage = engine->printedPageLabel(position);
+                result.chapter = strings::get("readwise.approximate_position");
+            } else {
+                result.comparison.direction = engine->describePosition(
+                        position, &result.chapter, &result.page, &result.comparison.error,
+                        [lease] { return !lease->revoked(); });
+                if (result.comparison.error.isEmpty()) {
+                    result.comparison.status = PositionComparison::Status::Compared;
+                    if (printed)
+                        result.printedPage = engine->printedPageLabel(position);
+                }
             }
         }
         EngineScheduler::deliver([guard, lease, job, result, finished]() mutable {

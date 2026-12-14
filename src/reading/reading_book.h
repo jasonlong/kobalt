@@ -216,6 +216,7 @@ public:
     bool rememberImageView(const QString &id, const QJsonObject &view);
 
 private:
+    double historyFraction() const;
     bool canFinish() const;
     bool finishPromptSuppressed = false;
     bool unresolvedNativeImport = false;

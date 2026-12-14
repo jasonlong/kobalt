@@ -82,7 +82,7 @@ public:
                 QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
                 + "/blaze-documents");
         controller.setOpeningResources(android::configureOpeningResources);
-        setWindowTitle("Kobalt");
+        setWindowTitle("Cobalt Reader");
         // Match the activity's edge-to-edge layout. A normal Qt window can
         // restore decor fitting when the embedded reader closes.
         setWindowFlag(Qt::ExpandedClientAreaHint);

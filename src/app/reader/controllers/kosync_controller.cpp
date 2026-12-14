@@ -211,12 +211,8 @@ void KosyncController::detectServer()
 
 void KosyncController::showSettings()
 {
-    settingsPage->setAccount(client->server(), client->username(), client->signedIn(),
-                             client->automatic(), client->serverSystemLabel());
+    refreshAccount();
     settingsPage->setLastSync(client->lastSync());
-    settingsPage->setFilenameMatching(client->filenameMatching());
-    settingsPage->setSendMetadata(client->sendMetadata());
-    settingsPage->setDeviceName(client->customDeviceName(), client->defaultDeviceName());
     settingsPage->setStatus(lastMessage, coordinator->busy());
 }
 
@@ -331,6 +327,8 @@ void KosyncController::initialize(ReadingPage &readingPage, const ReaderIntegrat
             features::enabled(preferences, features::Kosync) && client->signedIn()
                     && !book.usesNativeCloudSync(),
             &surface);
+    client->setDocument(document());
+    client->setBookMetadata({ session->syncFilename(), session->title(), session->author() });
     client->setDefaultDeviceName(deviceName.isEmpty() ? QStringLiteral("Kobalt")
                                                       : deviceName + QStringLiteral(" (Kobalt)"));
     const auto status = book.usesNativeCloudSync()
@@ -375,14 +373,18 @@ void KosyncController::attachSettings(SettingsPanel &settings)
     };
 }
 
-void KosyncController::refreshAccount()
+void KosyncController::refreshAccount(bool preserveDraft)
 {
+    client->setDocument(document());
     if (settingsPage) {
         settingsPage->setFilenameMatching(client->filenameMatching());
         settingsPage->setSendMetadata(client->sendMetadata());
         settingsPage->setDeviceName(client->customDeviceName(), client->defaultDeviceName());
-        settingsPage->setAccount(client->server(), client->username(), client->signedIn(),
-                                 client->automatic(), client->serverSystemLabel());
+        if (!preserveDraft || !settingsPage->hasAccountDraft())
+            settingsPage->setAccount(
+                    client->server(),
+                    client->readwise() ? client->readwiseBook() : client->username(),
+                    client->signedIn(), client->automatic(), client->serverSystemLabel());
         settingsPage->setSchedule(client->schedule());
     } else if (general) {
         auto &schedule = general->kosyncSchedule;
@@ -409,6 +411,51 @@ void KosyncController::attachPage(KosyncPage &panel)
     settingsPage->stateChanged = [this] { callbacks.showZenSettings(); };
     settingsPage->setNativeCloudSync(book.nativeSyncPolicy(), brand);
     refreshAccount();
+    const auto library = [this](bool download) {
+        if (coordinator->busy())
+            return;
+        coordinator->readwiseLibrary([this, download](QVector<readwise::Book> books,
+                                                      QString error) {
+            setStatus(error);
+            if (error.isEmpty() && settingsPage && callbacks.settingsVisible() && !lifecycle.closing
+                && !lifecycle.hidden)
+                settingsPage->showReadwiseBooks(std::move(books),
+                                                download ? QString() : session->title(), download);
+        });
+    };
+    settingsPage->readwiseBooksRequested = [library] { library(false); };
+    settingsPage->readwiseLibraryRequested = [library] { library(true); };
+    settingsPage->readwiseDownloadRequested = [this](const QString &id) {
+        if (coordinator->busy())
+            return;
+        client->readwiseSource(id, [this](QUrl source, QString error) {
+            const QPointer<KosyncController> guard(this);
+            if (error.isEmpty()) {
+                const bool opened = callbacks.openBrowser(source);
+                if (!guard)
+                    return;
+                error = strings::get(opened ? "readwise.download_opened"
+                                            : "readwise.download_failed");
+            }
+            setStatus(error);
+        });
+        if (client->busy())
+            setStatus(strings::get("readwise.loading_library"));
+    };
+    settingsPage->readwiseBookChosen = [this](const QString &id) {
+        if (coordinator->busy())
+            return;
+        client->setDocument(document());
+        client->linkReadwiseBook(id, [this](QString error) {
+            if (error.isEmpty()) {
+                coordinator->resetProgress();
+                refreshAccount(false);
+            }
+            setStatus(error.isEmpty() ? strings::get("readwise.book_linked") : error);
+        });
+        if (client->busy())
+            settingsPage->setStatus(strings::get("readwise.linking_book"), true);
+    };
     settingsPage->filenameMatchingChanged = [this](bool enabled) {
         if (enabled == client->filenameMatching())
             return;
@@ -442,7 +489,10 @@ void KosyncController::attachPage(KosyncPage &panel)
             return;
         const auto server = settingsPage->server(), username = settingsPage->username();
         const auto password = settingsPage->password();
-        const auto error = kosync::loginError(server, username, password);
+        client->setDocument(document());
+        const auto error = readwise::isServer(QUrl(server))
+                ? QString()
+                : kosync::loginError(server, username, password);
         if (!error.isEmpty()) {
             setStatus(error);
             return;
@@ -458,7 +508,7 @@ void KosyncController::attachPage(KosyncPage &panel)
                         positionFailed = false;
                         promptDeferred = false;
                         restart();
-                        refreshAccount();
+                        refreshAccount(false);
                     }
                     setStatus(error.isEmpty() ? strings::get("kosync.signed_in") : error);
                 },
@@ -475,7 +525,7 @@ void KosyncController::attachPage(KosyncPage &panel)
             positionFailed = false;
             promptDeferred = false;
             restart();
-            refreshAccount();
+            refreshAccount(false);
             setStatus(strings::get("kosync.signed_out"));
         } else
             setStatus(strings::get("kosync.storage_error"));
@@ -858,6 +908,8 @@ void KosyncController::openChoice(const kosync::Progress &remote,
         positionFailed = false;
         dismiss();
         setStatus(strings::get("kosync.kept_local"));
+        if (client->readwise())
+            synchronize(true);
     };
     connect(dialog->secondaryButton(), &QPushButton::clicked, this, keep);
     // Closing the choice does not authorize a write over the remote position.
@@ -968,6 +1020,7 @@ bool KosyncController::applyPosition(const QString &position)
                 QString notice = error;
                 if (error.isEmpty()) {
                     coordinator->acceptRemote(session->state().value("position").toString());
+                    client->acceptedPosition(session->state().value("position").toString());
                     // Both writes are queued on the profile writer thread, which
                     // runs them in queue order, so the position lands before the
                     // sync time. Only an earlier sync time still waiting in the
@@ -990,8 +1043,10 @@ bool KosyncController::applyPosition(const QString &position)
                         notice = strings::get("kosync.storage_error");
                     callbacks.updateToolbar();
                     if (settingsPage)
-                        settingsPage->setAccount(client->server(), client->username(), true,
-                                                 client->automatic(), client->serverSystemLabel());
+                        settingsPage->setAccount(
+                                client->server(),
+                                client->readwise() ? client->readwiseBook() : client->username(),
+                                true, client->automatic(), client->serverSystemLabel());
                 }
                 page->notice = notice;
                 setStatus(page->notice);

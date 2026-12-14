@@ -14,6 +14,10 @@ void Reader::buildKosync()
                 && !services.display.phoneLayout;
     };
     callbacks.menuVisible = [this] { return topControls->isVisible(); };
+    callbacks.openBrowser = [this](const QUrl &source) {
+        return services.integrations.browserAvailable()
+                && services.integrations.openBrowser(source, this, BrowserMode::Modal);
+    };
     callbacks.settingsVisible = [this] { return settingsVisible(); };
     callbacks.choiceBlocked = [this] {
         return positionPromptOpen() || annotation->mode() || searchPanel.shown()

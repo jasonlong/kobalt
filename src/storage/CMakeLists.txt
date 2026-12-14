@@ -10,6 +10,7 @@ add_library(kobalt_storage STATIC
     profile_database.cpp
     reader_storage.cpp
     reading_history.cpp
+    readwise_sessions.cpp
     record_writer.cpp
     saved_words.cpp
     sleep_snapshot.cpp)

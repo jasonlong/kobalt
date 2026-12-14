@@ -243,7 +243,7 @@ kobalt_regressions(model
     publication/plain_archive
     reading/reading_progress
     library/library
-    sync/kosync sync/sync_coordinator
+    sync/kosync sync/readwise sync/readwise_sessions sync/sync_coordinator
     reading/annotation_draft reading/chapter_progress reading/style_sample_cache
     storage/preview_store
     support/save_wait

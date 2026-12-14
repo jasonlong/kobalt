@@ -41,6 +41,7 @@ public:
         std::function<bool()> ereaderPreview;
         std::function<bool()> menuVisible;
         std::function<bool()> settingsVisible;
+        std::function<bool(const QUrl &)> openBrowser;
         std::function<bool()> choiceBlocked;
         std::function<bool()> progressBlocked;
         std::function<bool()> publisherPagesEnabled;
@@ -128,7 +129,7 @@ private:
     QByteArray document() const;
     double percentage() const;
     void setStatus(const QString &message);
-    void refreshAccount();
+    void refreshAccount(bool preserveDraft = true);
     void detectServer();
     void finishPresentation();
     bool choiceReady() const;

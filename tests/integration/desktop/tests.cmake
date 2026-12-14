@@ -77,6 +77,12 @@ add_test(NAME desktop.kosyncChoice COMMAND "${CMAKE_COMMAND}"
     -P "${KOBALT_ROOT}/cmake/desktop/run-test.cmake")
 set_tests_properties(desktop.kosyncChoice PROPERTIES ENVIRONMENT "${headless_environment}"
     LABELS "desktop;integration" TIMEOUT 125)
+add_test(NAME desktop.kosyncReadwise COMMAND "${CMAKE_COMMAND}"
+    "-DTEST_EXECUTABLE=$<TARGET_FILE:kobalt-desktop-tests>" "-DTEST_ARGUMENTS=--screen-tests;kosyncReadwise"
+    "-DTEST_TIMEOUT=120" "-DTEST_TMP_ROOT=${CMAKE_CURRENT_BINARY_DIR}/test-tmp"
+    -P "${KOBALT_ROOT}/cmake/desktop/run-test.cmake")
+set_tests_properties(desktop.kosyncReadwise PROPERTIES ENVIRONMENT "${headless_environment}"
+    LABELS "desktop;integration" TIMEOUT 125)
 # The device checks of the scenario file, through the same player that
 # runs them on a Kobo. A failed check fails the test.
 add_test(NAME desktop.deviceChecks COMMAND "${CMAKE_COMMAND}"

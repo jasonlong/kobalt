@@ -176,6 +176,31 @@ bool SyncCoordinator::login(const QString &server, const QString &username, cons
     return true;
 }
 
+bool SyncCoordinator::readwiseLibrary(Client::ReadwiseLibrary done)
+{
+    if (busy() || finishing_)
+        return false;
+    ++epoch_;
+    authenticating_ = true;
+    prepareNetwork(true, [this, done] {
+        deadline_.start(10000);
+        const auto epoch = epoch_;
+        QPointer<SyncCoordinator> guard(this);
+        client_.readwiseLibrary(
+                [this, guard, epoch, done](QVector<readwise::Book> books, QString error) {
+                    if (!guard || epoch != epoch_)
+                        return;
+                    deadline_.stop();
+                    authenticating_ = false;
+                    done(std::move(books), error);
+                },
+                true);
+        if (guard && epoch == epoch_ && client_.busy())
+            notify(EventKind::Status, strings::get("readwise.loading_library"));
+    });
+    return true;
+}
+
 void SyncCoordinator::prepareNetwork(bool interactive, Done ready)
 {
     if (!network_ && networkFactory_)
@@ -350,6 +375,7 @@ void SyncCoordinator::exchange(bool finalUpload, bool interactive)
     const auto epoch = epoch_;
     const auto snapshot = initial.local;
     const auto metadata = initial.metadata;
+    client_.setBookMetadata(metadata);
     QPointer<SyncCoordinator> guard(this);
     client_.pull(
             document,
@@ -380,25 +406,21 @@ void SyncCoordinator::exchange(bool finalUpload, bool interactive)
                     const bool renamed = remote.deviceId == client_.deviceId()
                             && remote.device != client_.deviceName() && !local.position.isEmpty();
                     if (action == Reconciler::Action::Current && !renamed) {
-                        complete(strings::get(client_.recordSyncSuccess()
-                                                      ? "kosync.up_to_date"
-                                                      : "kosync.storage_error"));
+                        completeProgressSync(finalUpload);
                         return;
                     }
                     uploading_ = true;
-                    client_.push(
-                            document, local, metadata,
-                            [this, guard, epoch, local](const QString &error) {
-                                if (!guard || epoch != epoch_)
-                                    return;
-                                if (error.isEmpty())
-                                    progress_.uploaded(local.position);
-                                complete(!error.isEmpty()
-                                                 ? error
-                                                 : strings::get(client_.recordSyncSuccess()
-                                                                        ? "kosync.up_to_date"
-                                                                        : "kosync.storage_error"));
-                            });
+                    client_.push(document, local, metadata,
+                                 [this, guard, epoch, local, finalUpload](const QString &error) {
+                                     if (!guard || epoch != epoch_)
+                                         return;
+                                     if (error.isEmpty())
+                                         progress_.uploaded(local.position);
+                                     if (!error.isEmpty())
+                                         complete(error);
+                                     else
+                                         completeProgressSync(finalUpload);
+                                 });
                     if (guard && epoch == epoch_ && client_.busy())
                         notify(EventKind::Status, strings::get("kosync.syncing"));
                 };
@@ -410,5 +432,40 @@ void SyncCoordinator::exchange(bool finalUpload, bool interactive)
             !finalUpload && retryRead_);
     if (guard && epoch == epoch_ && client_.busy())
         notify(EventKind::Status, strings::get("kosync.syncing"));
+}
+
+void SyncCoordinator::completeProgressSync(bool finalUpload)
+{
+    if (!client_.recordSyncSuccess()) {
+        complete(strings::get("kosync.storage_error"));
+        return;
+    }
+    // An older in-flight upload can finish after flush() starts. Give the
+    // final progress exchange priority over any session work.
+    if (!client_.readwise() || flushWaiting_ || context().suspended
+        || (finalUpload && (context().readiness == Readiness::Hidden || !finalPending()))) {
+        complete(strings::get("kosync.up_to_date"));
+        return;
+    }
+    // The close checkpoint has committed the last session. Use only the
+    // remaining portion of the existing flush deadline, on existing Wi-Fi.
+    if (!finalUpload)
+        deadline_.start(30000);
+    const auto epoch = epoch_;
+    authenticating_ = true;
+    QPointer<SyncCoordinator> guard(this);
+    client_.syncReadwiseSessions(
+            [this, guard, epoch](QString error) {
+                if (!guard || epoch != epoch_)
+                    return;
+                authenticating_ = false;
+                const auto success = client_.readwiseSessionsSynced() > 0
+                        ? strings::get("readwise.sessions_synced")
+                                  .arg(client_.readwiseSessionsSynced())
+                        : strings::get("kosync.up_to_date");
+                complete(error.isEmpty() ? success
+                                         : strings::get("readwise.session_sync_error").arg(error));
+            },
+            finalUpload ? 1 : 3);
 }
 } // namespace kobalt::kosync

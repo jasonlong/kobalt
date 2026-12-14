@@ -239,7 +239,7 @@ int main(int argc, char **argv)
     check(row->indexOf(tab) == row->indexOf(more) - 1, "the Kobalt tab comes before More");
     check(row->stretch(row->indexOf(tab)) == row->stretch(row->indexOf(more)),
           "the Kobalt tab has the width of the other tabs");
-    check(calls.contains(QStringLiteral("setText(Kobalt)")), "Nickel's setText names the tab");
+    check(calls.contains(QStringLiteral("setText(Cobalt)")), "Nickel's setText names the tab");
     auto *icon = tab->findChild<QLabel *>("pixmap");
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     check(icon && !icon->pixmap().isNull(), "the tab draws Kobalt's mark");
@@ -347,7 +347,7 @@ int main(int argc, char **argv)
         };
         check(homeTab->isHidden() && more->isHidden() && books->isVisible() && stats->isVisible()
                       && label(books) == "Books" && label(stats) == "Stats"
-                      && label(tab) == "Kobalt"
+                      && label(tab) == "Cobalt"
                       && (!menu || (menu->isVisible() && label(menu) == "Shortcuts")),
               "registration preserves renamed, enabled, hidden and custom tabs");
 

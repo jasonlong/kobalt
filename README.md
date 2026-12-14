@@ -1,8 +1,10 @@
+**Cobalt Reader** is a fork of [Kobalt by Nico Verbruggen](https://github.com/nicoverbruggen/kobalt) with [direct Readwise sync](doc/reader/sync.md#direct-readwise-sync). The Kobalt website and official updates install the original reader. To keep Readwise sync, use a [Kobo build from this fork](doc/building.md#kobo) and follow the [manual installation steps](doc/installation.md#manual-installation).
+
 <p align="center">
-  <img src="assets/kobalt.svg" alt="Kobalt" width="320" height="208">
+  <img src="assets/kobalt.svg" alt="Cobalt Reader" width="320" height="208">
 </p>
 
-**Kobalt is an EPUB reader with a Qt reading interface. Its rendering engine is [Blaze](doc/engines.md), Kobalt’s fork of CREngine, which is optimized for low-power, single core ARM chips.**
+**Cobalt Reader is an EPUB reader with a Qt reading interface. Its rendering engine is [Blaze](doc/engines.md), Kobalt’s fork of CREngine, which is optimized for low-power, single core ARM chips.**
 
 The reader UI is its own thing, and it comes with a library organization option for platforms where integration with existing library features isn't possible. On Android, for example, it runs as a standalone app, and on Kobo it runs somewhat integrated into Kobo's own OS.
 

@@ -19,12 +19,12 @@ public:
     ReadingHistory(QString directory, QString identity, QByteArray fingerprint, QString sourceKey,
                    QString title, QString author, UtcClock utc = {});
     ~ReadingHistory();
-    void start(qint64 activeMilliseconds, const QString &position);
-    void update(qint64 activeMilliseconds, const QString &position);
-    void stop(qint64 activeMilliseconds, const QString &position);
+    void start(qint64 activeMilliseconds, const QString &position, double fraction = -1);
+    void update(qint64 activeMilliseconds, const QString &position, double fraction = -1);
+    void stop(qint64 activeMilliseconds, const QString &position, double fraction = -1);
     // Freeze the final observation across sleep. start() resumes the same UUID;
     // stop() completes it without attaching the wake time or position.
-    void pause(qint64 activeMilliseconds, const QString &position);
+    void pause(qint64 activeMilliseconds, const QString &position, double fraction = -1);
     // Failed writes retain every pending interval for the next attempt.
     // Periodic checkpoints queue an immutable snapshot. Lifecycle boundaries
     // wait for the latest snapshot; replacing a queued one preserves intervals.
@@ -38,7 +38,9 @@ public:
 
     // Capture on the owner thread. Complete only after the enclosing transaction.
     Snapshot snapshot();
+
     bool discardQueuedWrites() { return !writer || writer->discardQueued(); }
+
     bool saving() const;
     // Acknowledge completed background work without waiting or starting a write.
     bool savesSucceeded();
@@ -70,6 +72,7 @@ private:
         QString id, startPosition, endPosition, status;
         qint64 started = 0, observed = 0, milliseconds = 0;
         QMap<QString, QMap<int, qint64>> hours;
+        double startFraction = -1, endFraction = -1;
     };
 
     QString directory, identity, book, sourceKey, title, author;

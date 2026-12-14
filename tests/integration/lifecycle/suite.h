@@ -180,6 +180,7 @@ private slots:
     void finishPromptPersistence();
     void kosyncAccountGating_data();
     void kosyncAccountGating();
+    void kosyncReadwiseSetup();
     void kosyncSignInValidation_data();
     void kosyncSignInValidation();
     void kosyncAutoApplyForward_data();

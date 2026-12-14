@@ -74,11 +74,11 @@ qt_add_resources(kobalt_android notices PREFIX "/kobalt" BASE "${kobalt_notice_b
 
 if(KOBALT_ANDROID_RELEASE)
     set(KOBALT_ANDROID_PACKAGE com.nicoverbruggen.kobalt)
-    set(KOBALT_ANDROID_APP_NAME Kobalt)
+    set(KOBALT_ANDROID_APP_NAME "Cobalt Reader")
     set(android_test_build_type release)
 else()
     set(KOBALT_ANDROID_PACKAGE com.nicoverbruggen.kobalt.debug)
-    set(KOBALT_ANDROID_APP_NAME "Kobalt Dev")
+    set(KOBALT_ANDROID_APP_NAME "Cobalt Reader Dev")
     set(android_test_build_type debug)
 endif()
 

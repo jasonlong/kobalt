@@ -83,7 +83,8 @@ bool ReadingBook::checkpointReadingHistory(bool background)
     if (!history)
         return true;
     if (activeReading.isValid())
-        history->update(readingMilliseconds(), session_->state().value("position").toString());
+        history->update(readingMilliseconds(), session_->state().value("position").toString(),
+                        historyFraction());
     return history->save(background);
 }
 
@@ -135,7 +136,8 @@ void ReadingBook::Persistence::saveReadingActivity(bool durable)
     if (source.history) {
         if (source.activeReading.isValid())
             source.history->update(source.readingMilliseconds(),
-                                   source.session_->state().value("position").toString());
+                                   source.session_->state().value("position").toString(),
+                                   source.historyFraction());
         save->history = source.history->snapshot();
     }
     save->durable = durable;

@@ -251,7 +251,7 @@ static nh_hook readerHooks[] = {
     { 0 },
 };
 #ifdef KOBALT_READER_HARDWARE
-static nh_info info = { .name = "Kobalt",
+static nh_info info = { .name = "Cobalt Reader",
                         .desc = "Native CREngine reader",
                         .uninstall_flag = KOBALT_CONFIG_DIR "/uninstall-now",
                         .uninstall_xflag = KOBALT_CONFIG_DIR "/" KOBALT_UNINSTALL_MARKER,
@@ -259,7 +259,7 @@ static nh_info info = { .name = "Kobalt",
 NickelHook(.init = initializeReader, .info = &info, .hook = readerHooks,
            .uninstall = uninstallReader);
 #else
-static nh_info info = { .name = "Kobalt",
+static nh_info info = { .name = "Cobalt Reader",
                         .desc = "Native CREngine reader experiment",
                         .failsafe_delay = 3 };
 NickelHook(.init = initializeReader, .info = &info, .hook = readerHooks);

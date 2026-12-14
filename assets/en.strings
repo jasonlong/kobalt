@@ -23,7 +23,7 @@
 "bookmarks.custom_errors_title" = "Icons Not Loaded";
 "bookmarks.custom_errors_count" = "Files that could not be loaded: %1";
 "bookmarks.custom_errors_more" = "And %1 more.";
-"bookmarks.custom_errors_limit" = "Some files weren't checked. Kobalt loads up to 120 icons and scans up to 256 items in the folder.";
+"bookmarks.custom_errors_limit" = "Some files weren't checked. Cobalt Reader loads up to 120 icons and scans up to 256 items in the folder.";
 "bookmarks.pin_limit" = "You can pin up to eight bookmarks in this book. Unpin or remove a pinned bookmark to add another.";
 "bookmarks.icon_map" = "Map";
 "bookmarks.icon_star" = "Star";
@@ -85,6 +85,43 @@
 "acknowledgments.thanks_to_the_open_source_projects_that_make_this_reader_possible" = "Thanks to the open-source projects that make this reader possible. Select a project to read its notices and license terms.";
 
 /* kosync */
+"readwise.service" = "Readwise Books / Reader";
+"readwise.connect" = "Connect this book";
+"readwise.connect_account" = "Connect Readwise";
+"readwise.automatic_match" = "Match automatically by title and author";
+"readwise.choose" = "Choose Readwise book";
+"readwise.choose_hint" = "Choose the same edition you are reading on this device.";
+"readwise.library" = "Readwise library";
+"readwise.library_hint" = "Choose a book to download with the Kobo browser. Only downloadable EPUBs are available.";
+"readwise.download_unavailable" = "Readwise does not provide a downloadable EPUB for this book.";
+"readwise.download_opened" = "The EPUB download was opened in the Kobo browser.";
+"readwise.download_failed" = "The EPUB download could not be opened in the browser.";
+"readwise.search" = "Search";
+"readwise.all_books" = "All books";
+"readwise.search_title" = "Search Readwise books";
+"readwise.no_search_results" = "No matching books. Change the search to see more of your library.";
+"readwise.no_match" = "No unique title and author match was found. Use Choose Readwise book in Sync settings.";
+"readwise.library_limit" = "The Readwise library could not be scanned completely. Try again or enter the book link manually.";
+"readwise.loading_library" = "Loading Readwise books…";
+"readwise.linking_book" = "Linking Readwise book…";
+"readwise.book_linked" = "Readwise book linked. Use Sync now to choose a reading position.";
+"readwise.session_account_changed" = "A pending reading session belongs to a previous Readwise token. It remains saved locally.";
+"readwise.session_unconfirmed" = "A reading-session upload is awaiting confirmation. It will be checked again without sending a duplicate.";
+"readwise.session_no_book" = "No unique Readwise Books title and author match was found for a reading session. The session remains saved locally.";
+"readwise.session_rejected" = "Readwise did not accept the reading session. It remains saved locally for a later retry.";
+"readwise.session_sync_error" = "Reading position synced. Reading sessions: %1";
+"readwise.sessions_synced" = "Reading position and %1 reading sessions synced to Readwise.";
+"readwise.account_changed" = "Connect this book to apply the Readwise link or token change.";
+"readwise.description" = "Connect once using your token from readwise.io/access_token. Books match by title and author; choose a book if no unique match is found. Resume positions are approximate.";
+"readwise.book" = "Readwise book link (optional)";
+"readwise.token" = "Access token";
+"readwise.invalid_book" = "Enter the Reader link for this book, such as https://read.readwise.io/read/BOOK_ID. It must be an EPUB in your account.";
+"readwise.invalid_token" = "Enter your Readwise access token.";
+"readwise.link_book" = "Link this book to its Readwise Reader EPUB in Sync settings first.";
+"readwise.changed" = "Your Readwise position changed during this sync. Sync again to choose which position to keep.";
+"readwise.approximate_position" = "Approximate Readwise position";
+"sync.service" = "Sync service";
+"sync.kosync" = "KOSync server";
 "kosync.title" = "Sync";
 "kosync.description" = "Sync progress using KOReader's KOSync protocol.";
 "kosync.not_set" = "Tap to enter";
@@ -102,13 +139,13 @@
 "kosync.login" = "Sign in";
 "kosync.logout" = "Sign out";
 "kosync.logout_title" = "Sign out of KOSync?";
-"kosync.logout_description" = "Kobalt will stop syncing on this device, but your local reading progress won't be deleted.";
+"kosync.logout_description" = "Cobalt Reader will stop syncing on this device, but your local reading progress won't be deleted.";
 "kosync.automatic" = "Automatic sync";
 "kosync.automatic_caption_wait" = "%1, when Wi-Fi is on";
 "kosync.automatic_caption_wake" = "%1, turns on Wi-Fi";
 "kosync.automatic_off_caption" = "Off, sync button in the toolbar";
 "kosync.automatic_caption_never" = "Not while reading";
-"kosync.when_heading" = "When Kobalt syncs your progress";
+"kosync.when_heading" = "When Cobalt Reader syncs your progress";
 "kosync.when_open" = "When you open a book";
 "kosync.when_open_description" = "Gets your latest progress from other devices.";
 "kosync.when_reading" = "While you read";
@@ -118,8 +155,8 @@
 "kosync.when_close" = "When you close the book";
 "kosync.when_close_description" = "Syncs your progress if you're online.";
 "kosync.auto_apply_forward" = "Jump ahead automatically";
-"kosync.auto_apply_forward_description" = "Kobalt asks you to resolve a conflict before moving you backwards.";
-"kosync.interval_description" = "Choose how often Kobalt syncs your progress while a book is open. Syncing more often uses more battery.";
+"kosync.auto_apply_forward_description" = "Cobalt Reader asks you to resolve a conflict before moving you backwards.";
+"kosync.interval_description" = "Choose how often Cobalt Reader syncs your progress while a book is open. Syncing more often uses more battery.";
 "kosync.interval_0" = "Every page";
 "kosync.interval_1" = "Every minute";
 "kosync.interval_5" = "Every 5 minutes";
@@ -136,7 +173,7 @@
 "kosync.wifi_wake_outcome" = "Other devices stay up to date";
 "kosync.sync_now" = "Sync now";
 "kosync.manual_prompt" = "Would you like to sync progress with KOSync?";
-"kosync.manual_prompt_description" = "Syncs your reading progress only when you tap this button. Because automatic sync is off, Kobalt won't sync on open, close, sleep or wake. Future taps will sync immediately.";
+"kosync.manual_prompt_description" = "Syncs your reading progress only when you tap this button. Because automatic sync is off, Cobalt Reader won't sync on open, close, sleep or wake. Future taps will sync immediately.";
 "kosync.show_password" = "Show";
 "kosync.hide_password" = "Hide";
 "kosync.show_password_accessible" = "Show password";
@@ -148,7 +185,7 @@
 "kosync.opening" = "Syncing…";
 "kosync.completed" = "Sync complete";
 "kosync.cancel_sync" = "Cancel sync";
-"kosync.opening_description" = "Kobalt is syncing your progress. Please wait…";
+"kosync.opening_description" = "Cobalt Reader is syncing your progress. Please wait…";
 "kosync.skipped" = "Sync skipped. Your position is saved locally.";
 "kosync.saved_locally" = "Could not sync. Your position is saved locally.";
 "kosync.syncing" = "Syncing progress…";
@@ -168,7 +205,7 @@
 "kosync.timeout_error" = "Sync timed out. Check the server and your Wi-Fi connection, then try again. Your reading position hasn't changed.";
 "kosync.interrupted" = "The sync connection was interrupted. Please try again; your reading position hasn't changed.";
 "kosync.forbidden" = "The server denied access. Check your account permissions and make sure this URL points to a KOSync-compatible endpoint.";
-"kosync.redirect_error" = "The server redirected the request. Kobalt didn't forward your credentials. Check the server URL and path.";
+"kosync.redirect_error" = "The server redirected the request. Cobalt Reader didn't forward your credentials. Check the server URL and path.";
 "kosync.route_error" = "This server doesn't appear to have a KOSync endpoint at that URL. Double-check the address and path.";
 "kosync.rate_limited" = "The sync server is limiting requests. Wait before trying again.";
 "kosync.server_error" = "The sync server reported an error. Try again later or ask the server administrator to check its logs.";
@@ -196,8 +233,8 @@
 "kosync.resumed" = "Resumed at the synced position.";
 
 /* app */
-"app.name" = "Kobalt";
-"app.wordmark" = "Kobalt";
+"app.name" = "Cobalt Reader";
+"app.wordmark" = "Cobalt Reader";
 
 /* kindle */
 "kindle.starting_kobalt" = "STARTING, PLEASE WAIT";
@@ -208,29 +245,29 @@
 
 /* library */
 "library.title" = "Library";
-"library.about" = "About Kobalt";
+"library.about" = "About Cobalt Reader";
 /* Arguments: %1 */
 "library.count" = "%1 books";
 "library.count_one" = "1 book";
 "library.search" = "Search library";
 "library.search_placeholder" = "Title, author or series";
 "pocketbook.integration" = "PocketBook integration";
-"pocketbook.integration_intro" = "How would you like to use Kobalt?";
-"pocketbook.integration_default" = "Keep browsing in the PocketBook Library. EPUBs you open there will open in Kobalt.";
+"pocketbook.integration_intro" = "How would you like to use Cobalt Reader?";
+"pocketbook.integration_default" = "Keep browsing in the PocketBook Library. EPUBs you open there will open in Cobalt Reader.";
 "pocketbook.standalone" = "Use Standalone Mode";
-"pocketbook.integration_standalone" = "Browse and manage books in Kobalt's own Library.";
-"pocketbook.change_default" = "To change this later, open Kobalt from PocketBook's Applications menu.";
-"pocketbook.change_standalone" = "To change this later, open More (⋯) > PocketBook integration in Kobalt's Library.";
+"pocketbook.integration_standalone" = "Browse and manage books in Cobalt Reader's own Library.";
+"pocketbook.change_default" = "To change this later, open Cobalt Reader from PocketBook's Applications menu.";
+"pocketbook.change_standalone" = "To change this later, open More (⋯) > PocketBook integration in Cobalt Reader's Library.";
 "pocketbook.continue" = "Continue";
 "pocketbook.finish" = "Finish";
 "pocketbook.integration_restore_error" = "PocketBook could not change the default EPUB reader. Standalone Mode is off. Choose a mode to try again.";
 "pocketbook.integration_error" = "Couldn't update the EPUB readers. Check that the device storage is writable and the EPUB entries in extensions.cfg are valid.";
-"pocketbook.default_reader" = "Use Kobalt as the default EPUB reader";
-"pocketbook.default_reader_description" = "Open EPUB and EPUB3 books from PocketBook in Kobalt.";
+"pocketbook.default_reader" = "Use Cobalt Reader as the default EPUB reader";
+"pocketbook.default_reader_description" = "Open EPUB and EPUB3 books from PocketBook in Cobalt Reader.";
 "pocketbook.default_reader_off_title" = "Restore the previous EPUB readers?";
-"pocketbook.default_reader_off_description" = "PocketBook will use the previous default for each extension. You can still select Kobalt in Open with.";
+"pocketbook.default_reader_off_description" = "PocketBook will use the previous default for each extension. You can still select Cobalt Reader in Open with.";
 "pocketbook.default_reader_off" = "Restore defaults";
-"pocketbook.no_book" = "PocketBook opened Kobalt without a readable EPUB. Select the book again in PocketBook's Library.";
+"pocketbook.no_book" = "PocketBook opened Cobalt Reader without a readable EPUB. Select the book again in PocketBook's Library.";
 "library.close_search" = "Close search";
 "library.add_folder" = "Add folder";
 "library.more" = "More";
@@ -287,17 +324,17 @@
 "library.remove_book_title" = "Remove from Library?";
 "library.remove_book_description" = "The file and your reading progress won't be deleted. Because this book is in a library folder, it will reappear the next time that folder is scanned.";
 "library.remove_single_book_description" = "This book is removed from your Library, but your reading progress won't be lost and the EPUB file will not be removed either.";
-"library.remove_copy_description" = "Removes this book from your Library and deletes Kobalt's imported copy. Your original EPUB file and reading progress won't be lost.";
+"library.remove_copy_description" = "Removes this book from your Library and deletes Cobalt Reader's imported copy. Your original EPUB file and reading progress won't be lost.";
 "library.remove" = "Remove";
 "library.back" = "Back to library";
 "library.open_failed" = "The book could not be opened.";
-"library.folder_unavailable" = "This folder cannot be read. Add it again to give Kobalt access.";
+"library.folder_unavailable" = "This folder cannot be read. Add it again to give Cobalt Reader access.";
 
 /* about */
 "about.update_recovered" = "The new reader could not start. Your previous reader and reading data have been restored.";
 "about.build_number" = "Build %1";
-"about.update_title" = "Kobalt Updater";
-"about.update_download_failed" = "Kobalt couldn't finish downloading the update. Check your Wi-Fi connection and try again.";
+"about.update_title" = "Cobalt Reader Updater";
+"about.update_download_failed" = "Cobalt Reader couldn't finish downloading the update. Check your Wi-Fi connection and try again.";
 "about.cancel_update" = "Cancel Update";
 "about.retry_download" = "Retry Download";
 "about.update_prepare" = "Preparing update…";
@@ -306,7 +343,7 @@
 "about.update_unpack" = "Unpacking update…";
 "about.update_backup" = "Backing up reader data…";
 "about.update_install" = "Installing update…";
-"about.update_restart_detail" = "Kobalt is restarting your device. This can take a few seconds, please wait…";
+"about.update_restart_detail" = "Cobalt Reader is restarting your device. This can take a few seconds, please wait…";
 "about.update_close" = "Close";
 "about.update_cancelled" = "Update cancelled. Open your book and try again.";
 "about.manage_updates_button" = "Manage updates…";
@@ -314,10 +351,10 @@
 "about.automatic_updates" = "Automatically check for updates";
 "about.daily" = "Daily";
 "about.automatic_updates_off_detail" = "Only check when you tap “Check for updates now”.";
-"about.automatic_updates_detail" = "Check once a day when you open a book while Wi-Fi is already on. Kobalt never turns on Wi-Fi for this check.";
-"about.available_title" = "An update for Kobalt is available";
-"about.available_notice" = "Kobalt %1 is available. Updating will save your reading progress and restart your device.";
-"about.android_update_offer" = "Kobalt build %1 is available. Download the APK and confirm the update in Android.";
+"about.automatic_updates_detail" = "Check once a day when you open a book while Wi-Fi is already on. Cobalt Reader never turns on Wi-Fi for this check.";
+"about.available_title" = "An update for Cobalt Reader is available";
+"about.available_notice" = "Cobalt Reader %1 is available. Updating will save your reading progress and restart your device.";
+"about.android_update_offer" = "Cobalt Reader build %1 is available. Download the APK and confirm the update in Android.";
 "about.update_not_now" = "Not Now";
 "about.update_now" = "Update Now";
 "about.update_channel" = "Update channel";
@@ -341,7 +378,7 @@
 /* Arguments: %1, %2 */
 "about.version_stage" = "%1 (%2)";
 /* Arguments: Qt major version, platform name */
-"about.platform" = "Qt %1 version for %2";
+"about.platform" = "A fork of Kobalt · Qt %1 for %2";
 
 /* chapter_contents */
 "chapter_contents.additional_actions" = "Additional actions";
@@ -555,8 +592,8 @@
 "error.opening_interrupted" = "Opening interrupted";
 "error.position_has_no_source_chapter" = "Position has no source chapter";
 "error.position_has_no_source_path" = "Position has no source path";
-"error.profile_already_in_use" = "This profile is open in another Kobalt app. Close it there and try again.";
-"error.profile_storage_failed" = "Kobalt couldn't read its saved data or move it to a backup. The storage may be failing. Repair the file system or reset the device.";
+"error.profile_already_in_use" = "This profile is open in another Cobalt Reader app. Close it there and try again.";
+"error.profile_storage_failed" = "Cobalt Reader couldn't read its saved data or move it to a backup. The storage may be failing. Repair the file system or reset the device.";
 "error.publication_exceeds_the_memory_limit" = "Publication exceeds the memory limit";
 "error.publication_member_name_is_not_utf_8" = "Publication member name is not UTF-8";
 "error.publication_package_xml_is_invalid" = "The EPUB package contains invalid XML.";
@@ -736,12 +773,12 @@
 
 /* native_ui */
 /* Arguments: %1 is the installed Kobalt version. */
-"native_ui.missing_assets_message" = "Some required assets were not copied correctly. Please reinstall Kobalt.\n\nInstalled version: %1";
-"native_ui.missing_assets_title" = "Kobalt can't start";
+"native_ui.missing_assets_message" = "Some required assets were not copied correctly. Please reinstall Cobalt Reader.\n\nInstalled version: %1";
+"native_ui.missing_assets_title" = "Cobalt Reader can't start";
 "native_ui.could_not_save_reader_preference" = "Could not save reader preference.";
-"native_ui.open_books_in_kobalt" = "Open books in Kobalt";
-"native_ui.manage_kobalt" = "Manage Kobalt";
-"native_ui.standalone_mode_note" = "Kobalt tracks its own progress, highlights and statistics in both modes. Your device will restart when you change this.";
+"native_ui.open_books_in_kobalt" = "Open books in Cobalt Reader";
+"native_ui.manage_kobalt" = "Manage Cobalt Reader";
+"native_ui.standalone_mode_note" = "Cobalt Reader tracks its own progress, highlights and statistics in both modes. Your device will restart when you change this.";
 "native_ui.standalone_off" = "Off";
 "native_ui.standalone_on" = "On";
 "native_ui.standalone_row_my_books" = "Can open books from My Books";
@@ -750,7 +787,7 @@
 "native_ui.yes" = "Yes";
 "native_ui.no" = "No";
 "native_ui.build" = "Build";
-"native_ui.read_with_kobalt" = "Read with Kobalt";
+"native_ui.read_with_kobalt" = "Read with Cobalt Reader";
 "native_ui.read_with_nickel" = "Read with Nickel";
 
 /* opening */
@@ -780,7 +817,7 @@
 "closing.sync_title_brand" = "Your %1 is syncing";
 "closing.wait_for_sync" = "Wait for sync to complete";
 "closing.waiting_for_sync" = "Waiting for sync to complete…";
-"closing.sync_detail" = "Kobalt will close when sync finishes. If the synced reading position differs from your current position, you can choose which one to keep. Tap outside this message to keep reading.";
+"closing.sync_detail" = "Cobalt Reader will close when sync finishes. If the synced reading position differs from your current position, you can choose which one to keep. Tap outside this message to keep reading.";
 "closing.local_only" = "Exit without sending progress";
 "closing.return" = "Keep reading";
 
@@ -821,7 +858,7 @@
 "reader.could_not_change_dark_mode" = "Could not change dark mode";
 "reader.could_not_save_reader_settings" = "Could not save reader settings";
 "reader.settings_write_error" = "Disk Write Error";
-"reader.settings_write_error_description" = "Kobalt could not save your reader settings. Check the available storage space and try again.";
+"reader.settings_write_error_description" = "Cobalt Reader could not save your reader settings. Check the available storage space and try again.";
 "reader.could_not_save_reading_position" = "Could not save reading position";
 "reader.debug_progress" = "Debug progress";
 "reader.defaults_selected" = "Defaults selected";
@@ -834,7 +871,7 @@
 "settings.brightness_gesture_feedback" = "Show brightness gesture pop-up";
 "settings.brightness_and_warmth_gesture_feedback" = "Show light gesture pop-up";
 "reader.enable_page_animations" = "Page turn animations";
-"reader.exit" = "Exit Kobalt";
+"reader.exit" = "Exit Cobalt Reader";
 "reader.fail_next_native_save" = "Fail next native save";
 "reader.font" = "Font";
 "reader.choose_typeface" = "Choose a typeface";
@@ -977,7 +1014,7 @@
 "settings.debug_mode" = "Debug mode";
 "settings.debug_mode_description" = "Show the Debug tab, the debug fields of the header and footer, and the Faster engine.";
 "settings.opening_cover" = "Do not show book cover while opening";
-"settings.opening_cover_description" = "Always show the Kobalt logo when opening a book.";
+"settings.opening_cover_description" = "Always show the Cobalt Reader logo when opening a book.";
 "settings.rendering" = "Rendering engine";
 "settings.rendering_description" = "Changing this will reload the book at your current page when you close Settings.";
 "settings.rendering_hybrid" = "Hybrid";
@@ -997,18 +1034,18 @@
 "settings.sans_font" = "Sans-serif typeface";
 "settings.mono_font" = "Monospace typeface";
 "settings.system" = "System";
-"settings.automatic_book_opening" = "Open books automatically in Kobalt";
-"settings.automatic_book_opening_description" = "Opens supported books in Kobalt by default. You can also change this in Manage Kobalt.";
+"settings.automatic_book_opening" = "Open books automatically in Cobalt Reader";
+"settings.automatic_book_opening_description" = "Opens supported books in Cobalt Reader by default. You can also change this in Manage Cobalt Reader.";
 "settings.automatic_book_opening_off_title" = "Open books in the built-in reader by default?";
-"settings.automatic_book_opening_off_description" = "Books from your library will open in the built-in reader. To open a book in Kobalt, long-press it and choose Read with Kobalt.";
+"settings.automatic_book_opening_off_description" = "Books from your library will open in the built-in reader. To open a book in Cobalt Reader, long-press it and choose Read with Cobalt Reader.";
 "settings.automatic_book_opening_off" = "Use built-in reader";
 "settings.automatic_book_opening_standalone" = "Not used in Standalone Mode. My Books always opens the built-in reader.";
 "settings.standalone_mode" = "Standalone Mode";
-"settings.standalone_mode_description" = "Use Kobalt as a separate reader with its own library, opened from its own tab.";
+"settings.standalone_mode_description" = "Use Cobalt Reader as a separate reader with its own library, opened from its own tab.";
 "settings.standalone_mode_on_title" = "Turn on Standalone Mode?";
-"settings.standalone_mode_on_description" = "Kobalt will use its own Library and track its own reading progress, like KOReader. Books in your built-in library (My Books) always open in the built-in reader, and Kobalt no longer shares progress and reading sessions with it. Your device will restart to apply this change.";
+"settings.standalone_mode_on_description" = "Cobalt Reader will use its own Library and track its own reading progress, like KOReader. Books in your built-in library (My Books) always open in the built-in reader, and Cobalt Reader no longer shares progress and reading sessions with it. Your device will restart to apply this change.";
 "settings.standalone_mode_off_title" = "Turn off Standalone Mode?";
-"settings.standalone_mode_off_description" = "Books in your library (My Books) will open in Kobalt again. Reading progress from Standalone Mode won't be copied to the built-in reader. Your device will restart to apply this.";
+"settings.standalone_mode_off_description" = "Books in your library (My Books) will open in Cobalt Reader again. Reading progress from Standalone Mode won't be copied to the built-in reader. Your device will restart to apply this.";
 "settings.restart_now" = "Restart now";
 "settings.hide_book_on_sleep_screen" = "Hide this book while asleep";
 "settings.hide_book_on_sleep_screen_description" = "Hide the cover and book details while asleep or off.";
@@ -1093,7 +1130,7 @@
 "settings.nitpicks_page_numbers" = "Page numbers";
 "settings.nitpicks_startup" = "Startup";
 "settings.nitpicks_typography" = "Typography";
-"settings.nitpicks_description" = "Set up Kobalt exactly the way you like it.";
+"settings.nitpicks_description" = "Set up Cobalt Reader exactly the way you like it.";
 "settings.menu_gesture" = "Open reader menu";
 "settings.menu_gesture_hint" = "Start swipes in the middle third of the page width.";
 "settings.menu_gesture_tap" = "Tap";
@@ -1117,7 +1154,7 @@
 "swipe_limits.enter_value" = "Enter a percentage from %1 to %2.";
 "swipe_limits.set" = "Set";
 "settings.ignore_inactive_reading_time" = "Ignore inactive reading time";
-"settings.ignore_inactive_reading_time_description" = "Pause Kobalt's reading timer while the reading menu or Settings is open.";
+"settings.ignore_inactive_reading_time_description" = "Pause Cobalt Reader's reading timer while the reading menu or Settings is open.";
 "settings.immediately_save_highlight" = "Immediately save highlight";
 "settings.immediately_save_highlight_description" = "Lift your finger to save with the last saved color and style.";
 "settings.section_sleep" = "Sleep and Wake";
@@ -1139,11 +1176,11 @@
 "settings.navigation_menu_hint" = "Open the menu from the middle of the page or tap the title.";
 "settings.sleep_stock" = "Kobo's built-in sleep screen";
 "settings.sleep_stock_description" = "Uses Kobo's normal sleep screen.";
-"settings.sleep_cover" = "Kobalt with book cover";
+"settings.sleep_cover" = "Cobalt Reader with book cover";
 "settings.sleep_cover_description" = "Shows the book cover and your selected sleep indicator.";
-"settings.sleep_page" = "Kobalt with reading page";
+"settings.sleep_page" = "Cobalt Reader with reading page";
 "settings.sleep_page_description" = "Dims the current page and shows your selected sleep indicator.";
-"settings.sleep_overlay" = "Kobalt with PNG over text";
+"settings.sleep_overlay" = "Cobalt Reader with PNG over text";
 "settings.sleep_overlay_description" = "Dims the page and draws your PNG below the sleep indicator. Add transparent PNGs to .adds/kobalt/screensaver or .adds/screensaver.";
 "settings.sleep_tile" = "Sleep indicator";
 "settings.sleep_tile_none" = "None";
@@ -1258,7 +1295,7 @@
 "debug.evict_cache" = "Evict book cache";
 "debug.evict_cache_description" = "Clears the cached layout for this book and closes it. Your reading position, bookmarks and annotations won't be affected.";
 "debug.evict_cache_title" = "Evict book cache?";
-"debug.evict_cache_confirm_description" = "This will close the book. Kobalt will parse and lay it out from scratch the next time you open it.";
+"debug.evict_cache_confirm_description" = "This will close the book. Cobalt Reader will parse and lay it out from scratch the next time you open it.";
 "debug.evict" = "Evict";
 "debug.clear_caches" = "Clear all caches";
 "debug.clear_caches_description" = "Clears cached book layouts and preview tiles, then closes the current book. Your reading data won't be deleted.";
@@ -1470,7 +1507,7 @@
 "activity.close" = "Close Activity";
 /* The alert the first time Activity opens. */
 "activity.welcome_title" = "Welcome to Activity";
-"activity.welcome_description" = "Activity only counts time you spend reading books in Kobalt on this device. Your streaks and totals are based on those sessions. Reading history doesn't sync between devices.";
+"activity.welcome_description" = "Activity only counts time you spend reading books in Cobalt Reader on this device. Your streaks and totals are based on those sessions. Reading history doesn't sync between devices.";
 "activity.loading" = "Loading reading history…";
 "activity.unavailable" = "Reading history is unavailable right now.";
 "activity.change_not_saved" = "Could not save the change to your reading history.";
@@ -1643,10 +1680,10 @@
 "opening.native_brand" = "Letting %1 handle this book";
 "opening.protected" = "This book is protected";
 "opening.failed" = "Couldn't open this book";
-"opening.failed_detail" = "Kobalt couldn't read this EPUB. You can try opening it in the built-in reader.";
-"opening.failed_detail_brand" = "Kobalt couldn't read this EPUB. You can try opening it in %1's built-in reader.";
-"opening.storage_failed" = "Kobalt can't use its saved data";
-"opening.storage_failed_detail" = "Kobalt couldn't read its saved data or move it to a backup. The storage may be failing. Repair the file system or reset the device. Kobalt will close now.";
+"opening.failed_detail" = "Cobalt Reader couldn't read this EPUB. You can try opening it in the built-in reader.";
+"opening.failed_detail_brand" = "Cobalt Reader couldn't read this EPUB. You can try opening it in %1's built-in reader.";
+"opening.storage_failed" = "Cobalt Reader can't use its saved data";
+"opening.storage_failed_detail" = "Cobalt Reader couldn't read its saved data or move it to a backup. The storage may be failing. Repair the file system or reset the device. Cobalt Reader will close now.";
 "opening.try_native" = "Try built-in reader";
 "opening.go_back" = "Go back";
 
@@ -1661,9 +1698,9 @@
 "benchmark.not_saved" = "The results could not be saved.";
 "benchmark.no_scenarios" = "No scenarios ran. Check the scenario file and its filter.";
 "benchmark.connect" = "Connect your device to a computer and open %1 to see the results.";
-"recovery.settings" = "Unfortunately, Kobalt couldn't read its settings file, so your settings have been reset to defaults.";
-"recovery.sync_account" = "Kobalt couldn't read your sync account details. Sign in again to resume syncing.";
-"recovery.database" = "Kobalt couldn't read its database of reading positions, bookmarks and annotations, so it started fresh with an empty database.";
+"recovery.settings" = "Unfortunately, Cobalt Reader couldn't read its settings file, so your settings have been reset to defaults.";
+"recovery.sync_account" = "Cobalt Reader couldn't read your sync account details. Sign in again to resume syncing.";
+"recovery.database" = "Cobalt Reader couldn't read its database of reading positions, bookmarks and annotations, so it started fresh with an empty database.";
 "recovery.backups" = "The original files are in %1.";
 
 "reader.international_supplemental_fonts" = "Supplemental Fonts (International)";
@@ -1760,14 +1797,14 @@
 "settings.bold_mode_subtitle" = "Bolds first letters.";
 
 /* Arguments: %1 installed version */
-"native_ui.recovered_assets_message" = "Filesystem damage was detected, or a file was not transferred correctly. Please reinstall Kobalt and try again.\n\nInstalled version: %1";
+"native_ui.recovered_assets_message" = "Filesystem damage was detected, or a file was not transferred correctly. Please reinstall Cobalt Reader and try again.\n\nInstalled version: %1";
 
-"native_ui.removing_kobalt" = "Removing Kobalt";
+"native_ui.removing_kobalt" = "Removing Cobalt Reader";
 "native_ui.restarting_device" = "Restarting your device…";
 "native_ui.applying_standalone_mode" = "Applying Standalone Mode";
-"standalone.tab" = "Kobalt";
-"standalone.panel_body" = "Kobalt is installed and currently set to Standalone Mode, which means it's no longer integrated with your Kobo's books.";
-"standalone.panel_body_tolino" = "Kobalt is installed and currently set to Standalone Mode, which means it's no longer integrated with your tolino's books.";
+"standalone.tab" = "Cobalt";
+"standalone.panel_body" = "Cobalt Reader is installed and currently set to Standalone Mode, which means it's no longer integrated with your Kobo's books.";
+"standalone.panel_body_tolino" = "Cobalt Reader is installed and currently set to Standalone Mode, which means it's no longer integrated with your tolino's books.";
 "standalone.open" = "Open Library";
 
 "reader.lock_portrait" = "Lock portrait";
@@ -1778,7 +1815,7 @@
 "reader.formatting_warning" = "Formatting Warning";
 "reader.formatting_warning_description" = "This page uses unsupported formatting. You can keep reading, but some text or layout may not appear as intended.";
 "reader.memory_limit_warning" = "Memory Limit Warning";
-"reader.memory_limit_warning_description" = "Kobalt can't load this whole book into memory at once on your device. Your book is fine, with a couple of limits:\n\n- Chapters load one at a time to keep page turns fast\n- Book page counts are estimated\n\nYou won't see this warning again for this book.";
+"reader.memory_limit_warning_description" = "Cobalt Reader can't load this whole book into memory at once on your device. Your book is fine, with a couple of limits:\n\n- Chapters load one at a time to keep page turns fast\n- Book page counts are estimated\n\nYou won't see this warning again for this book.";
 
 "reader.hide_nonlinear_fragments" = "Hide non-linear fragments";
 "settings.inpage_footnotes" = "Footnotes below the text";
@@ -1916,7 +1953,7 @@
 "settings.dictionary_font_large_short" = "L";
 "settings.dictionary_font_extra_large_short" = "XL";
 "settings.theming" = "Theming";
-"settings.theming_description" = "Customize how Kobalt looks.";
+"settings.theming_description" = "Customize how Cobalt Reader looks.";
 "settings.theme_details" = "Visual style";
 "settings.primary_typography" = "Main UI Typography";
 "settings.secondary_typography" = "Header and Footer";
@@ -1973,7 +2010,7 @@
 "settings.zen_light" = "Light";
 "settings.zen_light_caption" = "Brightness and warmth";
 "settings.zen_light_brightness" = "Brightness";
-"settings.zen_about" = "About Kobalt";
+"settings.zen_about" = "About Cobalt Reader";
 
 "settings.justification_tracking_summary" = "Adjust letter spacing in justified text.";
 
@@ -2156,8 +2193,8 @@
 "settings.normalization_section_page" = "Page";
 "settings.normalization_section_text" = "Text";
 "settings.normalization_section_ink" = "Color and weight";
-"settings.normalization_margins" = "Use Kobalt page margins";
-"settings.normalization_margins_description" = "Ignores the publisher's page margins so your Kobalt margin settings are used instead.";
+"settings.normalization_margins" = "Use Cobalt Reader page margins";
+"settings.normalization_margins_description" = "Ignores the publisher's page margins so your Cobalt Reader margin settings are used instead.";
 "settings.normalization_wrapper_margins" = "Remove additional wrapper margins";
 "settings.normalization_wrapper_margins_description" = "Strips side margins on full-chapter containers. Only turn this on if books still have unwanted extra indentation, as it can also remove intentional indents.";
 "settings.normalization_chapters" = "Reduce chapter-start spacing";
@@ -2230,11 +2267,11 @@
 "settings.hidden_features" = "Hidden features";
 "settings.hidden_features_none" = "None";
 "settings.disable_features" = "Hide unneeded features";
-"settings.disable_features_description" = "Maybe you find yourself not needing some of the features Kobalt offers. You can hide what you don't need.";
+"settings.disable_features_description" = "Maybe you find yourself not needing some of the features Cobalt Reader offers. You can hide what you don't need.";
 "features.navigate" = "Navigation";
 "features.navigate_description" = "Hides the Navigate tab and its options. If Navigate Mode is your default menu style, it will switch back to Minimal.";
 "features.activity" = "Activity";
-"features.activity_description" = "Hides the Activity section in Stats. Kobalt will still track your reading history.";
+"features.activity_description" = "Hides the Activity section in Stats. Cobalt Reader will still track your reading history.";
 "features.stats" = "Stats";
 "features.stats_description" = "Hides the Stats tab and its options. Reading history and time-left estimates still work in the background.";
 "features.menu_book_progress" = "Reading menu progress";
@@ -2268,7 +2305,7 @@
 "text_presets.name" = "Preset name";
 "text_presets.name_taken" = "Another preset already has this name.";
 /* Arguments: %1 */
-"text_presets.limit" = "Kobalt keeps up to %1 presets. Delete one in Settings to save another.";
+"text_presets.limit" = "Cobalt Reader keeps up to %1 presets. Delete one in Settings to save another.";
 "text_presets.could_not_save" = "Could not save the text presets.";
 "text_presets.rename" = "Rename";
 "text_presets.update_from_current" = "Update from current text";
@@ -2278,7 +2315,7 @@
 "text_presets.delete_detail" = "Only the preset will be deleted. Books already using it won't change.";
 "text_presets.restore" = "Restore default presets";
 "text_presets.restore_prompt" = "Restore default presets?";
-"text_presets.restore_detail" = "Resets Kobalt's built-in presets to their original settings without removing your own. Changes take effect when you close Settings.";
+"text_presets.restore_detail" = "Resets Cobalt Reader's built-in presets to their original settings without removing your own. Changes take effect when you close Settings.";
 "text_presets.restore_confirm" = "Restore presets";
 "text_presets.restore_selected" = "Default presets selected";
 "text_presets.gallery_hint" = "Tap to apply · hold for options";

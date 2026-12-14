@@ -427,6 +427,8 @@ private slots:
     void kfFontVariants_data();
     void kfFontVariants();
     void syncChoiceView();
+    void kosyncReadwise_data();
+    void kosyncReadwise();
     void kosyncChoice_data();
     void kosyncChoice();
     void connectionsSheet_data();
