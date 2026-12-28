@@ -13,12 +13,17 @@
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QJsonArray>
-#include <future>
+#include <atomic>
 #include <memory>
 #include <utility>
 
 namespace kobalt {
 class ReaderSession;
+class BookmarkSession;
+class HighlightSession;
+
+// Wait for queued annotation writes before folding the profile into its main file.
+void flushSleepCheckpoint(BookmarkSession &bookmarks, HighlightSession &highlights);
 
 // Owns the open engine facade and its local/native progress. The window decides
 // when to present a conflict; this object decides which progress may be saved.
@@ -171,20 +176,24 @@ public:
 
     ReadingProgress candidate() const { return reconciliation.candidate(); }
 
+    void acceptHostProgress(const ReadingProgress &row);
     void acknowledge(const ReadingProgress &shown, bool moved, bool importFailed = false);
     void markNativeReading();
+    void requestBookmark();
     NativeSaveResult writeNative(const QString &location, const QString &mappingError,
                                  bool wholeVolume = false);
     NativeSaveResult nativeSaveResult() const;
 
-    // A background checkpoint is queued on the book's writer thread and
-    // returns at once; a failure is reported through onCheckpointFailed. A
-    // synchronous checkpoint first drops a queued one and waits for a running
-    // one, so an older position cannot replace it.
-    bool checkpoint(QJsonObject *snapshot, bool background = false);
+    // A synchronous checkpoint supersedes queued work and waits for a running
+    // write so an older position cannot replace it.
+    bool checkpoint(QJsonObject *snapshot);
+    // Returns the current snapshot even if persistence is deferred or unchanged.
+    // Background write failures reach onCheckpointFailed.
+    QJsonObject queueCheckpoint();
     // Save the final immutable snapshot and acknowledge history without blocking
     // the GUI. A false result retains the book's state for another attempt.
     void checkpointForClose(std::function<void(bool)> done);
+    std::function<void(const ReadingProgress &)> hostProgressAcknowledgement(bool final) const;
     QJsonObject checkpointState() const;
     bool savesPending() const;
 
@@ -252,9 +261,8 @@ private:
     std::unique_ptr<ReadingHistory> history;
     // Other openings on this local date, loaded off the GUI thread.
     // The current opening is counted from memory to avoid checkpoint races.
-    std::future<qint64> todayReading;
+    std::shared_ptr<std::atomic<qint64>> todayReading;
     QString todayReadingDate;
-    qint64 todayReadingFinished = -1;
     NativeSaveResult nativeWriteback;
     QJsonObject nativeFailure;
     QString acceptedFinishedAnchor;

@@ -199,6 +199,29 @@ public:
     // the engine's count for the whole item. A new observation replaces the
     // ones of the same item that it overlaps.
     void observe(int item, int first, int last, int characters, int pages);
+
+    struct ObservedRange
+    {
+        int first, last;
+    };
+
+    // From the start of the part containing `at` to the first gap, or an
+    // empty range at `at`. Whole-item counts have a different character count.
+    ObservedRange observedRange(int item, int at, int characters) const;
+    // The start of the part that begins after `after` and goes on past `last`, or -1.
+    int partAcross(int item, int after, int last) const;
+
+    // A place in an item where a part can start: its first character and the
+    // pages from the start of another part to there.
+    struct PartStart
+    {
+        int first = 0, pages = 0;
+    };
+
+    // Splits the observed parts at the places in `starts`, in order, whose
+    // pages count from the part that starts at `first`. The pages stay the
+    // same. Places without observed parts before them are left out.
+    void splitParts(int item, int first, const QVector<PartStart> &starts);
     // The real pages of the spine items whose every part has a layout, or
     // that kept their restored pages.
     QMap<int, int> completeItems() const;

@@ -1,5 +1,5 @@
 #include "native_progress.h"
-#include "hosts/kobo/common/native_symbol.h"
+#include "native_symbol.h"
 #include <dlfcn.h>
 #include <utility>
 
@@ -39,6 +39,14 @@ NativeProgress::NativeProgress(QString identity, bool cloud)
         const bool profile =
                 bool(connect(sync(), SIGNAL(userProfileUpdated()), this, SLOT(markChanged())));
         syncSignalled = finished && profile;
+    }
+    const auto volumes = symbol<QObject *(*)()>("_ZN13VolumeManager14sharedInstanceEv");
+    if (auto *manager = volumes ? volumes() : nullptr) {
+        const bool changedBook = bool(
+                connect(manager, SIGNAL(volumeChanged(Volume)), this, SLOT(markLibraryChanged())));
+        const bool membership = bool(
+                connect(manager, SIGNAL(volumeAddedOrRemoved()), this, SLOT(markLibraryChanged())));
+        librarySignalled = changedBook && membership;
     }
     // Without these signals the reader falls back to reading Nickel's saved
     // position once a minute.

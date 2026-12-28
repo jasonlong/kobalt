@@ -1,9 +1,10 @@
 #include "reader_ui.h"
-#include "app/reader/views/navigation.h"
+#include "app/reader/navigation/navigation.h"
 #include "hosts/kobo/display/navigation_refresh.h"
 #include "platform/api/reader_refresh.h"
 #include "support/strings.h"
 #include "tests/support/paint_regions.h"
+#include "ui/controls/buttons/cell_button.h"
 #include "ui/style/metrics.h"
 #include "ui/style/private_text.h"
 #include "ui/style/scale.h"
@@ -12,11 +13,34 @@
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QRegion>
+#include <QSignalSpy>
 #include <QTest>
 #include <vector>
 
 using namespace kobalt;
 using test::PaintRegions;
+
+// Reapplying the Recent books divider after pagination must not repaint the button.
+void ReaderUiTests::unchangedCellRuleDoesNotRepaint()
+{
+    QWidget toolbar;
+    ui::CellButton recent(ui::ControlIcon::Books, &toolbar);
+    PaintRegions paints;
+    recent.installEventFilter(&paints);
+    recent.resize(130, 112);
+    toolbar.show();
+    QCoreApplication::processEvents();
+    const auto setRule = [&](ui::Edges edges) {
+        paints.count = 0;
+        recent.setRule(edges);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+        return paints.count;
+    };
+    QVERIFY(setRule(Qt::RightEdge) > 0);
+    QCOMPARE(setRule(Qt::RightEdge), 0);
+    QVERIFY(setRule({}) > 0);
+    QCOMPARE(setRule({}), 0);
+}
 
 void ReaderUiTests::landscapeStatsReturnKeepsDestination()
 {
@@ -144,6 +168,24 @@ void ReaderUiTests::navigationPressKeepsDamageInItsTab()
                  "Cancelling one tab repaints the rest of the navigation bar");
         QCOMPARE(bar.grab().toImage(), before);
         tab->setChecked(false);
+    }
+    if (!selected && !panelOpen) {
+        auto *seek = bar.findChild<QPushButton *>("navigationSeek");
+        QSignalSpy clicks(seek, &QPushButton::clicked);
+        auto *device = QTest::createTouchDevice();
+        auto touch = QTest::touchEvent(&owner, device, false);
+        const auto center = seek->rect().center();
+        QCOMPARE(owner.childAt(seek->mapTo(&owner, center)), seek);
+        QVERIFY(seek->isEnabled() && seek->testAttribute(Qt::WA_AcceptTouchEvents));
+        const auto before = bar.grab().toImage();
+        touch.press(0, center, seek).commit();
+        QCOMPARE(bar.grab().toImage(), before);
+        touch.release(0, QPoint(-10, -10), seek).commit();
+        QCOMPARE(clicks.count(), 0);
+        touch.press(0, center, seek).commit();
+        QCOMPARE(clicks.count(), 0);
+        touch.release(0, center, seek).commit();
+        QCOMPARE(clicks.count(), 1);
     }
 }
 

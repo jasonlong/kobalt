@@ -27,6 +27,7 @@ public:
     bool layoutWithPager(int width, int pageHeight, int reducedHeight, int minimumLineHeight);
     int pages() const;
     int height() const;
+    QRect inkBounds(const QPalette &palette, int weight) const;
     int naturalWidth() const;
     QVector<QRectF> lineRectangles() const;
     int textPositionAtHeight(int height) const;
@@ -40,7 +41,8 @@ public:
 
     Word wordAt(const QPointF &point) const;
     QVector<QRectF> rangeRectangles(QPair<int, int> range, const QRectF &clip) const;
-    void draw(QPainter &painter, const QRectF &clip, const QPalette &palette) const;
+    void draw(QPainter &painter, const QRectF &clip, const QPalette &palette,
+              int weight = -1) const;
 
 private:
     struct Data;

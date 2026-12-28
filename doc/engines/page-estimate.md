@@ -10,17 +10,20 @@ In chapter mode only the slice on the screen has a layout. The rough page number
 4. Correct. Each slice or spine item that gets a layout gives its real page count. The map fits the weights again with these observations, by weighted least squares that is drawn towards the reference weights.
    - One observation does not change the estimate much. Many observations of one kind of text move the weights to that book.
    - An observed part counts with its real pages. When every spine item has a layout, the map is exact.
-   - A slice gives the characters that it really holds, also when its layout was made longer to end on a page that starts a block.
+   - A slice gives the characters that it really holds, also when its layout was made longer to end on a page that starts a block. A long slice counts as parts of about 25 pages.
+   - A slice can overlap one that was read before. It then adds only the pages without a count, and a part splits where a later slice starts. The pages of a part never change.
    - A unit of several short spine items gives the pages of each spine item. The spine item that is opened ahead adds its pages to the same map. A stopped layout gives nothing.
    - A change of settings that changes the pages forgets the observations. Dark mode, the text colors and the outline thickness keep them.
 5. Show. The page number is the pages before its spine item, plus the pages before its slice in the spine item, plus the page in the slice, plus one.
    - Spine items and slices with a layout count with their real pages, the others with the estimate. Only the stretches of a spine item without a layout add the empty ends of their slices.
+   - A spine item without text, images or rules counts no pages in the estimate, as in a layout.
    - When everything before the page had a layout, the page number is the real page. The last page of a book read from the start is the real total.
    - Every layout counts once, also the one at the open and the layout of a spine item without text, such as a cover image.
 6. Hold. The map changes when a spine item before the page gets its real pages later, for example after a jump.
    - The page number takes such a change at the next jump or the next start of a spine item, not while the user turns forward inside a spine item.
    - A forward turn adds one page, also past a spine item without pages. At the start of a spine item the number can move up to the map. It moves down only at a jump.
    - Chapter mode keeps the first complete estimate until every spine item has its real pages. Observations do not change the numbers until then. The page number stays inside the estimated pages of its spine item, and the total does not move. A spine item with more real pages than its estimate repeats its last number. When the whole book is counted, the numbers start again from the real pages.
+   - The page on the screen can move into a slice that starts at another character. It keeps its number, and the next turn counts from it.
    - A turn that passes text without a layout, such as slices without a page, counts as a start too.
    - The total takes changes at once, but is never smaller than the page number.
 
@@ -28,7 +31,7 @@ In chapter mode only the slice on the screen has a layout. The rough page number
 
 - The book page fields of the header and footer use the page map. Until every spine item is measured or counted, these fields show Calculating… and the book percentage uses the bytes and characters before the page.
 - When the map is complete, it gives the first page estimate without a turn. Hybrid then publishes the exact page and main-text limits from the prepared whole-book layout before the reader adopts it.
-- In Hybrid, the chapter fields can use a spine item's count when its pages cover the chapter from the contents. When the estimate cannot establish that range, a visible chapter page field requests the whole-book layout and shows Calculating… while it runs. The prepared layout supplies the exact chapter count, including chapters that span several spine items or share a spine item.
+- In Hybrid, the chapter fields can use a spine item's count when its pages cover the chapter from the contents. When the estimate cannot establish that range, a visible chapter page field requests the whole-book layout and shows Calculating… until it finishes. The request respects the [Hybrid engine pagination](../reader/settings.md) wait after a layout change. The prepared layout supplies the exact chapter count, including chapters that span several spine items or share a spine item.
 - Fast uses the spine item for its chapter fields.
 
 ## When measuring runs
@@ -50,7 +53,8 @@ In chapter mode only the slice on the screen has a layout. The rough page number
 - A contents entry at the start of a spine item needs no read of its XHTML. An entry in the loaded spine item, outside the slice, counts from the characters of that spine item.
 - Highlight end labels use the preceding visible character because the saved end is exclusive. Saved lists keep their anchors and stay navigable while page labels are pending.
 - Reading activity and time-left calculations use whole-book progress. Fast pace observations use source positions, so repeated frames do not count as turns.
-- The same chunked XHTML measurement counts source words for the whole book. Source word prefixes split the counts at contents entries without laying out other chapters. Fast uses these counts for chapter bars and time estimates after measurement finishes. CSS-hidden source text can make them differ from Accurate's styled-document counts. Fast does not write them into Accurate's word-count cache.
+- The same chunked XHTML measurement counts source words for the whole book. To split that count by chapter, Fast reads up to 256 consecutive destinations in the same spine item per XHTML scan. This includes the loaded item because its layout can cover only part of the text.
+- Fast uses these counts for chapter bars and time estimates after measurement finishes. CSS-hidden source text can make them differ from Accurate's styled-document counts. Fast does not write them into Accurate's word-count cache.
 - Links load their target unit on demand. Missing-target classification checks the target chapter for the requested ID. Unmarked legacy notes keep the accepted guessed kind.
 - Search caches source text separately, loads matching units with cancellation, and keeps the unit origin in its cursor across background replacement.
 

@@ -10,13 +10,16 @@
 using namespace kobalt;
 
 namespace {
-void open(EngineDocument &model, const test::BookFiles &files)
+void open(EngineDocument &model, const test::BookFiles &files, bool reduceChapterSpacing = true)
 {
     const auto sizes = kobalt::test::resourceSizes(files);
     auto source = kobalt::test::memoryResources(files);
     QString error;
     require(model.openResources(source, sizes, { 600, 800 },
-                                { { "font_pixels", 28 }, { "line_spacing_version", 1 } }, &error),
+                                { { "font_pixels", 28 },
+                                  { "line_spacing_version", 1 },
+                                  { "reduce_chapter_spacing", reduceChapterSpacing } },
+                                &error),
             qPrintable(error));
 }
 
@@ -40,6 +43,61 @@ Pages pages(const EngineDocument &model)
         result.starts[location.href].append(start);
     }
     return result;
+}
+
+// The omitted spine items before a chapter are empty boxes. A float that opens
+// the chapter with a negative margin places them below the top of its first
+// page. So does the margin of a heading when chapter spacing is not reduced.
+// The page must still start in the chapter, or the next change of the page
+// size opens the first spine item of the book.
+void checkChapterStart(const QByteArray &opening, bool ownPage = true,
+                       bool reduceChapterSpacing = true)
+{
+    const QByteArray text = "<p>"
+            + QByteArray("A reader keeps the chapter ready and turns the page. ").repeated(12)
+            + "</p>";
+    // From 16 spine items the engine looks up their rows with a binary search.
+    for (const int count : { 9, 20 }) {
+        test::BookFiles files;
+        QByteArray spine;
+        files["float.svg"] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"500\">"
+                             "<rect width=\"200\" height=\"500\"/></svg>";
+        for (int item = 0; item < count; ++item) {
+            const auto name = "c" + QByteArray::number(item) + ".xhtml";
+            files[QString::fromLatin1(name)] = test::publisherHtml(
+                    (item == 4 ? opening : QByteArray()) + text.repeated(12));
+            spine += "<itemref idref=\"" + name + "\"/>";
+        }
+        EngineDocument model(test::readerFonts());
+        open(model, test::publisherPackage("en", "Chapter start", files, spine),
+             reduceChapterSpacing);
+        QString error;
+        require(model.showSpineItems(3, 3, &error) && model.go(model.pages() - 1),
+                qPrintable(error));
+        require(model.turnInWindow(1) && model.page() == 0, "Cannot turn into the chapter");
+        require(model.spineItemOf(model.position()) == 4
+                        && model.spineItemOf(model.pageStart(0)) == 4,
+                "The first page of a chapter starts in an omitted spine item");
+        const auto position = model.position();
+        for (const QSize size : { QSize(800, 600), QSize(600, 800) }) {
+            require(model.applyAppearance(appearance::Patch(QJsonObject{}), size),
+                    "Cannot change the page size at the start of a chapter");
+            require(model.position() == position && model.page() == 0
+                            && model.spineItemOf(model.pageStart(0)) == 4,
+                    "A new page size moved the reader out of the chapter");
+        }
+        // The chapter before it can be loaded too, and then has rows of its own.
+        // Without a float, the margin moves the chapter onto the last page of that one.
+        if (!ownPage)
+            continue;
+        require(model.showSpineItems(3, 5, &error)
+                        && model.goTo("/body[1]/DocFragment[5]/body[1].0")
+                        && model.go(model.page()),
+                "Cannot open the chapter after a loaded one");
+        require(model.spineItemOf(model.position()) == 4
+                        && model.spineItemOf(model.pageStart(model.page())) == 4,
+                "The first page of a chapter starts in the loaded chapter before it");
+    }
 }
 } // namespace
 
@@ -215,6 +273,21 @@ int main(int argc, char **argv)
     while (model.turnInWindow(-1))
         backward.prepend(model.pageStart(model.page()));
     require(backward == all, "Reading backward through moving windows gave other pages");
+    // Chapter turns that keep the neighbouring chapter in memory, as on a device.
+    setChapterModeOverride(1);
+    checkChapterStart("<p><span style=\"float:left;margin-top:-0.2em;font-size:300%\">T</span>"
+                      "he reader keeps the chapter ready.</p>");
+    checkChapterStart("<div style=\"float:left;margin-top:-3em\">&#160;</div>");
+    // The image starts above the page and fills it, so the scan finds no other content.
+    checkChapterStart("<div style=\"float:left;margin-top:-3em\">"
+                      "<img src=\"float.svg\" alt=\"\"/></div>");
+    // The image fills the page and starts above it, so the position is above the page too.
+    checkChapterStart("<div style=\"margin-top:-2em\"><img src=\"float.svg\" alt=\"\"/></div>",
+                      false);
+    // A plain heading with a large margin, in a book read with its own chapter spacing.
+    checkChapterStart("<section><header style=\"margin:2em 0 3em\"><h1 style=\"margin:2em 0\">9</h1>"
+                      "</header></section>",
+                      true, false);
     std::printf("PASS: a window of spine items has the pages of the whole book\n");
     return 0;
 }

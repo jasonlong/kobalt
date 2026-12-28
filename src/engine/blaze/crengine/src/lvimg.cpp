@@ -36,6 +36,11 @@ extern "C" {
 
 #include <jerror.h>
 
+// Blaze: check the headers used by this decoder against Kobalt's linked libjpeg.
+#ifdef KOBALT_JPEG_ABI
+static_assert(JPEG_LIB_VERSION == KOBALT_JPEG_ABI, "JPEG headers do not match the bundled libjpeg ABI");
+#endif
+
 #if !defined(HAVE_WXJPEG_BOOLEAN)
 typedef boolean wxjpeg_boolean;
 #endif
@@ -754,9 +759,8 @@ public:
         cinfo.err = jpeg_std_error(&jerr.pub);
         jerr.pub.error_exit = cr_jpeg_error;
 
-        /* Now we can initialize the JPEG decompression object. */
-        jpeg_create_decompress(&cinfo);
-
+        // Blaze: jpeg_create_decompress can call error_exit during setup.
+        // Establish the recovery point before libjpeg checks the ABI or allocates memory.
         if (setjmp(jerr.setjmp_buffer)) {
         	CRLog::error("JPEG setjmp error handling");
 	    /* If we get here, the JPEG code has signaled an error.
@@ -768,6 +772,7 @@ public:
             return false;
 	     }
 
+            jpeg_create_decompress(&cinfo);
             _stream->SetPos( 0 );
             /* Step 2: specify data source (eg, a file) */
             cr_jpeg_src( &cinfo, _stream.get() );
@@ -804,11 +809,9 @@ public:
                 }
                 /* Step 4: set parameters for decompression */
 
-                /* In this example, we don't need to change any of the defaults set by
-                 * jpeg_read_header(), so we do nothing here.
-                 */
-                // CRe expects BGRA (w/ inverted alpha, we'll handle that during the scanline copy).
-                cinfo.out_color_space = JCS_EXT_BGRX;
+                // Blaze: libjpeg cannot convert CMYK or YCCK directly to BGRX.
+                const bool cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
+                cinfo.out_color_space = cmyk ? JCS_CMYK : JCS_EXT_BGRX;
 
                 /* Step 5: Start decompressor */
 
@@ -840,9 +843,24 @@ public:
                     (void) jpeg_read_scanlines(&cinfo, rows, 1);
                     JSAMPROW buffer = rows[0];
 
-                    // CRe wants inverted alpha, but libjpeg-turbo doesn't guarantee that the alpha byte will be zero...
-                    for (JDIMENSION x = 0; x < cinfo.output_width; ++x)
-                        buffer[4U * x + 3U] = 0;
+                    // Blaze: Adobe stores inverted ink values. Convert in place
+                    // to BGR with inverted alpha, using the same four-byte row.
+                    if (cmyk) {
+                        const unsigned invert = cinfo.saw_Adobe_marker ? 0 : 255;
+                        for (JDIMENSION x = 0; x < cinfo.output_width; ++x) {
+                            JSAMPROW pixel = buffer + 4U * x;
+                            const unsigned cyan = pixel[0] ^ invert;
+                            const unsigned black = pixel[3] ^ invert;
+                            pixel[0] = ((pixel[2] ^ invert) * black + 127) / 255;
+                            pixel[1] = ((pixel[1] ^ invert) * black + 127) / 255;
+                            pixel[2] = (cyan * black + 127) / 255;
+                            pixel[3] = 0;
+                        }
+                    } else {
+                        // libjpeg-turbo does not guarantee a zero alpha byte.
+                        for (JDIMENSION x = 0; x < cinfo.output_width; ++x)
+                            buffer[4U * x + 3U] = 0;
+                    }
                     callback->OnLineDecoded( this, y, reinterpret_cast<lUInt32 *>(buffer) );
 
                 }
@@ -1152,8 +1170,11 @@ public:
         const bool defined_transparent = m_pImage->defined_transparent_color;
         const int colorTableColorCount = GetColorTableColorCount();
         const lUInt32 * __restrict pColorTable = GetColorTable();
-        const lUInt32 background = (pColorTable && background_color < colorTableColorCount)
-            ? pColorTable[background_color] : GIF_DEFAULT_PALETTE_COLOR_VALUE(background_color);
+        // Blaze: the screen background always uses the global palette.
+        // The same index in a frame's local palette can be a different color.
+        const lUInt32 *screen = m_pImage->GetColorTable();
+        const lUInt32 background = (screen && background_color < m_pImage->GetColorTableColorCount())
+            ? screen[background_color] : GIF_DEFAULT_PALETTE_COLOR_VALUE(background_color);
         const auto drawRow = [&](int y, const unsigned char *pixels) {
             for (int x = 0; x < w; ++x)
                 line[x] = background;
@@ -1162,7 +1183,7 @@ public:
                     const unsigned char b = pixels[x];
                     if (defined_transparent && b == transparent_color)
                         line[x + m_left] = 0xFF000000;
-                    else if (b != background_color)
+                    else
                         line[x + m_left] = (pColorTable && b < colorTableColorCount)
                             ? pColorTable[b] : GIF_DEFAULT_PALETTE_COLOR_VALUE(b);
                 }
@@ -1630,7 +1651,8 @@ int LVGifFrame::DecodeFromBuffer( const unsigned char * buf, int buf_size, int &
     m_flg_interlaced = (p[8]&0x40)?1:0;
     m_bpp = (p[8]&0x7) + 1;
 
-    if (m_bpp==1)
+    // Blaze: a local table with two colors has its own one-bit indices.
+    if (m_bpp==1 && !m_flg_ltc)
         m_bpp = m_pImage->m_bpp;
     else if (m_bpp!=m_pImage->m_bpp && !m_flg_ltc)
         return 0; // wrong color table
@@ -2411,7 +2433,8 @@ bool LVSvgImageSource::Decode( LVImageDecoderCallback * callback ) {
             // which seems needed to avoid some kind of border around shapes, noticable
             // with red text - but let's do that our usual way.)
             const lUInt8 alpha = (*src>>24);
-            if (alpha == 0) {
+            // Blaze: Opaque pixels already have straight RGB. Only invert alpha.
+            if (alpha == 0 || alpha == 255) {
                 *dst++ = *src ^ 0xFF000000;
             }
             else {

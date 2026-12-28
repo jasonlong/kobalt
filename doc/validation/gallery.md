@@ -6,7 +6,7 @@ These checks cover gallery generation, the completeness and integrity checks, fa
 
 ## Workers and filters
 
-Gallery workers run in separate processes with isolated profiles and temporary files. Each worker reuses immutable font setup across its cases. The default worker count uses the available CPUs, up to eight workers. Set `KOBALT_GALLERY_JOBS` to an integer from 1 to 32 to override it. Each worker has a hang guard, and individual UI actions keep their behavioral deadlines. A failed worker stops the run and keeps the previous complete gallery.
+Gallery workers run in separate processes with isolated profiles and temporary files. Each worker reuses immutable font setup across its cases. The default worker count uses the available CPUs, up to eight workers. Set `KOBALT_GALLERY_JOBS` to an integer from 1 to 32 to limit concurrent workers. Each worker runs at most 150 cases. Extra batches wait for a worker slot. Each worker has a hang guard, and individual UI actions keep their behavioral deadlines. A failed worker stops the run and keeps the previous complete gallery.
 
 The light gallery, the full gallery and a scene-filtered run have separate output directories. A scene-filtered run writes to `build/screenshots/mac-scenes/`. `KOBALT_GALLERY_SCENE` names gallery cards, which are the `screen` field of each manifest entry, and captures all their pages in every size and theme. The full gallery's manifest records the case that captured each image, so the filter runs only those cases, and each worker stops after its last selected scene. Run the full gallery once before the first filtered run, and again after a change that moves a scene to another case. `KOBALT_GALLERY_CASE` runs named gallery cases instead. A filtered run does not replace the full gallery. No gallery captures Android device screens.
 
@@ -58,7 +58,7 @@ Open `index.html` in the output directory, for example `build/screenshots/mac/in
 
 ## Fixtures
 
-The Library fixture has 37 invented books and authors with generated covers. It reads no personal library and needs no downloaded books. The export scenes simulate Nickel export support and show the isolated test profile path in the dialogs. Dictionary-management scenes use standalone host capabilities at every viewport, because that tab is hidden in Kobo device previews. Dictionary replies are controlled fixtures, not live downloads. The scanning capture resets and freezes one animation frame.
+The Library fixture has 37 invented books and authors with generated covers. It reads no personal library and needs no downloaded books. The export scenes simulate Nickel export support and show the isolated test profile path in the dialogs. Dictionary-management scenes use host capabilities at every viewport, because that tab is hidden in Kobo device previews. Dictionary replies are controlled fixtures, not live downloads. The scanning capture resets and freezes one animation frame.
 
 ## Publication tour and screenshot books
 

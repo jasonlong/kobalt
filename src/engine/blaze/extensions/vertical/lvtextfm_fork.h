@@ -86,6 +86,10 @@ VertRubyInlineBoxMetrics computeVertRubyInlineBoxMetrics(
 // small call sites in lvtextfm.cpp.
 int getVerticalImageInlineExtent(
     LVFormatter * fmt, ldomNode * node, int fallback);
+// The length of a float or inline block in vertical text. Its images and
+// columns can be longer than its style width.
+int getVerticalBoxInlineExtent(
+    LVFormatter * fmt, ldomNode * box, int fallback);
 bool prepareVerticalRubyLineAlignment(
     LVFormatter * fmt, formatted_line_t * frmline, int & width_inout);
 void applyVerticalRubyCenterAlignment(
@@ -94,7 +98,14 @@ void applyVerticalRubyCenterAlignment(
 void prepareVerticalSingleImageLineAlignment(
     LVFormatter * fmt, formatted_line_t * frmline);
 
-// Vertical word-formation hooks used by addLineHorizontal().
+// Vertical word-formation hooks used by copyText() and addLineHorizontal().
+bool isVerticalTcySpan(src_text_fragment_t * src);
+bool isVerticalUprightChar(src_text_fragment_t * src, lChar32 c);
+bool isVerticalSidewaysText(src_text_fragment_t * src);
+int getVerticalUprightSpace(src_text_fragment_t * src, lChar32 c, int width);
+int getVerticalScriptShift(src_text_fragment_t * src, int column_width, int em);
+bool isClusterMark(LVFormatter * fmt, int index);
+bool isVerticalApostrophe(const lChar32 * text, int index, int length);
 void applyVerticalTcyWord(
     LVFormatter * fmt, src_text_fragment_t * srcline,
     formatted_word_t * word, LVFont * font);
@@ -159,8 +170,7 @@ void applyVerticalLatinPostDraw(
 void drawVerticalEmphasisMarks(
     LVDrawBuf * buf, formatted_line_t * frmline,
     src_text_fragment_t * srcline, formatted_word_t * word,
-    LVFont * font, int y, int line_x, const lvRect & clip,
-    const VerticalDrawState & state);
+    LVFont * font, int strut, int y, int line_x, const lvRect & clip);
 
 // Vertical-mode image draw positioning (defined in lvtextfm_vert.cpp).
 // Computes (x0, y0) for an image word in vertical mode and advances the
@@ -209,7 +219,7 @@ void applyVerticalWordDraw(
     int y, int line_x, const lvRect & clip, bool line_has_image,
     lUInt32 & drawFlags,
     VerticalDrawState & state,
-    int & x0_out, int & y0_out, bool & vert_skip_draw_out,
+    int & x0_out, int & y0_out, bool & vert_skip_draw_out, LVFontRef & tcy_font_out,
     bool & word_is_latin_in_vertical_out, bool & word_is_vert_mark_out,
     bool & word_is_exact_hanging_out);
 
@@ -245,6 +255,10 @@ static inline bool isRubyInlineBox(ldomNode * node) {
         && node->getChildCount() > 0
         && node->getChildNode(0)->getRendMethod() == erm_table;
 }
+
+// Whether a column has to make room for the thickness of this inline box, its o.height.
+// Per JLReq, ruby text overhangs into the gap between the columns instead.
+bool widensColumn(ldomNode * box);
 
 // True if a ruby element ID belongs to the annotation side (rt, rp, rtc).
 static inline bool isRubyAnnotId(lUInt16 id) {

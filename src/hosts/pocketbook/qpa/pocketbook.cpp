@@ -19,6 +19,7 @@
 #include <qpa/qwindowsysteminterface.h>
 #include <qpa/qplatformintegration.h>
 #include <inkview.h>
+#include "panel_orientation.h"
 
 namespace {
 // Trace the raster backing store without changing how Qt posts or coalesces
@@ -66,8 +67,7 @@ public:
     {
         qputenv("SUPPORT_EVT_ORIENTATION", "YES");
         OpenScreen();
-        if (GetOrientation() != 0)
-            SetOrientation(0);
+        pocketbook::restorePanelOrientation();
         SetPanelType(PANEL_DISABLED);
         iv_fullscreen();
         canvas.reset(GetTaskFramebuffer(GetCurrentTask()));
@@ -89,7 +89,7 @@ public:
         mPhysicalSize = QSizeF(panel.size()) * (25.4 / dpi);
         initializeCompositor();
         // Pace the strips without blocking input. InkView has no per-band submission marker.
-        sweepTimer.setInterval(30);
+        sweepTimer.setInterval(20);
         sweepTimer.setTimerType(Qt::PreciseTimer);
         connect(&sweepTimer, &QTimer::timeout, this, &Screen::submitStrip);
         connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
@@ -108,6 +108,32 @@ public:
 
     std::function<void(QRect, QTransform)> remapInput;
 
+    void launchFrame(const QImage &frame, bool submit)
+    {
+        if (frame.isNull() || frame.size() != mGeometry.size())
+            return;
+        sweepTimer.stop();
+        sweep = {};
+        copyToPanel(frame, mGeometry);
+        // A task switch can expose this memory before Qt gets a paint event.
+        // Only a cold start owns the display here. Never refresh over Home.
+        if (submit) {
+            if (color)
+                FullUpdateHQ();
+            else
+                FullUpdate();
+            firstFrame = false;
+        }
+    }
+
+    void repaintPanel()
+    {
+        sweepTimer.stop();
+        sweep = {};
+        firstFrame = true;
+        setDirty(mGeometry);
+    }
+
     void submitPendingFrame()
     {
         if (mUpdatePending) {
@@ -115,6 +141,8 @@ public:
             QCoreApplication::sendPostedEvents(this, QEvent::UpdateRequest);
         }
     }
+
+    bool sweeping() const { return sweepTimer.isActive(); }
 
     void setDirty(const QRect &rect) override
     {
@@ -163,16 +191,16 @@ protected:
                 window->setProperty("kobalt.fullRefresh", false);
             }
         }
-        QRect logical = damage.boundingRect();
+        const QRect logical = damage.boundingRect();
+        QRect rect = toPanel.mapRect(logical);
         // Another paint supersedes a partly submitted turn. Include every strip
         // so rapid turns or opening the menu cannot strand old page pixels.
         if (sweepTimer.isActive()) {
             sweepTimer.stop();
-            logical = logical.united(sweep.area);
+            rect = rect.united(sweep.area);
             sweep = {};
             direction = 0;
         }
-        const QRect rect = toPanel.mapRect(logical);
         const QRect refreshArea = full ? panel.rect() : rect;
         const bool hq = pocketbook::paintForRefresh(panel, refreshArea, firstFrame, [&] {
             if (store) {
@@ -212,7 +240,7 @@ protected:
             firstFrame = false;
         } else if (!hq && direction && logical.width() >= 128 && logical.height() >= 128
                    && QGuiApplication::applicationState() == Qt::ApplicationActive) {
-            sweep = { logical, direction };
+            sweep = pocketbook::StripSweep::across(logical, direction, toPanel);
             sweepTimer.start();
             submitStrip();
         } else {
@@ -241,7 +269,7 @@ protected:
 private:
     void submitStrip()
     {
-        const QRect rect = toPanel.mapRect(sweep.next());
+        const QRect rect = sweep.next();
         if (color)
             PartialUpdate(rect.x(), rect.y(), rect.width(), rect.height());
         else
@@ -314,8 +342,6 @@ public:
     {
         if (requested == orientation || requested == Qt::PrimaryOrientation)
             return;
-        sweepTimer.stop();
-        sweep = {};
         const int angle = screen()->angleBetween(Qt::PortraitOrientation, requested);
         const QSize logical = angle % 180 ? panel.size().transposed() : panel.size();
         QTransform rotation;
@@ -329,8 +355,7 @@ public:
         mPhysicalSize = QSizeF(logical) * (25.4 / dpi);
         setGeometry(bounds);
         QWindowSystemInterface::handleScreenOrientationChange(screen(), requested);
-        firstFrame = true;
-        setDirty(bounds);
+        repaintPanel();
     }
 
 private:
@@ -357,8 +382,13 @@ public:
             qFatal("PocketBook: unsupported task framebuffer format or stride");
         QWindowSystemInterface::handleScreenAdded(screen);
         input = std::make_unique<pocketbook::Input>(screen->geometry());
+        QObject::connect(input.get(), &pocketbook::Input::launchFrame, screen,
+                         &Screen::launchFrame);
         QObject::connect(input.get(), &pocketbook::Input::beforeFirmwarePoll, screen,
                          &Screen::submitPendingFrame);
+        QObject::connect(input.get(), &pocketbook::Input::panelCleared, screen,
+                         &Screen::repaintPanel);
+        input->sweeping = [this] { return screen->sweeping(); };
         screen->remapInput = [this](QRect bounds, QTransform inverse) {
             input->setGeometry(bounds, inverse);
         };

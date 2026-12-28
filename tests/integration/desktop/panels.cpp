@@ -1,12 +1,47 @@
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/indicators/wifi_indicator.h"
+#include "ui/controls/indicators/bluetooth_indicator.h"
+#include "ui/controls/page_scrubber.h"
 #include "suite.h"
 
 #include "fixture.h"
-#include "app/reader/panels/dictionary_panel.h"
+#include "app/reader/dictionaries/dictionary_panel.h"
+#include "app/reader/navigation/bottom_navigation.h"
+#include "app/reader/navigation/zen_stats_panel.h"
 
 using namespace desktop_tests;
 
-// The Library prepares the real reader widgets. Search clears its book
-// when the next book takes the same panel and toolbar.
+// Check the actual sibling order before opening a panel can raise it.
+static void checkPanelStack(QWidget *reader)
+{
+    const auto &children = reader->children();
+    const auto index = [&](const char *name) {
+        return children.indexOf(reader->findChild<QWidget *>(name, Qt::FindDirectChildrenOnly));
+    };
+    int previous = -1;
+    for (const char *name :
+         { "dictionary", "linkPanel", "search", "imageViewer", "readingMenuControlsTop" }) {
+        const auto current = index(name);
+        QVERIFY2(current > previous, name);
+        previous = current;
+    }
+    QVERIFY(index("chapterGraph") >= 0);
+    QVERIFY(index("chapterGraph") < index("bottomNavigation"));
+    QVERIFY(index("bottomNavigation") < index("choices"));
+    QVERIFY(index("choices") < index("pinnedBookmarks"));
+    auto *busy = reader->findChild<QWidget *>("updatingText");
+    QVERIFY(busy);
+    while (busy->parentWidget() != reader)
+        busy = busy->parentWidget();
+    const auto feedback = index("wordNotice");
+    QCOMPARE(feedback >= 0, annotationDatabaseEnabled());
+    QVERIFY(index("bookmarkList") >= 0);
+    QVERIFY(index("bookmarkList") < (feedback >= 0 ? feedback : children.indexOf(busy)));
+    QVERIFY(children.indexOf(busy) < index("annotationPopover"));
+}
+
+// The Library prepares the real reader widgets. A direct switch reuses
+// the controls after clearing the previous book's actions and labels.
 void DesktopTests::preparedReaderPanels()
 {
     Fixture fixture;
@@ -16,21 +51,72 @@ void DesktopTests::preparedReaderPanels()
         if (window->objectName() == QLatin1String("preparedReaderControls"))
             holder = window;
     QVERIFY(holder && !holder->isVisible());
+    // The settings are the last part, and the navigation comes with them.
+    QTRY_VERIFY(holder->findChild<QWidget *>("bottomNavigation"));
     const QPointer<QWidget> search = holder->findChild<QWidget *>("search");
     const QPointer<QWidget> toolbar = holder->findChild<QWidget *>("readingMenuControlsTop");
     const QPointer<QWidget> choices = holder->findChild<QWidget *>("choices");
-    QVERIFY(search && toolbar && choices);
+    const QPointer<QWidget> bar = holder->findChild<QWidget *>("bottomNavigation");
+    const QPointer<QWidget> pin = holder->findChild<QWidget *>("pinnedBookmark0");
+    const QPointer<QPushButton> recent = holder->findChild<QPushButton *>("readingMenuRecentBooks");
+    const QPointer<QPushButton> link = holder->findChild<QPushButton *>("navigationLinkReturn");
+    const QPointer<QWidget> stats = holder->findChild<QWidget *>("zenStatsPanel");
+    QVERIFY(search && toolbar && choices && bar && pin && recent && link && stats);
+    const auto checkActions = [&] {
+        for (const char *name :
+             { "readingMenuSettings", "readingMenuBookmarks", "readingMenuAnnotate",
+               "readingMenuSearchOpen", "readingMenuKosyncManual", "formattingWarning",
+               "memoryLimitWarning" }) {
+            auto *action = dynamic_cast<ui::Button *>(toolbar->findChild<QPushButton *>(name));
+            QVERIFY2(action, name);
+            QCOMPARE(action->paintMode(), ui::ButtonPaintMode::ToolbarCell);
+            QCOMPARE(action->size(),
+                     QSize(ui::metrics::chrome::cellWidth, ui::metrics::chrome::actionHeight));
+            QVERIFY2(!action->accessibleName().isEmpty(), name);
+        }
+    };
+    checkActions();
     QVERIFY(holder->findChild<QWidget *>("appearanceFont"));
     QVERIFY(holder->findChild<QWidget *>("settingsZenSettings"));
 
     const QString second = fixture.paths.directory + "/second.epub";
     QVERIFY(QFile::copy(book, second));
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
-    for (const auto &path : { book, second }) {
+    QPointer<QWidget> previousReader;
+    for (const auto &path : { book, second, book }) {
         const int before = opened.count();
+        QPointer<QWidget> painted;
+        PaintCounter firstPage([&](QObject *object, const QRegion &) {
+            if (painted || object->objectName() != QLatin1String("readingPage"))
+                return;
+            painted = qobject_cast<QWidget *>(object->parent());
+            QVERIFY(painted);
+            checkPanelStack(painted);
+            for (const char *name :
+                 { "imageViewer", "chapterGraph", "choices", "search", "bookmarkList" }) {
+                const auto *panel = painted->findChild<QWidget *>(name, Qt::FindDirectChildrenOnly);
+                QVERIFY2(panel && panel->isHidden(), name);
+                QCOMPARE(panel->width(), painted->width());
+                QVERIFY2(panel->height() > 0, name);
+            }
+        });
+        qApp->installEventFilter(&firstPage);
         fixture.window.openBook(path);
         QTRY_COMPARE_WITH_TIMEOUT(opened.count(), before + 1, 10000);
         QTRY_VERIFY(!fixture.state().value("busy").toBool());
+        QTRY_COMPARE(painted.data(), fixture.window.readerWindow());
+        qApp->removeEventFilter(&firstPage);
+        QVERIFY(!previousReader);
+        previousReader = painted;
+        QCOMPARE(painted->findChild<QWidget *>("bottomNavigation"), bar.data());
+        QCOMPARE(painted->findChild<QWidget *>("pinnedBookmark0"), pin.data());
+        QCOMPARE(painted->findChild<QWidget *>("zenStatsPanel"), stats.data());
+        QCOMPARE(painted->findChild<QPushButton *>("readingMenuRecentBooks"), recent.data());
+        QVERIFY(link && link->text().isEmpty() && link->accessibleName().isEmpty());
+        QVERIFY(pin && !pin->property("bookmark_position").isValid() && pin->toolTip().isEmpty());
+        QVERIFY(recent && !recent->isChecked());
+        auto *zen = static_cast<reader::ZenStatsPanel *>(stats.data());
+        QVERIFY(zen && zen->text().isEmpty());
         QCOMPARE(fixture.widget("readingMenuControlsTop"), toolbar.data());
         QCOMPARE(fixture.window.readerWindow()->findChild<QWidget *>("search"), search.data());
         auto *attachedChoices = fixture.window.readerWindow()->findChild<QWidget *>("choices");
@@ -38,6 +124,7 @@ void DesktopTests::preparedReaderPanels()
         if (before == 0)
             QCOMPARE(attachedChoices, choices.data());
         QVERIFY(fixture.press("readingPage"));
+        checkActions();
         QVERIFY(fixture.press("readingMenuSearchOpen"));
         QCOMPARE(fixture.widget("search"), search.data());
         auto *query = qobject_cast<QLineEdit *>(fixture.widget("searchQuery"));
@@ -46,6 +133,16 @@ void DesktopTests::preparedReaderPanels()
         QVERIFY(fixture.press("searchSubmit"));
         QVERIFY(fixture.pressSearchResult());
         QTRY_VERIFY(!fixture.visible("search"));
+        QTRY_VERIFY(!fixture.state().value("busy").toBool());
+        if (before < 2) {
+            static_cast<reader::BottomNavigation *>(bar.data())
+                    ->setReturnLabel("Return to first", "Old chapter");
+            zen->setFigures({ { { { "123", "min" } }, "Old book" } });
+            pin->setProperty("bookmark_position", "old chapter");
+            pin->setToolTip("Old book");
+            recent->setChecked(true);
+            QVERIFY(!link->text().isEmpty() && !zen->text().isEmpty() && recent->isChecked());
+        }
     }
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     if (!fixture.visible("navigationChapters"))
@@ -138,14 +235,15 @@ void DesktopTests::preparedPanelsAfterTextSize()
                       oldBookmarks = fixture.widget("bookmarkList"),
                       oldDictionary = fixture.widget("dictionary");
     QPointer<QWidget> oldNotice = fixture.widget("wordNotice");
-    QVERIFY(oldChoices && oldBookmarks && oldDictionary && oldNotice);
+    QVERIFY(oldChoices && oldBookmarks && oldDictionary);
+    QCOMPARE(!oldNotice.isNull(), annotationDatabaseEnabled());
     const auto request = static_cast<kobalt::DictionaryPanel *>(oldDictionary.data())->requested;
     QVERIFY(request);
     QVERIFY(openTextSizeOption(fixture));
     QVERIFY(chooseTextSize(fixture, 115));
     QTRY_COMPARE(ui::textScale(), 1.15);
     QVERIFY(!oldChoices && !oldBookmarks && !oldDictionary && !oldNotice);
-    QVERIFY(fixture.widget("wordNotice"));
+    checkPanelStack(fixture.window.readerWindow());
     request(QStringLiteral("obsolete"));
     QVERIFY(!fixture.visible("dictionary"));
     QVERIFY(!fixture.visible("wordNotice"));
@@ -258,7 +356,8 @@ void DesktopTests::liveTextSizeReplayedState()
     QTRY_VERIFY(fixture.visible("pinnedBookmark0"));
     QVERIFY(!fixture.visible("scrubberReturn"));
     QVERIFY(!fixture.visible("navigationLinkReturn"));
-    QVERIFY(!fixture.visible("linkReturn"));
+    QVERIFY(!fixture.visible("scrubberStay"));
+    QVERIFY(!fixture.visible("navigationLinkStay"));
     QCOMPARE(fixture.window.readerWindow(), reader.data());
     QCOMPARE(opened.count(), 1);
 }

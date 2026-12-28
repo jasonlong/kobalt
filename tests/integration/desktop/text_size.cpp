@@ -1,3 +1,4 @@
+#include "ui/controls/page_scrubber.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -28,7 +29,16 @@ void DesktopTests::liveTextSize()
     auto *textSize = fixture.window.findChild<QComboBox *>("desktopTextSizePicker");
     auto *frame = fixture.window.findChild<QLabel *>("desktopReloadFrame");
     QVERIFY(textSize && frame);
-    textSize->setCurrentIndex(textSize->findData(125));
+    auto *menu = fixture.window.findChild<QMenu *>("desktopTextSizeMenu");
+    QVERIFY(menu);
+    QCOMPARE(menu->actions().size(), textSize->count());
+    QVERIFY(textSize->findData(125) >= 0 && textSize->findData(100) >= 0);
+    auto *larger = menu->actions().at(textSize->findData(125));
+    auto *normal = menu->actions().at(textSize->findData(100));
+    QVERIFY(normal->isChecked() && !larger->isChecked());
+    larger->trigger();
+    QCOMPARE(textSize->currentData().toInt(), 125);
+    QVERIFY(larger->isChecked() && !normal->isChecked());
     QVERIFY(frame->isVisible());
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 10000);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
@@ -39,11 +49,13 @@ void DesktopTests::liveTextSize()
     QCOMPARE(fixture.state().value("position"), position);
     textSize->setCurrentIndex(textSize->findData(100));
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 3, 10000);
+    QVERIFY(normal->isChecked() && !larger->isChecked());
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QCOMPARE(ui::textScale(), 1.0);
     QCOMPARE(fixture.state().value("position"), position);
     const auto fontSize = fixture.state().value("font_pixels");
-    const int stripText = fixture.state().value("header_text_pixels").toInt();
+    const auto headerText = fixture.state().value("header_text_pixels");
+    const auto footerText = fixture.state().value("footer_text_pixels");
     const int standardIcon = ui::iconPx(100);
     const auto openNitpicks = [&] {
         return fixture.press("readingPage") && fixture.press("readingMenuSettings")
@@ -83,7 +95,8 @@ void DesktopTests::liveTextSize()
     QCOMPARE(textSizeCaption(fixture), strings::localizedPercent(115));
     QCOMPARE(clockText(), qRound(standardClock * 1.15));
     QCOMPARE(fixture.state().value("position"), position);
-    QCOMPARE(fixture.state().value("header_text_pixels").toInt(), qRound(stripText * 1.15));
+    QCOMPARE(fixture.state().value("header_text_pixels"), headerText);
+    QCOMPARE(fixture.state().value("footer_text_pixels"), footerText);
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel") && !fixture.state().value("busy").toBool());
     QVERIFY(ui::dividerColor(fixture.window.readerWindow()) != divider);
@@ -93,7 +106,8 @@ void DesktopTests::liveTextSize()
     QCOMPARE(ui::iconPx(100), qRound(standardIcon * 1.06));
     QCOMPARE(ui::dividerColor(fixture.window.readerWindow()), softer);
     QCOMPARE(fixture.state().value("font_pixels"), fontSize);
-    QCOMPARE(fixture.state().value("header_text_pixels").toInt(), qRound(stripText * 1.15));
+    QCOMPARE(fixture.state().value("header_text_pixels"), headerText);
+    QCOMPARE(fixture.state().value("footer_text_pixels"), footerText);
     QCOMPARE(fixture.state().value("position"), position);
     QCOMPARE(opened.count(), 3);
     // A larger platform size is only the default: the chosen size stays.
@@ -101,7 +115,8 @@ void DesktopTests::liveTextSize()
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 4, 10000);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QCOMPARE(ui::textScale(), 1.15);
-    QCOMPARE(fixture.state().value("header_text_pixels").toInt(), qRound(stripText * 1.15));
+    QCOMPARE(fixture.state().value("header_text_pixels"), headerText);
+    QCOMPARE(fixture.state().value("footer_text_pixels"), footerText);
     QVERIFY(openNitpicks());
     // The chosen size stays, and the row shows it.
     QCOMPARE(textSizeCaption(fixture), strings::localizedPercent(115));
@@ -182,7 +197,8 @@ void DesktopTests::liveTextSizeRepeated()
     const auto paper = fixture.window.readerWindow()->palette().color(QPalette::Window);
     QCOMPARE(paper.lightness() < 128, dark);
     QCOMPARE(fixture.widget("readingMenuControlsTop")->palette().color(QPalette::Window), paper);
-    QCOMPARE(fixture.widget("readingMenuControlsBottom")->palette().color(QPalette::Window), paper);
+    QVERIFY(fixture.visible("bottomNavigation"));
+    QCOMPARE(fixture.widget("bottomNavigation")->palette().color(QPalette::Window), paper);
     // Text.
     QVERIFY(openMenu());
     QVERIFY(fixture.press("navigationText"));
@@ -238,9 +254,8 @@ void DesktopTests::liveTextSizeRepeated()
     QCOMPARE(ui::textScale(), 1.0);
 }
 
-// Slightly larger text while the reader is not free. The option saves at
-// once, and the controls are built again at the next refresh after
-// Settings has closed. Settings does not open again.
+// Editing another option while the rebuild waits must not lose the new draft.
+// Closing Settings saves it and applies the size without reopening the panel.
 void DesktopTests::liveTextSizeDeferred()
 {
     if (largeTextVariant())
@@ -264,14 +279,20 @@ void DesktopTests::liveTextSizeDeferred()
     QCOMPARE(ui::textScale(), 1.0);
     QVERIFY(oldSettings && oldClock);
     QTRY_VERIFY(!reader->pendingStorageSave());
+    QVERIFY(fixture.visible("settingsThemingTextSize"));
+    const auto divider = ui::dividerColor(reader);
+    QVERIFY(revealSettingsOption(fixture, "settingsSofterDividers"));
+    QVERIFY(fixture.press("settingsSofterDividers"));
     block.reset();
+    QCoreApplication::processEvents();
     QCOMPARE(ui::textScale(), 1.0);
-    if (fixture.visible("settingsPanel"))
-        QVERIFY(fixture.press("settingsClose"));
+    QVERIFY(oldSettings && oldSettings->isVisible());
+    QVERIFY(fixture.press("settingsClose"));
     // Closing Settings runs the waiting rebuild, without a page turn.
     QTRY_COMPARE(ui::textScale(), 1.15);
     QTRY_VERIFY(!fixture.visible("settingsPanel") && !fixture.state().value("busy").toBool());
     QVERIFY(!oldSettings && !oldClock);
+    QVERIFY(ui::dividerColor(reader) != divider);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QVERIFY(!fixture.visible("settingsPanel"));
     QCOMPARE(menuClockPixels(fixture), qRound(standardClock * 1.15));
@@ -350,15 +371,16 @@ void DesktopTests::liveTextSizeDropped()
     QPointer<QWidget> oldClock = fixture.widget("menuClock");
     auto block = blockOverlayRebuild(reader);
     QVERIFY(chooseTextSize(fixture, 115));
+    // The writer can finish before the GUI applies the saved draft.
     QTRY_VERIFY(slightlyLargerTextSaved(fixture));
+    QTRY_VERIFY(!reader->pendingStorageSave());
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QCOMPARE(ui::textScale(), 1.0);
-    // The apply can close Settings. Open it again while still blocked.
-    if (!fixture.visible("settingsThemingTextSize"))
-        QVERIFY(openTextSizeOption(fixture));
+    QVERIFY(fixture.visible("settingsThemingTextSize"));
     QCOMPARE(textSizeCaption(fixture), strings::localizedPercent(115));
     QVERIFY(chooseTextSize(fixture, 100));
     QTRY_VERIFY(!slightlyLargerTextSaved(fixture));
+    QTRY_VERIFY(!reader->pendingStorageSave());
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     block.reset();
     if (fixture.visible("settingsPanel"))

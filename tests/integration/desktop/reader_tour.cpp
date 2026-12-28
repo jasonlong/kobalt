@@ -1,3 +1,5 @@
+#include "ui/controls/page_scrubber.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "fixture.h"
 
 namespace desktop_tests {
@@ -35,6 +37,14 @@ void formattingWarningTour(Fixture &fixture, const QString &name)
     QTRY_VERIFY(fixture.visible("formattingWarningDialog"));
     if (!name.isEmpty())
         QVERIFY(capture(fixture, name + "-formatting-warning"));
+    if (name.isEmpty()) {
+        QPointer<QWidget> first = fixture.widget("formattingWarningDialog");
+        QTest::keyClick(first, Qt::Key_Escape);
+        QVERIFY(!first || first->isHidden());
+        QTRY_VERIFY(!first);
+        QVERIFY(fixture.press("formattingWarning"));
+        QTRY_VERIFY(fixture.visible("formattingWarningDialog"));
+    }
     QVERIFY(fixture.press("formattingWarningConfirm"));
     QTRY_VERIFY(!fixture.visible("formattingWarningDialog"));
     QVERIFY(fixture.press("readingPage"));
@@ -90,7 +100,11 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
     QTRY_VERIFY(fixture.visible("readingMenuSettings"));
     const bool devicePreview =
             fixture.window.findChild<QComboBox *>("desktopScreenPicker")->currentIndex() != 0;
-    QCOMPARE(fixture.visible("menuClock"), devicePreview);
+    // On narrow screens, Recent books moves the actions to a second row and hides the clock.
+    const bool twoRows = fixture.visible("readingMenuRecentBooks")
+            && fixture.widget("readingMenuRecentBooks")->y()
+                    > fixture.widget("readingMenuReturn")->y();
+    QCOMPARE(fixture.visible("menuClock"), devicePreview && !twoRows);
     QCOMPARE(fixture.visible("menuBattery"), devicePreview);
     QVERIFY(scene("menu"));
     QVERIFY(fixture.press("navigationSeek"));
@@ -133,6 +147,10 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
     textPresetsTour(fixture, scene, screenshots);
     if (QTest::currentTestFailed())
         return;
+    // The font picker leaves the page visible. Wait for the restored preset
+    // to replace the hyphenation preview before capturing it.
+    if (screenshots)
+        QTRY_VERIFY_WITH_TIMEOUT(previewSettled(fixture), 30000);
     QVERIFY(fixture.press("appearanceFont"));
     QTRY_VERIFY(fixture.visible("fontChoice0"));
     if (screenshots)
@@ -219,11 +237,7 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
     }
     auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
     QVERIFY(page);
-    // Model idleness precedes the UI's appearance-apply continuation. The
-    // toolbar disappears and Graph is enabled when reading accepts input.
-    QTRY_VERIFY_WITH_TIMEOUT(!fixture.visible("readingMenuControlsTop")
-                                     && fixture.widget("readingMenuGraph")->isEnabled(),
-                             30000);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.readingReady(), 30000);
     QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
     QTRY_VERIFY_WITH_TIMEOUT(fixture.state().value("bookmarked").toBool(), 3000);
     QVERIFY(scene("bookmarked"));
@@ -344,7 +358,6 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
     QVERIFY(fixture.press("readingMenuSettings"));
     // A narrow screen opens Settings on its section list.
     QTRY_VERIFY(fixture.visible("settingsPages") || fixture.visible("settingsRail"));
-    QVERIFY(scene("settings"));
     if (screenshots) {
         for (const auto *tab : { "Display", "Controls", "Defaults", "Styling", "Kosync" }) {
             QVERIFY(fixture.press(qPrintable(QString("settings") + tab)));
@@ -361,6 +374,10 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
                 QVERIFY(fixture.press("settingsColumnsSettings"));
                 QTRY_VERIFY(fixture.visible("settingsColumnsPopup"));
                 QVERIFY(fixture.press("settingsLandscapeColumns"));
+                const auto *spacing = fixture.widget("settingsColumnSpacingValue");
+                QVERIFY2(spacing->x() + spacing->sizeHint().width()
+                                 <= spacing->parentWidget()->width(),
+                         "The column spacing value is cut off");
                 capturePages(fixture, name + "-settings-columns", "settingsColumnsPopup");
                 QVERIFY(fixture.press("settingsColumnsCancel"));
             }
@@ -419,6 +436,7 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
                            "styling-word-spacing" },
                std::tuple{ "settingsHangingPunctuation", "settingsHangingPunctuationPopup",
                            "styling-hanging-punctuation" },
+               std::tuple{ "settingsRuledLines", "settingsRuledLinesPopup", "styling-ruled-lines" },
                std::tuple{ "settingsWidowsOrphans", "settingsWidowsOrphansPopup",
                            "styling-widows" } }) {
             QVERIFY(revealSettingsOption(fixture, row));
@@ -447,6 +465,24 @@ void tour(Fixture &fixture, const QString &name, bool screenshots)
                 QVERIFY(fixture.press("settingsHangingPunctuation_on"));
                 QVERIFY(scene("styling-hanging-punctuation-on"));
                 QVERIFY(fixture.press("settingsHangingPunctuation_off"));
+            }
+            if (QString(row) == "settingsRuledLines") {
+                QVERIFY(fixture.press("settingsRuledLines_solid"));
+                QVERIFY(scene("styling-ruled-lines-solid"));
+                for (const auto *choice :
+                     { "settingsRuledLines_dotted", "settingsRuledLinesShade_dark",
+                       "settingsRuledLinesWidth_page", "settingsRuledLinesOffsetMore",
+                       "settingsRuledLinesOffsetMore", "settingsRuledLinesOffsetMore" })
+                    QVERIFY(fixture.press(choice));
+                QTRY_VERIFY_WITH_TIMEOUT(
+                        fixture.widget("settingsStylingPreview")->property("sample_ready").toBool(),
+                        10000);
+                QVERIFY(scene("styling-ruled-lines-dotted"));
+                for (const auto *choice :
+                     { "settingsRuledLinesShade_medium", "settingsRuledLinesWidth_column",
+                       "settingsRuledLinesOffsetLess", "settingsRuledLinesOffsetLess",
+                       "settingsRuledLinesOffsetLess", "settingsRuledLines_off" })
+                    QVERIFY(fixture.press(choice));
             }
             if (QString(row) == "settingsWidowsOrphans") {
                 QVERIFY(fixture.press("settingsWidowsOrphans_avoid"));

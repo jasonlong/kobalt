@@ -51,7 +51,7 @@ public:
     static constexpr int maxNoteUnits = 64 * 1024;
     static constexpr qint64 maxFileBytes = 8 * 1024 * 1024;
     // root contains legacy JSON; database selects the shared profile database.
-    // An omitted database path uses kobalt.sqlite under root for standalone stores.
+    // An omitted database path uses kobalt.sqlite under root for local stores.
     HighlightStore(QString root, QString identity, QByteArray fingerprint, QString title,
                    QString database = {});
 
@@ -62,6 +62,9 @@ public:
     bool details(const QStringList &ids, QVector<Highlight> *rows, QString *error = nullptr) const;
     bool excerpts(const QStringList &ids, QVector<HighlightExcerpt> *rows,
                   QString *error = nullptr) const;
+
+    void setPairings(const AnnotationPairings &changes) { databaseState_.pairings = changes; }
+
     bool save(QString *error = nullptr);
     QString folder() const;
 
@@ -74,6 +77,11 @@ public:
 
     // A compact store keeps only rendering metadata for saved passages.
     void dropDetails();
+
+    AnnotationBook syncBook() const
+    {
+        return { root_, identity_, title_, key_, fingerprint_, database_ };
+    }
 
     // Takes over what `saver`, a copy of this store, last wrote. Database reads
     // check the list revision, so they then match storage.

@@ -3,4 +3,4 @@
 
 namespace kobalt::android {
 ReaderHostServices readerHostServices();
-}
+} // namespace kobalt::android

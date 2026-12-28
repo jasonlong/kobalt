@@ -1,4 +1,6 @@
 #include "appearance_settings.h"
+#include "settings/header_footer_layout.h"
+#include "settings/rendering_preference.h"
 #include "settings/text_presets.h"
 #include "support/qt_compat.h"
 
@@ -27,7 +29,7 @@ QJsonObject readerPreferences(const QJsonObject &global, const QJsonObject &book
     return result;
 }
 
-QJsonObject bookDefaults(const QJsonObject &preferences)
+QJsonObject bookDefaults(const QJsonObject &preferences, int marginLimit)
 {
     auto defaults = typographyDefaults();
     const auto normalization = normalizationSettings(preferences);
@@ -54,7 +56,7 @@ QJsonObject bookDefaults(const QJsonObject &preferences)
                 legacy.value(key).isDouble()
                         ? qRound(legacy.value(key).toDouble() * 300 / legacyPpi)
                         : marginDesign(defaults.value(key).toInt()));
-        defaults[key] = readingPixels(qBound(0, design, 120));
+        defaults[key] = readingPixels(qBound(0, design, marginLimit));
     }
     defaults["inpage_footnotes"] = preferences.value("inpage_footnotes").toBool(false);
     defaults["word_spacing"] = preferences.value("word_spacing").toInt(100);
@@ -64,6 +66,10 @@ QJsonObject bookDefaults(const QJsonObject &preferences)
             preferences.value("paragraph_indent_skip_opening").toBool(true);
     defaults["justification_tracking"] = preferences.value("justification_tracking").toInt(0);
     defaults["hanging_punctuation"] = preferences.value("hanging_punctuation").toBool(false);
+    defaults["ruled_lines"] = ruledLines(preferences.value("ruled_lines"));
+    defaults["ruled_lines_shade"] = ruledLinesShade(preferences.value("ruled_lines_shade"));
+    defaults["ruled_lines_width"] = ruledLinesWidth(preferences.value("ruled_lines_width"));
+    defaults["ruled_lines_offset"] = ruledLinesOffset(preferences.value("ruled_lines_offset"));
     defaults["widows_orphans"] = preferences.value("widows_orphans").toString("publisher");
     const auto newBook = textpresets::newBookChoice(preferences);
     if (newBook == "book")
@@ -131,6 +137,10 @@ void applyBookDefaults(QJsonObject &saved, const QJsonObject &defaults)
             defaults.value("paragraph_indent_skip_opening").toBool(true);
     saved["justification_tracking"] = defaults.value("justification_tracking").toInt(0);
     saved["hanging_punctuation"] = defaults.value("hanging_punctuation").toBool(false);
+    saved["ruled_lines"] = ruledLines(defaults.value("ruled_lines"));
+    saved["ruled_lines_shade"] = ruledLinesShade(defaults.value("ruled_lines_shade"));
+    saved["ruled_lines_width"] = ruledLinesWidth(defaults.value("ruled_lines_width"));
+    saved["ruled_lines_offset"] = ruledLinesOffset(defaults.value("ruled_lines_offset"));
     saved["widows_orphans"] = defaults.value("widows_orphans").toString("publisher");
 }
 
@@ -153,9 +163,12 @@ QJsonObject layoutMemory(const QJsonObject &state)
 {
     QJsonObject memory, margins;
     rememberTextLayout(memory, state);
-    for (const auto *key : marginKeys)
-        if (state.value(key).isDouble())
-            margins[key] = qBound(0, marginDesign(state.value(key).toInt()), 120);
+    for (const auto *key : marginKeys) {
+        if (!state.value(key).isDouble())
+            continue;
+        const int pixels = qMax(0, state.value(key).toInt());
+        margins[key] = sliderMarginDesign(pixels);
+    }
     if (!margins.isEmpty())
         memory[pageMarginsKey] = margins;
     return memory;
@@ -190,6 +203,20 @@ void applyFontDefault(QJsonObject &saved, const QJsonObject &preferences)
     saved["default_font_face"] = face.isEmpty() ? QString(defaultFontFace) : face;
     if (!saved.contains("font_face"))
         saved["font_face"] = face;
+}
+
+void applyBenchmarkLayout(QJsonObject &preferences)
+{
+    using namespace headerfooter;
+    auto layout = presetLayout(Preset::Default);
+    layout.slotFields = { Field::Nothing, Field::Chapter,  Field::Nothing,
+                          Field::Nothing, Field::BookPage, Field::Nothing };
+    preferences[renderingMode::preferenceKey] = renderingMode::value(renderingMode::Mode::Accurate);
+    preferences[presetKey] = presetValue(Preset::Custom);
+    preferences[customKey] = toJson(layout);
+    preferences.remove(textKey);
+    // A printed page can span several turns on the device.
+    preferences["publisher_page_numbers"] = false;
 }
 
 QJsonObject benchmarkTypography()

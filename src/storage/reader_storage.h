@@ -37,6 +37,9 @@ bool writeFileAtomically(const QString &path, const QByteArray &bytes, const cha
                          QFileDevice::Permissions permissions = {});
 bool writeJson(const QString &path, const QJsonObject &object);
 
+class RecordWriter;
+void postJson(RecordWriter &writer, const QString &path, const QJsonObject &object);
+
 enum class ReadStatus { Ok, Missing, Unreadable, TooLarge, Invalid, Unsupported, DatabaseError };
 
 struct JsonRead
@@ -47,6 +50,8 @@ struct JsonRead
 
 // Ordinary state files are small. A larger file is refused, not parsed.
 inline constexpr qint64 maxJsonBytes = 16384;
+// The settings file also holds the text presets, so it can be larger.
+inline constexpr qint64 maxSettingsBytes = 128 * 1024;
 inline constexpr int basicSyncAccountSchema = 2;
 inline constexpr int readwiseSyncAccountSchema = 3;
 // Invalid covers bad JSON and a top level that is not an object.
@@ -63,6 +68,13 @@ JsonRead readRecord(const QString &directory, const QString &name, const QString
 bool writeRecord(const QString &directory, const QString &name, const QString &legacy,
                  const QJsonObject &value, qint64 maxBytes = maxJsonBytes);
 JsonRead readBookState(const Paths &, const QString &identity, const QString &legacy = {});
+// Drop optional fields if the checkpoint exceeds the book record limit.
+void trimBookState(QJsonObject &checkpoint);
+// Reads the record of a book that is being opened. A file without a record can
+// be a moved or copied one: it then starts with a copy of the last read record
+// of the same content. This looks through every record, so stay off the main thread.
+JsonRead readOpeningBookState(const Paths &, const QString &identity,
+                              const QByteArray &fingerprint);
 bool writeBookState(const Paths &, const QString &identity, const QJsonObject &,
                     const QString &legacy = {});
 // Reading checkpoints preserve the stored dictionary choice, even when a
@@ -95,20 +107,26 @@ struct ProfileRecovery
     bool settings = false, syncAccount = false, database = false;
     // The backups, relative to the profile directory.
     QStringList backups;
-    // A file could not be read, or a damaged file could not be moved aside.
-    // Kobalt cannot use this profile until the storage works again.
-    bool storageFailed = false;
+    // A failed backup disables this profile until restart.
+    enum class Problem { None, Storage, Backup, FreshDatabase, Write } problem = Problem::None;
+    // Files from an early beta that could not be imported. They stay in place.
+    QStringList skipped;
+    // Reading data was skipped, and the reader has not been told before.
+    bool importFailed = false;
+
+    bool failed() const { return problem != Problem::None; }
 
     bool recovered() const { return settings || syncAccount || database; }
+
+    bool needsNotice() const { return recovered() || importFailed; }
 };
 
 // Kobo opening worker only. A failed migration leaves cache use disabled.
 bool prepareDocumentCache(const Paths &, const std::function<bool()> &cancelled);
 
-// Moves damaged saved data, and saved data from a newer version, into
-// backups/ and starts again from defaults. Then imports recognized durable
-// files and tidies known transient files. Unknown files and failed imports
-// are kept. Safe to retry after an interruption.
+// Set after a failed database backup. A USB remount must not clear it.
+bool profileDisabled(const QString &directory);
+// Back up unusable data before opening a fresh profile. Retain failed imports.
 bool prepareProfile(const Paths &, ProfileRecovery *recovery = nullptr);
 void archiveImportedSource(const QString &directory, const QString &source);
 } // namespace kobalt::storage

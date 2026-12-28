@@ -9,6 +9,7 @@
 #include "sync/kosync.h"
 #include <QCryptographicHash>
 #include <QFileInfo>
+#include <QUrl>
 
 namespace kobalt {
 namespace {
@@ -60,12 +61,14 @@ void locate(const OpeningJob &job, OpeningState &state, const QString &location)
                                               "opening.platform-position", error);
     } else if (target != Engine::PositionTarget::Exact) {
         state.outcome.nativePositionFallback = true;
+        state.positionSource = target == Engine::PositionTarget::Chapter ? "chapter" : "book";
         diagnostic("native-position-fallback",
-                   { { "target", target == Engine::PositionTarget::Chapter ? "chapter" : "book" },
+                   { { "target", state.positionSource },
                      { "error_code", diagnosticErrorCode(error) },
                      { "chapter", job.positions.chapterStart(location) } });
-        if (state.savedMatches && !job.localFallbackPosition.isEmpty())
-            job.engine->goTo(job.localFallbackPosition);
+        if (state.savedMatches && !job.localFallbackPosition.isEmpty()
+            && job.engine->goTo(job.localFallbackPosition))
+            state.positionSource = "local-fallback";
     }
 }
 
@@ -90,6 +93,9 @@ void bindResources(OpeningJob &job, OpeningState &state)
 {
     const auto &engine = job.engine;
     state.resources = job.factory(state.publication.sizes(), job.systemFont, state.contentRejected);
+    if (state.resources && job.inspected)
+        state.resources->setProviderCachePolicy(job.inspected->providerCacheKey,
+                                                job.inspected->allowDocumentCache);
     if (!state.resources)
         state.outcome = OpeningResult::failed(OpeningFailureKind::HostUnavailable,
                                               strings::key("error.cannot_read_the_publication"));
@@ -109,8 +115,10 @@ void bindResources(OpeningJob &job, OpeningState &state)
     if (!appearance::same(job.saved, job.retainedSettings))
         state.retainedHit = false;
     for (const auto &name : state.publication.names()) {
-        if (name.endsWith(".xhtml", Qt::CaseInsensitive)
-            || name.endsWith(".html", Qt::CaseInsensitive)) {
+        if ((state.resources && state.resources->format() != ResourceCache::Format::Epub)
+            || ((name.endsWith(".xhtml", Qt::CaseInsensitive)
+                 || name.endsWith(".html", Qt::CaseInsensitive))
+                && state.publication.sizes().value(name, -1) != 0)) {
             state.probe = name;
             break;
         }
@@ -135,6 +143,24 @@ OpeningResult OpeningJob::interrupted() const
                                  strings::key("error.opening_interrupted"));
 }
 
+static bool inspectArchive(const OpeningJob &job, OpeningState &state)
+{
+    if (!job.inspected)
+        return state.publication.inspect(state.file, nullptr, &state.outcome);
+
+    // The host prepared the viewport on the GUI thread between worker jobs.
+    // Refuse to use that directory for a different file or opening attempt.
+    const auto &prior = *job.inspected;
+    if (!job.lease || prior.leaseGeneration != job.lease->generation()
+        || !prior.matches(state.file)) {
+        state.outcome = OpeningResult::failed(OpeningFailureKind::Io,
+                                              strings::key("error.cannot_read_the_publication"));
+        return false;
+    }
+    state.publication = job.inspected->publication;
+    return true;
+}
+
 void inspectSource(OpeningJob &job, OpeningState &state)
 {
     auto &file = state.file;
@@ -147,10 +173,9 @@ void inspectSource(OpeningJob &job, OpeningState &state)
     else if (!file.open(QIODevice::ReadOnly))
         state.outcome = OpeningResult::failed(OpeningFailureKind::Io,
                                               strings::key("error.cannot_read_the_publication"));
-    else if (!state.publication.inspect(
-                     file, nullptr,
-                     &state.outcome)) { /* The inspector supplies the typed failure. */
-    } else if (!file.seek(0))
+    else if (!inspectArchive(job, state))
+        return;
+    else if (!file.seek(0))
         state.outcome = OpeningResult::failed(OpeningFailureKind::Io,
                                               strings::key("error.cannot_read_the_publication"));
     else {
@@ -209,6 +234,10 @@ void mergeSavedState(OpeningJob &job, OpeningState &state)
     const auto skipOpeningIndent = saved.value("paragraph_indent_skip_opening");
     const auto tracking = saved.value("justification_tracking");
     const auto hanging = saved.value("hanging_punctuation");
+    const auto ruledLines = saved.value("ruled_lines");
+    const auto ruledShade = saved.value("ruled_lines_shade");
+    const auto ruledWidth = saved.value("ruled_lines_width");
+    const auto ruledOffset = saved.value("ruled_lines_offset");
     const auto widowsOrphans = saved.value("widows_orphans");
     if (!state.savedMatches)
         saved = {};
@@ -227,6 +256,10 @@ void mergeSavedState(OpeningJob &job, OpeningState &state)
     saved["paragraph_indent_skip_opening"] = skipOpeningIndent;
     saved["justification_tracking"] = tracking;
     saved["hanging_punctuation"] = hanging;
+    saved["ruled_lines"] = ruledLines;
+    saved["ruled_lines_shade"] = ruledShade;
+    saved["ruled_lines_width"] = ruledWidth;
+    saved["ruled_lines_offset"] = ruledOffset;
     saved["widows_orphans"] = widowsOrphans;
     appearance::migrateLineSpacing(saved);
     if (!job.appearanceDefaults.isEmpty()) {
@@ -243,12 +276,22 @@ void mergeSavedState(OpeningJob &job, OpeningState &state)
     state.initial = !state.restart && saved.value("position").toString().isEmpty()
             ? job.nativeLocation
             : QString();
+    if (state.restart)
+        state.positionSource = "restart";
+    else if (!state.initial.isEmpty())
+        state.positionSource = "native";
+    else if (!saved.value("position").toString().isEmpty())
+        state.positionSource = "local";
 }
 
-static void restoreHostPassage(const OpeningJob &job)
+static void restoreHostPassage(const OpeningJob &job, OpeningState &state)
 {
-    if (!job.restartAtStart && !job.exactHostPassage.isEmpty())
-        job.engine->goToPlatform(job.positions, job.exactHostPassage, nullptr);
+    if (job.restartAtStart || job.exactHostPassage.isEmpty())
+        return;
+    if (job.engine->goToPlatform(job.positions, job.exactHostPassage, nullptr))
+        state.positionSource = "host-passage";
+    else
+        state.outcome.nativePositionFallback = true;
 }
 
 void openRetained(OpeningJob &job, OpeningState &state)
@@ -267,10 +310,14 @@ void openRetained(OpeningJob &job, OpeningState &state)
         locate(job, state, state.initial);
     else if (!job.saved.value("position").toString().isEmpty())
         state.outcome = engine->restoreSavedPosition(job.saved.value("position").toString());
+    else
+        // Mark as unread clears both positions, but the retained layout still has a page.
+        restartBook(job, state);
     if (state.outcome.ready() && !job.cancelled()) {
-        restoreHostPassage(job);
+        restoreHostPassage(job, state);
+        job.report(OpeningStage::Ready, 0);
         state.frame = capture(*engine, job.positions, false, job.markup, job.markupGeneration,
-                              job.printed);
+                              job.printed, diagnosticsActive() ? &state.captureTimes : nullptr);
         state.frame.author = engine->author();
         if (job.captureThumbnail)
             state.frame.cover =
@@ -286,31 +333,51 @@ void openCold(OpeningJob &job, OpeningState &state)
     auto &outcome = state.outcome;
     // A cached book reads no text from Nickel either. A parsed book
     // reads the probed resource from memory afterwards.
-    const bool cached = !job.documentCachePath.isEmpty() && !state.probe.isEmpty()
-            && readable(state)
+    const bool mayCache = state.resources->diskCacheAllowed() && !job.documentCachePath.isEmpty()
+            && !state.probe.isEmpty();
+    if (mayCache && (!readable(state) || job.cancelled()))
+        return;
+    const bool cached = mayCache
             && (!job.migrateKoboDocumentCache
                 || storage::prepareDocumentCache(
                         { QFileInfo(job.documentCachePath).absolutePath() },
                         [&job] { return job.cancelled(); }));
-    engine->setDocumentCache(cached ? job.documentCachePath : QString(),
-                             cached ? state.digest : QByteArray(), KOBALT_LAYOUT_POLICY,
+    // Scope disposable data only. Reading progress and sync still identify
+    // the same publication when a provider changes its cache version.
+    QByteArray policy(KOBALT_LAYOUT_POLICY);
+    auto cacheDigest = state.digest;
+    if (job.inspected && !job.inspected->providerCacheKey.isEmpty()) {
+        const auto suffix = ":provider:" + job.inspected->providerCacheKey;
+        policy += suffix; // Also keys saved page counts.
+        cacheDigest = QCryptographicHash::hash(state.digest + suffix, QCryptographicHash::Sha256)
+                              .toHex(); // Also keys main text boundaries.
+    }
+    engine->setDocumentCache(cached ? job.documentCachePath : QString(), cacheDigest, policy,
                              state.file.size());
     const auto modelStart = state.timer.elapsed();
     job.report(OpeningStage::Text, 0);
+    // Select the native chapter during import. Only locate() below decides
+    // whether the position is exact or needs a fallback.
+    auto settings = job.saved;
+    settings.remove("initial_chapter_path");
+    if (!state.initial.isEmpty() && state.initial.size() <= 8192 && job.positions)
+        settings["initial_chapter_path"] =
+                QUrl::fromPercentEncoding(job.positions.chapterStart(state.initial).toUtf8());
     if (outcome.ready()
         && engine->openResources(
-                state.resources, state.publication.sizes(), job.size, job.saved, nullptr,
+                state.resources, state.publication.sizes(), job.size, settings, nullptr,
                 job.progress, &outcome, [&job, &state] { publishCover(job, state); },
-                job.notifyReuse)) {
+                job.notifyReuse, [lease = job.lease] { return lease->revoked(); })
+        && !job.cancelled()) {
         if (state.restart)
             restartBook(job, state);
         else if (!state.initial.isEmpty())
             locate(job, state, state.initial);
         if (outcome.ready()) {
-            restoreHostPassage(job);
+            restoreHostPassage(job, state);
             job.report(OpeningStage::Ready, 0);
             state.frame = capture(*engine, job.positions, false, job.markup, job.markupGeneration,
-                                  job.printed);
+                                  job.printed, diagnosticsActive() ? &state.captureTimes : nullptr);
             state.frame.author = engine->author();
             if (job.captureThumbnail)
                 state.frame.cover = state.thumbnail.isNull() ? engine->coverImage({ 120, 180 })
@@ -324,13 +391,21 @@ void openCold(OpeningJob &job, OpeningState &state)
 void logOpeningPhases(const OpeningJob &job, const OpeningState &state)
 {
     const auto &outcome = state.outcome;
+    if (outcome.ready())
+        diagnostic("opening-position",
+                   { { "source", state.positionSource },
+                     { "recovered", outcome.recoveredPosition },
+                     { "saved_matches", state.savedMatches } });
+    const bool cached = !state.retainedHit && outcome.ready() && job.engine->openedFromCache();
+    const bool reused = cached && state.frame.resources.value("model_layout_reused").toBool();
     diagnostic("opening-phases",
                { { "directory_ms", double(state.directoryMs) },
                  { "hash_ms", double(state.hashMs) },
                  { "model_load_ms", double(state.modelMs) },
+                 { "capture", state.captureTimes },
                  { "retained_book_hit", state.retainedHit },
-                 { "document_cache_hit",
-                   !state.retainedHit && outcome.ready() && job.engine->openedFromCache() } });
+                 { "document_cache_hit", cached },
+                 { "layout_reused", reused } });
     diagnostic("open-end",
                { { "elapsed_ms", state.timer.nsecsElapsed() / 1e6 },
                  { "failed", !outcome.ready() },
@@ -353,6 +428,7 @@ OpeningOutput runOpening(OpeningJob &job)
                 && !job.saved.value("position").toString().isEmpty()
                 && (job.saved.contains("fingerprint") || job.saved.contains("sha256"));
         mergeSavedState(job, state);
+        job.engine->deferOpeningScans = job.waitForFirstPaint;
         job.engine->mainTextMarks = job.saved.value("main_text_marks").toObject();
         bindResources(job, state);
         if (state.retainedHit && outcome.ready())
@@ -367,20 +443,10 @@ OpeningOutput runOpening(OpeningJob &job)
         // From here only the engine keeps the resources, if it opened them.
         state.resources.reset();
     }
-    if (outcome.ready() && !job.cancelled()) {
-        QElapsedTimer counting;
-        counting.start();
-        const auto counts = job.engine->wordCounts(job.current);
-        captureChapters(state.frame, *job.engine);
-        diagnostic("chapter-count",
-                   { { "ready", counts.total >= 0 },
-                     { "chapters", counts.chapters.size() },
-                     { "cache_hit", counts.cached },
-                     { "milliseconds", double(counting.nsecsElapsed()) / 1000000 } });
-    }
-    if (outcome.ready() && !state.frame.error.isEmpty())
+    // Opening still requires a readable publication before we accept the book.
+    if (outcome.ready() && !state.frame.notice().isEmpty())
         outcome = OpeningResult::failed(OpeningFailureKind::Io, "opening.resource-read",
-                                        state.frame.error);
+                                        state.frame.notice());
     if (!outcome.ready() && state.contentRejected->load())
         outcome.rememberContentRejection();
     if (job.cancelled())

@@ -3,6 +3,7 @@
 #include "ui/style/widget_theme.h"
 #include "hosts/kobo/display/page_animation.h"
 #include "hosts/kobo/display/refresh_overrides.h"
+#include "hosts/kobo/display/sleep_refresh.h"
 #include "platform/api/display_refresh.h"
 #include "platform/api/reader_refresh.h"
 #include "ui/controls/widget_traits.h"
@@ -11,6 +12,9 @@
 #include <QApplication>
 #include <QBackingStore>
 #include <QDialog>
+#include <QElapsedTimer>
+#include <QPaintEvent>
+#include <QPainter>
 #include <QImage>
 #include <QKeyEvent>
 #include <QTextEdit>
@@ -27,10 +31,17 @@ std::vector<quint64> policies;
 int expectImmediate = -1;
 bool available = true;
 bool mtkIoctl = false;
-kobalt::AnimationPanel panel = kobalt::AnimationPanel::Mono;
+kobalt::AnimationPanel panel = kobalt::AnimationPanel::Imx;
 
 int ioctl(int, unsigned long request, void *argument)
 {
+    if (request == kobalt::PageAnimation::sendDisp) {
+        const auto *words = static_cast<uintptr_t *>(argument);
+        const auto *rect = reinterpret_cast<const int32_t *>(words[0]);
+        updates.push_back({ uint32_t(rect[1]), uint32_t(rect[0]), uint32_t(rect[2] - rect[0] + 1),
+                            uint32_t(rect[3] - rect[1] + 1), uint32_t(words[2]) });
+        return int(updates.size());
+    }
     if (request == kobalt::PageAnimation::sendImx || request == kobalt::PageAnimation::send) {
         Update update{};
         std::memcpy(update.data(), argument,
@@ -52,6 +63,15 @@ void flush(QBackingStore *, const QRegion &region, QWindow *, const QPoint &, co
                     "Navigation submission lost its immediate flush flag or changed an unsplit call");
         const auto rect = entry.first;
         require(region.contains(rect), "Native flush policy lies outside submitted damage");
+        if (panel == kobalt::AnimationPanel::Allwinner) {
+            std::array<int32_t, 4> area{ rect.left(), rect.top(), rect.right(), rect.bottom() };
+            const uintptr_t mode = (entry.second & (1U << 10)) ? 0x80440
+                    : (entry.second & (1U << 13))              ? 0x494
+                                                               : 0x4;
+            std::array<uintptr_t, 7> words{ uintptr_t(area.data()), 1, mode };
+            kobalt_animation_ioctl(1, kobalt::PageAnimation::sendDisp, words.data());
+            continue;
+        }
         Update update{ uint32_t(rect.top()),
                        uint32_t(rect.left()),
                        uint32_t(rect.width()),
@@ -77,6 +97,8 @@ void flush(QBackingStore *, const QRegion &region, QWindow *, const QPoint &, co
 namespace kobalt {
 PageAnimationSupport pageAnimationSupport()
 {
+    if (panel == AnimationPanel::Allwinner)
+        return PageAnimationSupport::UncertainBothThemes;
     if (mtkIoctl)
         return PageAnimationSupport::Supported;
     return available ? PageAnimationSupport::Uncertain : PageAnimationSupport::Unavailable;
@@ -85,6 +107,11 @@ PageAnimationSupport pageAnimationSupport()
 AnimationPanel pageAnimationPanel()
 {
     return panel;
+}
+
+QSize refreshScreenSize(int)
+{
+    return {};
 }
 
 void installPageAnimationHook() { }
@@ -141,6 +168,13 @@ int main(int argc, char **argv)
 
     struct ReaderDialog final : QDialog, RefreshDriverOverride, ImxCapabilities
     {
+        QRegion painted;
+
+        void paintEvent(QPaintEvent *event) override
+        {
+            painted += event->region();
+            QDialog::paintEvent(event);
+        }
     } reader;
 
     reader.setModal(true);
@@ -168,6 +202,178 @@ int main(int argc, char **argv)
     *pixels = QImage(reader.size(), QImage::Format_RGB32);
     pixels->fill(Qt::white);
     store.endPaint();
+    for (const char *driver : { "hwtcon", "mxc_epdc_fb" }) {
+        setReaderRefreshWindow(nullptr);
+        QDialog opening(&reader);
+        QApplication::setActiveWindow(&reader);
+        const QRect row(10, 40, 280, 60);
+        auto paint = [&](QRect rect, quint64 policy) {
+            flushReader(&store, rect, reader.windowHandle(), {}, { { rect, policy } });
+        };
+        auto press = [&] {
+            QElapsedTimer tap;
+            tap.start();
+            flushes = 0;
+            flushReader(&store, row, reader.windowHandle(), {}, { { row, 1 }, { row, 0 } });
+            require(flushes == 1, "Opening suppressed the press feedback");
+            beginOpeningFeedback(&opening, tap);
+            flushes = 0;
+        };
+        reader.driver = "unknown";
+        press();
+        paint(row, 0);
+        require(flushes == 1, "Opening suppressed an unrecognized backend update");
+        endOpeningFeedback(true);
+        reader.driver = driver;
+        press();
+        paint(row, 0);
+        require(!flushes, "Opening submitted the redundant row release");
+        paint(row, 0);
+        require(flushes == 1, "Opening suppressed a later update");
+        reader.painted = {};
+        endOpeningFeedback(false);
+        app.processEvents();
+        require(reader.painted.contains(row), "Cancellation left the book row highlighted");
+        press();
+        paint(row.translated(0, 60), 0);
+        paint(row, 0);
+        require(flushes == 2, "Unrelated damage did not disarm the row match");
+        endOpeningFeedback(true);
+        press();
+        paint(row, 8);
+        require(flushes == 1, "Opening suppressed a full refresh");
+        endOpeningFeedback(true);
+        press();
+        flushReader(&store, row, reader.windowHandle(), {}, { { row, 0 }, { row, 8 } });
+        require(flushes == 1, "Opening suppressed a mixed refresh");
+        endOpeningFeedback(true);
+        press();
+        paint(row, 0);
+        require(!flushes, "A later opening did not match its own row");
+        reader.painted = {};
+        endOpeningFeedback(true);
+        app.processEvents();
+        require(reader.painted.isEmpty(), "Presentation repainted the hidden book row");
+        const QRect tile(10, 40, 65, 140);
+        const quint64 home = 8388641; // Home cover on firmware 4.38 and 4.46
+        auto paintTile = [&](quint64 policy) {
+            if (policy == home)
+                flushReader(&store, tile, reader.windowHandle(), {},
+                            { { tile, home }, { tile, 0 } });
+            else
+                paint(tile, policy);
+        };
+        auto pressTile = [&](quint64 policy) {
+            QElapsedTimer tap;
+            tap.start();
+            flushes = 0;
+            paintTile(policy);
+            require(flushes == 1, "Opening suppressed the cover press");
+            beginOpeningFeedback(&opening, tap);
+        };
+        for (const auto policy : { quint64(1), home }) {
+            pressTile(policy);
+            paintTile(policy == home ? home : 0);
+            require(flushes == 1, "Opening submitted the redundant cover release");
+            reader.painted = {};
+            endOpeningFeedback(false);
+            app.processEvents();
+            require(reader.painted.contains(tile), "Cancellation left the cover highlighted");
+        }
+        // Older firmware passes 32-bit flags. Exercise the two policies for
+        // the same cover and the ordinary release of a My Books row or tile.
+        for (const auto policy : { quint32(1), quint32(home) }) {
+            const auto &area = policy == home ? tile : row;
+            QElapsedTimer tap;
+            tap.start();
+            flushes = 0;
+            flushReader32(&store, area, reader.windowHandle(), {},
+                          { { area, policy }, { area, 0 } });
+            require(flushes == 1, "Narrow flags lost the press");
+            beginOpeningFeedback(&opening, tap);
+            if (policy == home)
+                flushReader32(&store, tile, reader.windowHandle(), {},
+                              { { tile, policy }, { tile, 0 } });
+            else
+                flushReader32(&store, row, reader.windowHandle(), {}, { { row, 0 } });
+            require(flushes == 1, "Narrow flags submitted the release");
+            endOpeningFeedback(true);
+        }
+        pressTile(home);
+        paintTile(home);
+        require(flushes == 1, "Home refreshed the cover before the page");
+        setReaderRefreshWindow(&reader);
+        auto cleanup = [&] {
+            policies.clear();
+            requestScreenCleanup(&reader);
+            paint(reader.rect(), 0);
+            require(policies.size() == 1 && (policies.front() & 8), "Lost the page cleanup");
+            return policies.front();
+        };
+        const auto firstPage = cleanup();
+        endOpeningFeedback(true);
+        const auto laterPage = cleanup();
+        require(!(laterPage & 1) && firstPage == (laterPage | 1),
+                "Only the first reading page should flush immediately");
+        setReaderRefreshWindow(nullptr);
+        pressTile(home);
+        paint(tile, 0);
+        require(flushes == 2, "Home suppressed an ordinary update");
+        endOpeningFeedback(true);
+        pressTile(1);
+        paintTile(home);
+        require(flushes == 2, "My Books suppressed a direct update");
+        endOpeningFeedback(true);
+        pressTile(1);
+        flushReader(&store, tile, reader.windowHandle(), QPoint(1, 0), { { tile, 0 } });
+        paint(tile, 0);
+        require(flushes == 3, "An offset flush kept the cover match armed");
+        endOpeningFeedback(true);
+        pressTile(home);
+        flushReader(&store, tile, reader.windowHandle(), {}, { { tile, home }, { tile, 8 } });
+        require(flushes == 2, "Home suppressed an explicit refresh");
+        endOpeningFeedback(true);
+        pressTile(home);
+        opening.setAttribute(Qt::WA_DontShowOnScreen);
+        opening.show();
+        paintTile(home);
+        require(flushes == 2, "Visible loading screen suppressed a cover update");
+        endOpeningFeedback(false);
+        opening.hide();
+        {
+            QDialog logoDialog(&reader);
+            logoDialog.resize(reader.size());
+            logoDialog.setModal(true);
+            logoDialog.show();
+            QBackingStore logo(logoDialog.windowHandle());
+            auto submit = [&](const QRect &area, bool narrow) {
+                policies.clear();
+                if (narrow)
+                    flushReader32(&logo, area, logo.window(), {}, { { area, 8 } });
+                else
+                    flushReader(&logo, area, logo.window(), {}, { { area, 8 } });
+                require(policies.size() == 1, "Opening lost a frame");
+                return policies.front();
+            };
+            for (bool narrow : { false, true }) {
+                logoDialog.setProperty("kobalt_opening_logo", true);
+                require(submit(logoDialog.rect(), narrow) == ((1U << 5) | (1U << 2)),
+                        "Light logo needs a direct partial refresh");
+                require(submit(row, narrow) == 8, "Changed a partial Cancel repaint");
+                logoDialog.setProperty("kobalt_revealing_reader", true);
+                require(submit(logoDialog.rect(), narrow) == 8, "Changed the page reveal");
+                logoDialog.setProperty("kobalt_revealing_reader", QVariant());
+                logoDialog.setProperty("kobalt_opening_logo", QVariant());
+                require(submit(logoDialog.rect(), narrow) == 8, "Changed the progress screen");
+            }
+            logoDialog.hide();
+            app.processEvents();
+        }
+        QApplication::setActiveWindow(&reader);
+        reader.driver = "mxc_epdc_fb";
+        updates.clear();
+        policies.clear();
+    }
     const QRect damage(10, 20, 280, 360);
     for (bool legacy : { true, false })
         for (bool dark : { false, true }) {
@@ -192,6 +398,8 @@ int main(int argc, char **argv)
                 submit();
                 require(flushes == 1 && updates.size() == (dark ? 1u : 10u),
                         "Qt5 i.MX must sweep only in light mode");
+                require(bool(policies.back() & (1U << 23)) == !dark,
+                        "Only animated i.MX turns should skip Nickel's completion wait");
                 QRegion coverage;
                 for (const auto &update : updates) {
                     require(update[4] == (dark ? 10U : 6U) && update[5] == 0,
@@ -203,27 +411,124 @@ int main(int argc, char **argv)
                         "Qt5 i.MX turn changed its expected update bounds");
                 require(updates.back()[6] == 42, "Qt5 sweep lost the final update marker");
             }
+            // On i.MX the ordinary waveform stays the same in both modes.
+            for (int direction : { 0, 1 }) {
+                updates.clear();
+                policies.clear();
+                setPageTurnHint(&reader, PageTurnRefresh::Strong);
+                setRefreshAnimation(&reader, direction);
+                submit();
+                const auto expected = (policy & ~(1U << 2)) | (1U << 3) | 1U
+                        | (direction && !dark ? 1U << 23 : 0U);
+                require(policies.size() == 1 && policies.front() == expected
+                                && updates.size() == (direction && !dark ? 10u : 1u),
+                        "Strong ignored the i.MX animation setting or dark mode");
+                QRegion coverage;
+                for (const auto &update : updates) {
+                    require(update[4] == (dark ? 10U : 6U) && update[5] == 1,
+                            "Strong lost the i.MX reading waveform or full mode");
+                    coverage +=
+                            QRect(int(update[1]), int(update[0]), int(update[2]), int(update[3]));
+                }
+                require(coverage == QRegion(reader.rect()), "Strong left part of the page stale");
+            }
             for (int excluded : { 0, 1, 2, 3 }) {
                 updates.clear();
                 flushes = 0;
                 available = excluded != 0;
                 setRefreshAnimation(&reader, excluded == 1 ? 0 : 1);
-                if (excluded == 2)
+                if (excluded == 2) {
+                    setPageTurnHint(&reader, PageTurnRefresh::Strong);
                     requestScreenCleanup(&reader);
+                }
                 auto content = pageRefreshContent(&reader);
                 content.monoRepairs = excluded == 3 ? QRegion(damage) : QRegion();
                 setPageRefreshContent(&reader, content);
                 submit();
                 require(flushes == 1 && updates.size() == 1,
                         "Excluded Qt5 update submitted animation bands");
+                require(!(policies.back() & (1U << 23)),
+                        "Excluded i.MX updates must keep their normal marker tracking");
                 if (excluded == 2)
-                    require(updates[0][5] == 1, "Full flash lost its full update mode");
+                    require(policies.back() == ((dark ? 1U << 12 : 1U << 6) | (1U << 3)),
+                            "Strong replaced a scheduled i.MX cleanup");
             }
             available = true;
             auto content = pageRefreshContent(&reader);
             content.monoRepairs = {};
             setPageRefreshContent(&reader, content);
         }
+
+    // Nickel adds a zero policy over the two separate parts of a slider edit.
+    for (bool legacy : { true, false }) {
+        setReaderRefreshWindow(&reader);
+        ui::WidgetTheme::setDark(&reader, false);
+        const QRect value(10, 20, 40, 30), slider(90, 25, 180, 20);
+        const auto bounds = value.united(slider);
+        const auto parts = QRegion(value) + slider;
+        const quint32 automatic = (1U << 4) | (1U << 1);
+        auto paint = [&](quint32 policy) {
+            policies.clear();
+            updates.clear();
+            flushes = 0;
+            if (legacy)
+                flushReader32(&store, parts, store.window(), {},
+                              { { value, automatic }, { slider, policy }, { bounds, 0 } });
+            else
+                flushReader(&store, parts, store.window(), {},
+                            { { value, automatic }, { slider, policy }, { bounds, 0 } });
+        };
+        for (bool regal : { false, true }) {
+            reader.regal = regal;
+            paint(automatic);
+            require(flushes == 1 && updates.size() == 1 && policies.size() == 1,
+                    "i.MX split a slider and its value");
+            const auto &u = updates.front();
+            require(QRect(int(u[1]), int(u[0]), int(u[2]), int(u[3])) == bounds
+                            && policies.front() == ((regal ? 1U << 10 : 1U << 4) | (1U << 2)),
+                    "i.MX changed the slider bounds, text waveform or partial mode");
+        }
+        const quint32 cleanup = (1U << 6) | (1U << 3);
+        paint(cleanup);
+        require(policies.size() == 3 && policies[1] == cleanup,
+                "i.MX merged an image cleanup into a slider edit");
+    }
+
+    // Disp requests a regional text waveform only for an armed page sweep.
+    reader.driver = "disp";
+    panel = AnimationPanel::Allwinner;
+    for (bool legacy : { true, false })
+        for (bool dark : { false, true }) {
+            setReaderRefreshWindow(&reader);
+            ui::WidgetTheme::setDark(&reader, dark);
+            const quint32 automatic = (1U << 4) | (1U << 1);
+            const auto paint = [&] {
+                updates.clear();
+                policies.clear();
+                if (legacy)
+                    flushReader32(&store, damage, reader.windowHandle(), {},
+                                  { { damage, automatic } });
+                else
+                    flushReader(&store, damage, reader.windowHandle(), {},
+                                { { damage, automatic } });
+            };
+            paint();
+            paint();
+            require(updates.size() == 1 && policies.front() == automatic,
+                    "Disp changed an ordinary paint");
+            setRefreshAnimation(&reader, 1);
+            paint();
+            const auto sweep = (dark ? 1U << 13 : 1U << 10) | (1U << 2) | (1U << 23) | 1U;
+            require(policies.size() == 1 && policies.front() == sweep && updates.size() == 10
+                            && updates.front()[4] == 0x420,
+                    "Disp did not sweep a regional reading update");
+            setRefreshAnimation(&reader, -1);
+            requestScreenCleanup(&reader);
+            paint();
+            require(updates.size() == 1 && !(policies.front() & (1U << 23)),
+                    "Disp replaced a scheduled flash");
+        }
+    panel = AnimationPanel::Mono;
 
     struct Navigation final : QWidget, ui::WidgetTraits
     {
@@ -237,6 +542,99 @@ int main(int argc, char **argv)
     navigation.show();
     reader.driver = "hwtcon";
     const QRect panelAndBar(0, 200, 300, 200);
+    {
+        setReaderRefreshWindow(&reader);
+        kobalt::ui::WidgetTheme::setDark(&reader, false);
+        QWidget preview(&reader);
+        preview.setGeometry(10, 20, 200, 140);
+        preview.show();
+        QImage canvas(16, 16, QImage::Format_RGB32);
+        QPainter painter(&canvas);
+        const quint64 dither = 1U << 21;
+        const quint64 automatic = (1U << 4) | (1U << 1);
+        const auto paint = [&] {
+            policies.clear();
+            flushReader(&store, reader.rect(), reader.windowHandle(), {},
+                        { { preview.geometry(), automatic }, { panelAndBar, automatic } });
+            require(policies.size() == 1, "Sleep previews split one MTK paint");
+            return policies.front();
+        };
+        const auto ordinary = paint();
+        require(!(ordinary & dither), "Ordinary controls requested dithering");
+        prepareImagePaint(&preview, painter, ImageSurface::Preview);
+        require(paint() == (ordinary | dither), "Merged sleep preview lost dithering");
+        require(paint() == ordinary, "Dithering leaked to a later control paint");
+        prepareImagePaint(&preview, painter, ImageSurface::Illustration);
+        require(paint() == (ordinary | dither), "Viewer image lost ordered dithering");
+        require(paint() == ordinary, "Viewer dithering leaked to a text page");
+        panel = AnimationPanel::Color;
+        prepareImagePaint(&preview, painter, ImageSurface::Preview);
+        require(paint() == ordinary, "Monochrome dithering reached a color panel");
+        panel = AnimationPanel::Mono;
+        const auto platform = qgetenv("PLATFORM");
+        const auto product = qgetenv("PRODUCT");
+        const auto previewPolicy = [&](const char *board, const char *model, const char *driver,
+                                       bool hardware, bool software) {
+            qputenv("PLATFORM", board);
+            qputenv("PRODUCT", model);
+            reader.driver = driver;
+            painter.save();
+            prepareImagePaint(&preview, painter, ImageSurface::Preview);
+            require(painter.testRenderHint(QPainter::Dithering) == software,
+                    "Unexpected Qt5 software dithering policy");
+            painter.restore();
+            policies.clear();
+            const auto area = preview.geometry();
+            flushReader32(&store, area, reader.windowHandle(), {}, { { area, 4 } });
+            require(policies.size() == 1 && bool(policies.front() & dither) == hardware,
+                    "Wrong ordered dither bit in narrow Qt5 policy");
+            policies.clear();
+            prepareImagePaint(&preview, painter, ImageSurface::ViewerGesture);
+            flushReader32(&store, area, reader.windowHandle(), {}, { { area, 4 } });
+            require(!painter.testRenderHint(QPainter::Dithering) && policies.size() == 1
+                            && bool(policies.front() & dither) == hardware,
+                    "Panning should use hardware dithering only");
+        };
+        previewPolicy("mx6sll-ntx", "io", "mxc_epdc_fb", true, false);
+        previewPolicy("mx6ull-ntx", "luna", "mxc_epdc_fb", false, true);
+        previewPolicy("mx6sl-ntx", "star", "mxc_epdc_fb", false, true);
+        previewPolicy("mx6sll-ntx", "star", "mxc_epdc_fb", true, false);
+        previewPolicy("mx50-ntx", "phoenix", "mxc_epdc_fb", false, true);
+        previewPolicy("", "cadmus", "disp", false, true);
+        previewPolicy("", "europa", "disp", false, true);
+        previewPolicy("", "unknown", "unknown", false, false);
+        previewPolicy("mt8113t-ntx", "condor", "hwtcon", true, false);
+        qputenv("PLATFORM", platform);
+        qputenv("PRODUCT", product);
+        QWidget power;
+        power.setAttribute(Qt::WA_DontShowOnScreen);
+        power.resize(reader.size());
+        QWidget frame(&power);
+        frame.setGeometry(power.rect());
+        power.show();
+        QBackingStore native(power.windowHandle());
+        native.resize(power.size());
+        SleepRefresh sleep;
+        for (bool clean : { false, true }) {
+            sleep.begin(clean);
+            prepareImagePaint(&frame, painter, ImageSurface::SleepFrame);
+            sleep.painted(&frame);
+            require(paint() == ordinary, "Sleep frame changed another window's policy");
+            setSleepHandoff(&reader, true);
+            policies.clear();
+            flushReader(&native, power.rect(), power.windowHandle(), {}, { { power.rect(), 4 } });
+            setSleepHandoff(&reader, false);
+            const quint64 expected = clean ? (1U << 6) | (1U << 3) : 4;
+            require(policies.size() == 1 && policies.front() == (expected | dither),
+                    "Sleep cover lost dithering or changed the cleanup waveform");
+            policies.clear();
+            flushReader(&native, damage, power.windowHandle(), {}, { { damage, 4 } });
+            require(policies.size() == 1 && policies.front() == 4,
+                    "Sleep status update repeated the cover policy");
+        }
+        updates.clear();
+        policies.clear();
+    }
     for (bool legacy : { true, false }) {
         setReaderRefreshWindow(&reader);
         kobalt::ui::WidgetTheme::setDark(&reader, false);
@@ -518,7 +916,7 @@ int main(int argc, char **argv)
                 "The exposed highlight cleanup did not clear its pending damage");
     }
     require(!kobalt::platform::noteEditor(&reader), "The reader retained a deleted note field");
-    // Strong sends one full-mode reading update even when a sweep is requested.
+    // MediaTek sweeps use the selected mode only on eligible text turns.
     mtkIoctl = true;
     setReaderRefreshWindow(&reader);
     kobalt::ui::WidgetTheme::setDark(&reader, false);
@@ -533,7 +931,14 @@ int main(int argc, char **argv)
         for (auto &update : pendingPartial)
             kobalt_animation_ioctl(1, PageAnimation::send, update.data());
         pendingPartial.clear();
-        require(updates.size() == 1, "A page turn submitted multiple updates");
+        const bool sweep = direction && images.isEmpty();
+        require(bool(policies.back() & (1U << 23)) == sweep,
+                "Only MediaTek text sweeps should skip Nickel's marker waits");
+        require(updates.size() == (sweep ? 10u : 1u), "Unexpected MediaTek sweep or update count");
+        if (sweep)
+            for (const auto &update : updates)
+                require(update[5] == unsigned(strength == PageTurnRefresh::Strong),
+                        "MediaTek sweep ignored the page turn strength");
         return updates.front();
     };
     for (bool illustrated : { false, true }) {
@@ -541,12 +946,14 @@ int main(int argc, char **argv)
         const auto standard = submitTurn(PageTurnRefresh::Standard, images);
         require(standard[4] == 4 && standard[5] == unsigned(illustrated),
                 "Standard changed the page turn policy");
-        const auto strong = submitTurn(PageTurnRefresh::Strong, images, 1);
+        const auto strong = submitTurn(PageTurnRefresh::Strong, images, illustrated ? 1 : 0);
         require(strong[0] == 0 && strong[1] == 0 && strong[2] == unsigned(reader.width())
                         && strong[3] == unsigned(reader.height()) && strong[4] == 4
                         && strong[5] == 1,
                 "Strong did not use a whole-screen full-mode reading update");
     }
+    submitTurn(PageTurnRefresh::Strong, {}, 1);
+    submitTurn(PageTurnRefresh::Standard, {}, -1);
     const auto ui = submitTurn(PageTurnRefresh::None, {});
     require(ui[4] == 4, "Strong leaked into a later UI update");
 

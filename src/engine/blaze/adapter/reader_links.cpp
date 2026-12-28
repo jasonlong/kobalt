@@ -7,6 +7,7 @@
 #include "reader_source.h"
 #include "engine/engine_activity.h"
 #include <lvdocview.h>
+#include <fb2def.h>
 #include <algorithm>
 #include <QRegularExpression>
 #include <QSet>
@@ -14,6 +15,14 @@
 #include <QXmlStreamReader>
 
 namespace kobalt {
+const lString32 &publisherClasses(ldomNode *node)
+{
+    // A KePub can wrap every sentence. Skip the regex and token checks only
+    // for the marker by itself. A second class may still identify a note.
+    const auto &classes = node->getAttributeValue(attr_class);
+    return classes == U"koboSpan" ? lString32::empty_str : classes;
+}
+
 void EngineDocument::markKoboLinkDecorations()
 {
     auto *document = engine_->getDocument();
@@ -26,7 +35,7 @@ void EngineDocument::markKoboLinkDecorations()
             continue;
         if (node->hasAttribute(attribute))
             node->setAttributeValue(0, attribute, U"");
-        if (node->isNodeName("a") && !node->getAttributeValue("href").empty()) {
+        if (node->getNodeId() == el_a && !node->getAttributeValue(attr_href).empty()) {
             bool wrapped = false, otherContent = false;
             for (int i = 0; i < node->getChildCount(); ++i) {
                 auto *child = node->getChildNode(i);
@@ -34,13 +43,15 @@ void EngineDocument::markKoboLinkDecorations()
                     otherContent |= !QString::fromUtf8(UnicodeToUtf8(child->getText()).c_str())
                                              .trimmed()
                                              .isEmpty();
+                } else if (!child->isNodeName("se-span")) {
+                    otherContent = true;
                 } else {
+                    static const QRegularExpression space(QStringLiteral("\\s+"));
                     const auto classes =
                             QString::fromUtf8(
-                                    UnicodeToUtf8(child->getAttributeValue("class")).c_str())
-                                    .split(QRegularExpression("\\s+"), qt::skipEmptyParts);
-                    const bool wrapper =
-                            child->isNodeName("se-span") && classes.contains("kobo-link");
+                                    UnicodeToUtf8(child->getAttributeValue(attr_class)).c_str())
+                                    .split(space, qt::skipEmptyParts);
+                    const bool wrapper = classes.contains("kobo-link");
                     wrapped |= wrapper;
                     otherContent |= !wrapper;
                 }
@@ -248,33 +259,56 @@ bool token(ldomNode *node, const char *name, const char *value, bool anyNamespac
     return hasToken(attributeOf(node, name, anyNamespace), value);
 }
 
-// Check each ancestor of the selected target for publisher note markup.
-// Note bodies also match the extra classes.
-bool noteElement(ldomNode *node, std::initializer_list<const char *> extraClasses = {})
+bool semanticNote(ldomNode *node)
 {
-    const auto type = attributeOf(node, "type", true);
+    const auto &type = node->getAttributeValue(attr_type);
     for (const auto *value : { "footnote", "endnote", "note", "rearnote" })
         if (hasToken(type, value))
             return true;
-    const auto role = attributeOf(node, "role");
+    const auto &role = node->getAttributeValue(attr_role);
     for (const auto *value : { "doc-footnote", "doc-endnote", "doc-note", "doc-rearnote" })
         if (hasToken(role, value))
             return true;
-    const auto classes = attributeOf(node, "class");
+    return false;
+}
+
+// A class can style several paragraphs of one note. An EPUB type or role
+// identifies the complete note, even when it is just one paragraph.
+enum class NoteMarkup { None, Container, FootnoteParagraph, EndnoteParagraph };
+
+NoteMarkup noteMarkup(ldomNode *node, bool includeInDesign = false)
+{
+    if (semanticNote(node))
+        return NoteMarkup::Container;
+    const auto &classes = publisherClasses(node);
     if (classes.empty())
-        return false;
+        return NoteMarkup::None;
+    // All supported note classes contain "note". Skip tokenization only
+    // when the entire class list is ASCII and cannot contain that word.
+    bool possible = false;
+    for (int i = 0; i < classes.length(); ++i) {
+        if (classes[i] >= 128
+            || (i >= 3 && (classes[i] | 32) == 'e' && (classes[i - 1] | 32) == 't'
+                && (classes[i - 2] | 32) == 'o' && (classes[i - 3] | 32) == 'n')) {
+            possible = true;
+            break;
+        }
+    }
+    if (!possible)
+        return NoteMarkup::None;
     // Split once: the body size measurement asks this of every element.
     static const QRegularExpression space(QStringLiteral("\\s+"));
     const auto words = text(classes).split(space, kobalt::qt::skipEmptyParts);
     const auto has = [&words](const char *value) {
         return words.contains(QString::fromLatin1(value), Qt::CaseInsensitive);
     };
-    if (has("footnote") || has("endnote"))
-        return true;
-    for (const auto *value : extraClasses)
-        if (has(value))
-            return true;
-    return false;
+    if (has("footnote"))
+        return node->isNodeName("p") ? NoteMarkup::FootnoteParagraph : NoteMarkup::Container;
+    if (has("endnote"))
+        return node->isNodeName("p") ? NoteMarkup::EndnoteParagraph : NoteMarkup::Container;
+    if (includeInDesign && (has("_idFootnote") || has("_idFootnotes")))
+        return NoteMarkup::Container;
+    return NoteMarkup::None;
 }
 
 enum class NoteMatch { Unmarked, Explicit, Passage };
@@ -466,11 +500,9 @@ bool chapterTarget(LVTocItem *root, ldomNode *target)
     return false;
 }
 
-// Whether an unmarked link looks like a reference to a note: a number or a
-// mark, or raised or lowered text, inside a longer paragraph. Most internal
-// links are words or chapter titles, and this needs the link alone, not its
-// target.
-bool noteLikeReference(ldomNode *source)
+// Without a target, decide whether a tap needs the destination chapter.
+// Once it is loaded, check the label of an unmarked symbol against the note.
+bool noteLikeReference(ldomNode *source, bool moreFootnotes, ldomNode *target = nullptr)
 {
     const ldomXPointerEx reference(source, 0);
     lString32 label, paragraph;
@@ -478,7 +510,8 @@ bool noteLikeReference(ldomNode *source)
     if (!plainText(source, label, inferredNoteTextLimit, visited)) {
         return false;
     }
-    const bool hasText = !text(label).trimmed().isEmpty();
+    const auto marker = text(label).trimmed();
+    const bool hasText = !marker.isEmpty();
     if (!hasText) {
         // Some books use an image for a reference. It supplies content for
         // the paragraph check, but needs superscript/subscript evidence.
@@ -497,19 +530,42 @@ bool noteLikeReference(ldomNode *source)
             return false;
         }
     }
-    return (hasText && noteMarker(label)) || shiftedReference(source, block);
+    // An inline word can point to an index entry or a glossary definition.
+    // Keep the content and whole-paragraph checks above in both modes.
+    if ((hasText && (moreFootnotes || noteMarker(label))) || shiftedReference(source, block))
+        return true;
+
+    // Plain symbols can also be ordinary links. Some books repeat the
+    // symbol at the start of the note without linking back to the text.
+    if (marker.size() != 1 || !QStringLiteral("*†‡").contains(marker.at(0)))
+        return false;
+    if (!target)
+        return true;
+    lString32 body;
+    visited = 0;
+    if (!plainText(target, body, inferredNoteTextLimit, visited))
+        return false;
+    const auto note = text(body).trimmed();
+    if (note.size() < 3 || !note.startsWith(marker) || !note.at(1).isSpace())
+        return false;
+    // A row of spaced asterisks is a divider.
+    return std::any_of(note.cbegin() + 2, note.cend(),
+                       [symbol = marker.at(0)](QChar c) { return !c.isSpace() && c != symbol; });
 }
 
-bool inferredNote(ldomNode *source, ldomNode *target, LVTocItem *toc)
+bool inferredNote(ldomNode *source, ldomNode *target, LVTocItem *toc, bool moreFootnotes)
 {
     const ldomXPointerEx reference(source, 0), destination(target, 0);
     if (target->isNodeName("DocFragment") || target->isNodeName("body")
-        || target->isNodeName("html") || reference.compare(destination) > 0) {
+        || target->isNodeName("html") || (!moreFootnotes && reference.compare(destination) > 0)
+        || (moreFootnotes
+            && (source == target || token(source, "role", "doc-backlink")
+                || noteReference(target) == NoteMatch::Explicit))) {
         return false;
     }
     // Check the reference first, so that a word or a chapter title needs no
     // TOC or target-subtree scan.
-    if (!noteLikeReference(source) || chapterTarget(toc, target)) {
+    if (!noteLikeReference(source, moreFootnotes, target) || chapterTarget(toc, target)) {
         return false;
     }
     int ancestors = 0;
@@ -539,8 +595,22 @@ bool pageBreak(css_page_break_t value)
     return value == css_pb_always || value == css_pb_left || value == css_pb_right;
 }
 
+bool noteBoundaryId(ldomNode *node)
+{
+    const auto id = node->getAttributeValue("id");
+    if (id.empty())
+        return false;
+    // KePub marks individual sentences. Blaze can prefix their IDs with the spine item.
+    if (!node->isNodeName("span") || !token(node, "class", "koboSpan"))
+        return true;
+    static const QRegularExpression sentence(
+            QStringLiteral("^(?:_doc_fragment_[0-9]+_ )?kobo\\.[0-9]+\\.[0-9]+$"));
+    return !sentence.match(text(id)).hasMatch();
+}
+
 // A block that starts another note or a new section.
-bool endsNote(ldomNode *node, int &visited, int depth = 0, bool descendants = true)
+bool endsNote(ldomNode *node, int &visited, bool &atStart, int depth = 0, bool descendants = true,
+              NoteMarkup continuation = NoteMarkup::None)
 {
     engineActivity().checkpoint();
     if (++visited > noteNodeLimit || depth > noteDepthLimit) {
@@ -550,18 +620,25 @@ bool endsNote(ldomNode *node, int &visited, int depth = 0, bool descendants = tr
     const auto tag = text(node->getNodeName()).toLower();
     if (tag == "section" || tag == "aside" || tag == "hr"
         || (tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6')
-        || !node->getAttributeValue("id").empty()
-        || (node->isNodeName("a") && !node->getAttributeValue("name").empty())
-        || noteElement(node)) {
+        || noteBoundaryId(node)
+        || (node->isNodeName("a")
+            && (!node->getAttributeValue("name").empty()
+                || (atStart && token(node, "role", "doc-backlink"))))) {
         return true;
     }
+    const auto markup = noteMarkup(node);
+    if (markup != NoteMarkup::None && markup != continuation)
+        return true;
     const auto style = node->getStyle();
     if (!style.isNull() && pageBreak(style->page_break_before)) {
         return true;
     }
     for (int i = 0; descendants && i < node->getChildCount(); ++i) {
         auto *child = node->getChildNode(i);
-        if (child->isElement() && endsNote(child, visited, depth + 1)) {
+        // A backlink after the paragraph text belongs to this note.
+        if (atStart && child->isText() && !child->getText().trim().empty())
+            atStart = false;
+        if (child->isElement() && endsNote(child, visited, atStart, depth + 1)) {
             return true;
         }
     }
@@ -574,21 +651,23 @@ bool labeledNote(ldomNode *node)
     return node->isNodeName("p") && node->getAttributeValue("data-kobalt-page-note") == U"start";
 }
 
-QVector<ldomNode *> noteParts(ldomNode *target, bool contained)
+QVector<ldomNode *> noteParts(ldomNode *target, NoteMarkup markup, ldomNode *sourceBlock)
 {
     auto *note = target;
-    if (!contained) {
+    if (markup == NoteMarkup::None) {
         auto *block = ldomXPointerEx(target, 0).getFinalNode();
         if (block) {
             note = block;
         }
     }
+    if (note == sourceBlock)
+        return {};
     QVector<ldomNode *> parts;
     if (!note->isNodeName("body") && !note->isNodeName("DocFragment")
         && !note->isNodeName("html")) {
         parts.append(note);
     }
-    if (contained && labeledNote(note)) {
+    if (markup == NoteMarkup::Container && labeledNote(note)) {
         auto *group = note->getParentNode();
         const int start = note->getNodeIndex();
         for (int i = start + 1; i < group->getChildCount(); ++i) {
@@ -602,9 +681,13 @@ QVector<ldomNode *> noteParts(ldomNode *target, bool contained)
         }
         return parts;
     }
-    if (contained || (note->getChildCount() && !ldomXPointerEx(note, 0).isFinalNode())) {
+    // Hidden paragraphs have no final layout node, but still have preview text.
+    if (markup == NoteMarkup::Container
+        || (markup == NoteMarkup::None && note->getChildCount()
+            && !ldomXPointerEx(note, 0).isFinalNode())) {
         return parts;
     }
+    const bool styledParagraph = markup != NoteMarkup::None;
     ldomXPointerEx current(note, 0);
     const auto style = note->getStyle();
     if ((!style.isNull() && pageBreak(style->page_break_after)) || !current.nextOuterElement()) {
@@ -618,19 +701,26 @@ QVector<ldomNode *> noteParts(ldomNode *target, bool contained)
         if (++visited > noteNodeLimit) {
             return {};
         }
-        if ((!stop.isNull() && current.compare(stop) >= 0) || node->isNodeName("DocFragment")
-            || node->isNodeName("body")) {
+        if (node == sourceBlock || (!stop.isNull() && current.compare(stop) >= 0)
+            || node->isNodeName("DocFragment") || node->isNodeName("body")) {
             break;
         }
+        // A styled paragraph can continue in its siblings, but never in the
+        // next list item or outside the section that contains it.
+        if (styledParagraph
+            && (!node->isNodeName("p") || node->getUnboxedParent() != note->getUnboxedParent()))
+            break;
         // Inspect a block before adding it, so an ID inside it starts the next
         // note. Plain wrappers can contain further paragraphs of this note.
-        if (endsNote(node, visited, 0, current.isFinalNode())) {
+        const bool block = styledParagraph || current.isFinalNode();
+        bool atStart = true;
+        if (endsNote(node, visited, atStart, 0, block, markup)) {
             if (visited > noteNodeLimit) {
                 return {};
             }
             break;
         }
-        if (current.isFinalNode()) {
+        if (block) {
             parts.append(node);
             const auto nextStyle = node->getStyle();
             if ((!nextStyle.isNull() && pageBreak(nextStyle->page_break_after))
@@ -658,6 +748,8 @@ struct NoteBudget
     int nodes = 0, characters = 0;
     int textLimit = noteHtmlLimit;
     bool hasText = false;
+    ldomNode *stopBefore = nullptr;
+    bool stopped = false;
 };
 
 // Copy note text and basic structure only. Publisher styles, scripts and
@@ -665,6 +757,12 @@ struct NoteBudget
 bool noteHtml(ldomNode *node, QString &html, NoteBudget &budget, int depth = 0)
 {
     engineActivity().checkpoint();
+    // The target can wrap both the definition and the paragraph that links to it.
+    // Close the enclosing tags without copying any later siblings.
+    if (node && node == budget.stopBefore) {
+        budget.stopped = true;
+        return true;
+    }
     if (!node || ++budget.nodes > noteNodeLimit || depth > noteDepthLimit
         || html.size() > noteHtmlLimit) {
         return false;
@@ -702,7 +800,7 @@ bool noteHtml(ldomNode *node, QString &html, NoteBudget &budget, int depth = 0)
             : QString();
     if (!output.isEmpty())
         html += "<" + output + ">";
-    for (int i = 0; i < node->getChildCount(); ++i)
+    for (int i = 0; !budget.stopped && i < node->getChildCount(); ++i)
         if (!noteHtml(node->getChildNode(i), html, budget, depth + 1))
             return false;
     if (!output.isEmpty() && output != "br" && output != "hr")
@@ -724,7 +822,7 @@ bool xmlNoteMarker(const QXmlStreamAttribute &attribute, bool popup)
         return false;
     const auto values = attribute.value().toString().simplified().split(' ');
     for (const auto &word : values) {
-        // Popup lookup must agree with noteElement. Page layout uses exact CSS tokens.
+        // Popup lookup must agree with noteMarkup. Page layout uses exact CSS tokens.
         const auto value = popup ? word.toLower() : word;
         if (name == QLatin1String("type")
             && (value == "note" || value == "footnote" || value == "endnote"
@@ -753,10 +851,12 @@ bool pageNoteMarker(const QXmlStreamAttribute &attribute)
 }
 } // namespace
 
-bool noteContent(ldomNode *node)
+bool noteContent(ldomNode *node, unsigned short pageNote)
 {
-    return !attributeOf(node, "data-kobalt-page-note").empty()
-            || noteElement(node, { "_idFootnote", "_idFootnotes" });
+    if (!node->hasAttribute(pageNote) && !node->hasAttribute(attr_type)
+        && !node->hasAttribute(attr_role) && !node->hasAttribute(attr_class))
+        return false;
+    return !node->getAttributeValue(pageNote).empty() || noteMarkup(node, true) != NoteMarkup::None;
 }
 
 EngineDocument::PageNoteLayout EngineDocument::pageNoteLayout()
@@ -878,10 +978,12 @@ void EngineDocument::markPageNotes()
             node->setAttributeValue(0, marker, U"");
             changed = true;
         }
-        auto *parent = node->getParentNode();
-        if (node->isNodeName("div") && token(node, "class", "footnote") && parent
-            && token(parent, "class", "footnotes"))
-            groups.append(node);
+        if (node->getNodeId() == el_div
+            && hasToken(node->getAttributeValue(attr_class), "footnote")) {
+            auto *parent = node->getParentNode();
+            if (parent && hasToken(parent->getAttributeValue(attr_class), "footnotes"))
+                groups.append(node);
+        }
         for (int i = node->getChildCount() - 1; i >= 0; --i)
             pending.append(node->getChildNode(i));
     }
@@ -1035,7 +1137,7 @@ QString EngineDocument::linkDestination(ldomNode *target)
 {
     ldomXPointer destination(target, 0);
     const auto position = text(destination.toString());
-    if (destination.toPoint().y >= 0)
+    if (hasLayout(destination))
         return position;
     // A passage outside the current slice has no coordinates until the jump.
     if (!slices())
@@ -1052,7 +1154,7 @@ QString EngineDocument::linkDestination(ldomNode *target)
 }
 
 LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
-                                        const std::function<bool()> &current, bool noteOnly)
+                                        const std::function<bool()> &current, LinkLookup lookup)
 {
     LinkDetails result;
     if (!engine_ || (current && !current()))
@@ -1089,25 +1191,29 @@ LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
     // The engine names a link into spine item n "#_doc_fragment_n_ id".
     EngineDocument *targetDocument = this;
     std::unique_ptr<EngineDocument> sideWindow;
-    if (!target && windowFirst_ >= 0) {
-        static const QRegularExpression fragment(QStringLiteral("^_doc_fragment_(\\d+)_ "));
+    int item = -1, prefixLength = 0;
+    if (!target) {
+        static const QRegularExpression fragment(QStringLiteral("^(_doc_fragment_(\\d+))_ "));
         const auto found = fragment.match(text(id));
-        const int item = found.hasMatch() ? found.captured(1).toInt() : -1;
-        if (item < 0 || (item >= windowFirst_ && item <= windowLast_))
+        item = found.hasMatch() ? found.captured(2).toInt() : -1;
+        if (item < 0 || item == spineItemIndex(source) || found.capturedLength() >= id.length())
             return result;
+        prefixLength = found.capturedLength(1);
+    }
+    if (!target && windowFirst_ >= 0 && (item < windowFirst_ || item > windowLast_)) {
         // A lookup without a preview needs no side-window layout. A missing target
         // stays unavailable; a note without markup remains a guess.
         // A tap on an ordinary word can skip layout when the target markup
         // rules out a note. Leave possible CSS hints to the styled document.
-        const bool markupDecides =
-                noteOnly && match != NoteMatch::Explicit && !noteLikeReference(node);
+        const bool markupDecides = lookup.noteOnly && match != NoteMatch::Explicit
+                && !noteLikeReference(node, lookup.moreFootnotes);
         if (!preview || markupDecides) {
             const auto target = text(id);
             Target kind = Target::Unknown;
             if (source_) {
                 kind = source_->linkTargets.value(target, Target::Unknown);
                 if (kind == Target::Unknown) {
-                    const auto rawId = target.mid(found.capturedLength());
+                    const auto rawId = target.mid(prefixLength + 2);
                     kind = linkTargetKind(*source_, spineItems().value(item), rawId, target,
                                           interrupt_);
                 }
@@ -1132,8 +1238,19 @@ LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
         auto *other = targetDocument->engine_->getDocument();
         target = other->getNodeById(other->findAttrValueIndex(id.c_str()));
     }
-    if (!target)
+    if (!target) {
+        // Use the loaded fragment itself. A chapter window can contain empty
+        // placeholders, and an unreadable spine item can have an error page.
+        if (preview && !lookup.noteOnly) {
+            auto *book = targetDocument->engine_->getDocument();
+            const auto sectionId = id.substr(0, prefixLength);
+            auto *section = book->getNodeById(book->findAttrValueIndex(sectionId.c_str()));
+            if (section && section->isNodeName("DocFragment")
+                && section->getAttributeValue(attr_T) != U"SpineItemUnsupported")
+                result.sectionStart = targetDocument->linkDestination(section);
+        }
         return result;
+    }
     auto *note = target;
     const auto targetStyle = target->getStyle();
     if (match == NoteMatch::Unmarked && !targetStyle.isNull()) {
@@ -1143,7 +1260,7 @@ LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
             match = NoteMatch::Passage;
         }
     }
-    bool contained = false;
+    auto markup = NoteMarkup::None;
     int ancestors = 0;
     for (auto *parent = target;
          match != NoteMatch::Passage && parent && !parent->isNodeName("DocFragment");
@@ -1152,14 +1269,25 @@ LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
         if (++ancestors > noteDepthLimit) {
             break;
         }
-        const auto style = parent->getStyle();
-        if (labeledNote(parent) || noteElement(parent)
-            || (!style.isNull() && STYLE_HAS_CR_HINT(style, FOOTNOTE))) {
+        // A paragraph class inside an explicit note describes its formatting.
+        // The enclosing EPUB element gives us the complete note.
+        if (markup != NoteMarkup::None) {
+            if (!semanticNote(parent))
+                continue;
             note = parent;
-            match = NoteMatch::Explicit;
-            contained = true;
+            markup = NoteMarkup::Container;
             break;
         }
+        const auto style = parent->getStyle();
+        markup = noteMarkup(parent);
+        if (labeledNote(parent) || (!style.isNull() && STYLE_HAS_CR_HINT(style, FOOTNOTE)))
+            markup = NoteMarkup::Container;
+        if (markup == NoteMarkup::None)
+            continue;
+        note = parent;
+        match = NoteMatch::Explicit;
+        if (markup == NoteMarkup::Container)
+            break;
     }
     result.target = targetDocument->linkDestination(target);
     if (preview && !result.target.isEmpty()) {
@@ -1172,7 +1300,7 @@ LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
         result.error.clear();
     }
     const bool inferred = match == NoteMatch::Unmarked
-            && inferredNote(node, target, target->getDocument()->getToc());
+            && inferredNote(node, target, target->getDocument()->getToc(), lookup.moreFootnotes);
     if (match != NoteMatch::Explicit && !inferred) {
         return result;
     }
@@ -1183,13 +1311,19 @@ LinkDetails EngineDocument::linkDetails(const QString &source, bool preview,
         result.error.clear();
         return result;
     }
-    const auto parts = noteParts(note, contained);
+    // A definition earlier on the page must stop before the paragraph that links to it.
+    auto *sourceBlock =
+            inferred && lookup.moreFootnotes ? ldomXPointerEx(node, 0).getFinalNode() : nullptr;
+    const auto parts = noteParts(note, markup, sourceBlock);
     NoteBudget budget;
+    budget.stopBefore = sourceBlock;
     budget.textLimit = inferred ? inferredNoteTextLimit : noteHtmlLimit;
     bool complete = true;
     QString html;
     for (auto *part : parts) {
-        complete = complete && noteHtml(part, html, budget);
+        complete = noteHtml(part, html, budget);
+        if (!complete || budget.stopped)
+            break;
     }
     if (inferred && (!complete || parts.isEmpty() || !budget.hasText)) {
         return result;

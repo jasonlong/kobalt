@@ -374,19 +374,34 @@ void interruptedViewportChange()
     compare();
     const auto anchor = reference.position();
     const QSize narrow(460, 720), original(600, 800);
-    require(reference.applyAppearance({}, narrow), "Cannot resize the reference reader");
-    int checks = 0;
-    model.setLayoutInterrupt([&] { return ++checks == 3; });
-    require(!model.applyAppearance({}, narrow) && model.layoutInterrupted() && checks == 3,
-            "Resizing a later slice must stop when requested");
-    model.setLayoutInterrupt({});
-    require(model.resumeLayout() && !model.layoutInterrupted() && model.position() == anchor,
-            "Resuming the viewport change lost the saved position");
-    compare();
-    require(reference.applyAppearance({}, original) && model.applyAppearance({}, original)
-                    && model.position() == anchor,
-            "Returning to the original viewport lost the saved position");
-    compare();
+    // Stop at every point where the layout asks, up to the last one.
+    int stops = 0;
+    for (int stopAfter = 1;; ++stopAfter) {
+        require(reference.applyAppearance({}, narrow), "Cannot resize the reference reader");
+        int checks = 0;
+        model.setLayoutInterrupt([&] { return ++checks == stopAfter; });
+        const bool complete = model.applyAppearance({}, narrow);
+        model.setLayoutInterrupt({});
+        if (complete) {
+            require(checks < stopAfter && !model.layoutInterrupted(),
+                    "Resizing a later slice did not stop when requested");
+        } else {
+            ++stops;
+            require(model.layoutInterrupted() && checks == stopAfter,
+                    "Resizing a later slice must stop when requested");
+            require(model.resumeLayout() && !model.layoutInterrupted()
+                            && model.position() == anchor,
+                    "Resuming the viewport change lost the saved position");
+        }
+        compare();
+        require(reference.applyAppearance({}, original) && model.applyAppearance({}, original)
+                        && model.position() == anchor,
+                "Returning to the original viewport lost the saved position");
+        compare();
+        if (complete)
+            break;
+    }
+    require(stops > 4, "The viewport change must have several points to stop at");
     for (const int direction : { 1, -1 }) {
         for (int i = 0; i < 8; ++i) {
             require(reference.turnInWindow(direction) && model.turnInWindow(direction),

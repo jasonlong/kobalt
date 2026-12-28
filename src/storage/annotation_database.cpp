@@ -16,6 +16,7 @@
 #include <QSqlQuery>
 #include <QVariant>
 #include <functional>
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -122,15 +123,27 @@ void validate(const QVector<Highlight> &rows, int kind, bool allowCompact = fals
 QVector<Highlight> normalized(const QVector<Bookmark> &marks)
 {
     QVector<Highlight> rows;
+    QSet<QString> assigned;
+    for (const auto &b : marks)
+        if (!b.localId.isEmpty())
+            assigned.insert(b.localId);
     QHash<QString, int> occurrences;
     for (const auto &b : marks) {
-        const auto key = QString::fromLatin1(
-                QCryptographicHash::hash(b.position.toUtf8() + QByteArray(1, '\0')
-                                                 + b.created.toUTC().toString(Qt::ISODate).toUtf8(),
-                                         QCryptographicHash::Sha256)
-                        .toHex());
         Highlight h;
-        h.id = key + '-' + QString::number(occurrences[key]++);
+        h.id = b.localId;
+        if (h.id.isEmpty()) {
+            // New and legacy JSON bookmarks have no row ID. Keep the existing
+            // derivation, skipping IDs already held by a surviving duplicate.
+            const auto key = QString::fromLatin1(
+                    QCryptographicHash::hash(
+                            b.position.toUtf8() + QByteArray(1, '\0')
+                                    + b.created.toUTC().toString(Qt::ISODate).toUtf8(),
+                            QCryptographicHash::Sha256)
+                            .toHex());
+            do {
+                h.id = key + '-' + QString::number(occurrences[key]++);
+            } while (assigned.contains(h.id));
+        }
         h.start = b.position;
         h.chapter = b.chapter;
         h.text = b.excerpt;
@@ -156,16 +169,18 @@ QJsonObject readPins(Connection &c, const QString &key)
         check(!q.lastError().isValid(), "invalid-database");
         return {};
     }
-    check(q.value(0).toInt() == 1 && q.value(1).toInt() <= 16384, "invalid-bookmark-pins");
+    check(q.value(0).toInt() == 1 && q.value(1).toInt() <= 262144, "invalid-bookmark-pins");
     const auto document = QJsonDocument::fromJson(q.value(2).toByteArray());
     check(document.isObject(), "invalid-bookmark-pins");
     const auto pins = document.object();
-    check(pins.size() <= BookmarkStore::maxPins, "invalid-bookmark-pins");
+    check(pins.size() <= BookmarkStore::maxBookmarks, "invalid-bookmark-pins");
+    int count = 0;
     for (auto it = pins.begin(); it != pins.end(); ++it) {
         const auto pin = it.value().toObject();
         check(it.value().isObject() && pin.value("name").isString() && pin.value("icon").isString()
                       && pin.value("name").toString().size() <= 128
-                      && !pin.value("icon").toString().isEmpty()
+                      && (pin.value("icon").toString().isEmpty()
+                          || ++count <= BookmarkStore::maxPins)
                       && pin.value("icon").toString().size() <= 64,
               "invalid-bookmark-pins");
     }
@@ -177,14 +192,17 @@ void writePins(Connection &c, const QString &key, const QVector<Highlight> &rows
     const auto old = readPins(c, key);
     QJsonObject pins;
     for (const auto &row : rows)
-        if (!row.bookmarkIcon.isEmpty())
+        if (!row.bookmarkIcon.isEmpty() || !row.bookmarkName.isEmpty())
             pins[row.id] =
                     qt::object({ { "name", row.bookmarkName }, { "icon", row.bookmarkIcon } });
-    check(pins.size() <= BookmarkStore::maxPins, "bookmark-pin-limit");
+    check(std::count_if(rows.cbegin(), rows.cend(),
+                        [](const Highlight &row) { return !row.bookmarkIcon.isEmpty(); })
+                  <= BookmarkStore::maxPins,
+          "bookmark-pin-limit");
     if (pins == old)
         return;
     const auto payload = QJsonDocument(pins).toJson(QJsonDocument::Compact);
-    check(payload.size() <= 16384, "storage-limit");
+    check(payload.size() <= 262144, "storage-limit");
     QSqlQuery q(c.db);
     check(q.prepare(
                   "INSERT OR REPLACE INTO profile_state(name,format,revision,payload) VALUES(?,1,0,CAST(? AS TEXT))"),
@@ -249,8 +267,29 @@ Highlight readHighlight(const QSqlQuery &q, bool compact = false)
     return h;
 }
 
+// The old writer counted a lone high surrogate as a six-byte JSON escape.
+// UTF-8 conversion dropped or replaced it at the old truncation limit.
+bool legacyBookmarkSize(const Highlight &h, int excess)
+{
+    const auto difference = [](const QString &field, int limit) {
+        if (field.size() == limit - 1)
+            return 6;
+        if (field.size() != limit)
+            return 0;
+        if (field.endsWith(QLatin1Char('?')))
+            return 6 - 1;
+        if (field.endsWith(QChar::ReplacementCharacter))
+            return 6 - 3;
+        return 0;
+    };
+    const int excerpt = difference(h.text, 200) + difference(h.text, 256) + difference(h.text, 512);
+    const int chapter = difference(h.chapter, 512);
+    return excess > 0 && (excess == excerpt || excess == chapter || excess == excerpt + chapter);
+}
+
 QVector<Highlight> readRows(Connection &c, const QString &key, int kind,
-                            AnnotationDatabaseState *state, bool compact = false)
+                            AnnotationDatabaseState *state, bool compact = false,
+                            QHash<QString, int> *corrected = nullptr)
 {
     QSqlQuery list(c.db);
     list.setForwardOnly(true);
@@ -330,10 +369,11 @@ QVector<Highlight> readRows(Connection &c, const QString &key, int kind,
     QVector<Highlight> rows;
     qint64 lastOrdinal = -1;
     qint64 actualBytes = documentBase(kind);
+    QHash<QString, int> storedSizes;
     while (q.next()) {
         check(rows.size() < 2000, "storage-limit");
         auto h = readHighlight(q, compact);
-        const int size = q.value(13).toInt();
+        int size = q.value(13).toInt();
         const qint64 ordinal = q.value(14).toLongLong();
         check(size > 0 && size <= limit(kind) && q.value(15).toString() == QStringLiteral("integer")
                       && ordinal >= 0 && ordinal > lastOrdinal,
@@ -346,8 +386,14 @@ QVector<Highlight> readRows(Connection &c, const QString &key, int kind,
             check(!h.start.isEmpty() && h.start.size() <= 4096 && h.chapter.size() <= 512
                           && h.text.size() <= 512,
                   "invalid-bookmark");
-        check(!loaded.rowBytes.contains(h.id) && (compact || rowBytes(h, kind) == size),
-              "invalid-database");
+        check(!loaded.rowBytes.contains(h.id), "invalid-database");
+        storedSizes.insert(h.id, size);
+        if (const int actual = compact ? size : rowBytes(h, kind); actual != size) {
+            check(kind == bookmarkKind && legacyBookmarkSize(h, size - actual), "invalid-database");
+            size = actual;
+            if (corrected)
+                corrected->insert(h.id, size);
+        }
         actualBytes += size;
         check(actualBytes <= limit(kind), "storage-limit");
         loaded.rowBytes.insert(h.id, size);
@@ -355,7 +401,7 @@ QVector<Highlight> readRows(Connection &c, const QString &key, int kind,
     }
     check(!q.lastError().isValid(), "invalid-database");
     check(rows.size() == expected && loaded.rowBytes.size() == rows.size()
-                  && totalBytes(loaded.rowBytes, kind) == bytes,
+                  && totalBytes(storedSizes, kind) == bytes,
           "invalid-database");
     if (kind == bookmarkKind) {
         const auto pins = readPins(c, key);
@@ -415,8 +461,36 @@ void revision(Connection &c, const QString &key, int kind, qint64 expected)
           "stale-annotations");
 }
 
+void saveCorrectedSizes(Connection &c, const QString &key, const AnnotationDatabaseState &state,
+                        const QHash<QString, int> &corrected)
+{
+    c.begin();
+    revision(c, key, bookmarkKind, state.revision);
+    QSqlQuery row(c.db);
+    check(row.prepare("UPDATE entries SET bytes=? WHERE book=? AND kind=? AND id=CAST(? AS TEXT)"),
+          "database-write");
+    for (auto it = corrected.cbegin(); it != corrected.cend(); ++it) {
+        const QVariantList values{ it.value(), key, bookmarkKind, profileBytes(it.key()) };
+        for (int i = 0; i < values.size(); ++i)
+            row.bindValue(i, values[i]);
+        execute(row);
+        check(row.numRowsAffected() == 1, "database-write");
+    }
+    QSqlQuery list(c.db);
+    check(list.prepare("UPDATE lists SET bytes=? WHERE book=? AND kind=?"), "database-write");
+    list.addBindValue(totalBytes(state.rowBytes, bookmarkKind));
+    list.addBindValue(key);
+    list.addBindValue(bookmarkKind);
+    execute(list);
+    c.commit();
+    diagnostic("bookmark-sizes-repaired", { { "rows", int(corrected.size()) } },
+               DiagnosticSeverity::Warning);
+}
+
 void prepareDetail(QSqlQuery &q)
 {
+    // Each execution reads one row. Skip Qt's result cache for every ID in an export.
+    q.setForwardOnly(true);
     // Bounds stay inside SQL so malformed payloads cannot allocate unbounded
     // QStrings before full UTF-16 and canonical byte validation below.
     check(q.prepare(
@@ -464,10 +538,33 @@ struct Source
     bool database = false;
 };
 
-Source source(Connection &c, const AnnotationBook &book, int kind)
+// A moved or copied book can be read without editing its annotations. The
+// last session remembers that path without moving the original copy's lists.
+Source lastEdition(Connection &c, const AnnotationBook &book)
+{
+    if (!book.identity.startsWith("file://"))
+        return {};
+    QSqlQuery q(c.db);
+    check(q.prepare(
+                  "SELECT CAST(book AS BLOB),observed,CAST(fingerprint AS BLOB) FROM reading_sessions "
+                  "WHERE identity=CAST(? AS TEXT) ORDER BY observed DESC,started DESC,rowid DESC LIMIT 1"),
+          "invalid-database");
+    q.addBindValue(profileBytes(book.identity));
+    check(q.exec(), "invalid-database");
+    if (q.next()) {
+        const auto key = BookmarkStore::bookKey(book.identity, q.value(2).toByteArray());
+        if (!key.isEmpty() && key == storage::profileText(q.value(0)))
+            return { key, {}, q.value(1).toLongLong(), true };
+    }
+    check(!q.lastError().isValid(), "invalid-database");
+    return {};
+}
+
+Source source(Connection &c, const AnnotationBook &book, int kind, const Source &last)
 {
     const QString own = book.root + '/' + book.key;
     const QFileInfo ownFile(own + '/' + listName(kind) + ".json");
+    check(!ownFile.isSymLink(), "invalid-metadata");
     if (ownFile.exists())
         return { book.key, own, ownFile.lastModified().toMSecsSinceEpoch(), false };
     if (!book.identity.startsWith("file://"))
@@ -475,12 +572,18 @@ Source source(Connection &c, const AnnotationBook &book, int kind)
     Source best;
     QSqlQuery q(c.db);
     q.setForwardOnly(true);
+    // An edit at a different path cannot make an old session here more recent.
     check(q.prepare(
-                  "SELECT CAST(lists.book AS BLOB),lists.updated FROM books JOIN lists ON lists.book=books.book "
-                  "WHERE books.identity=CAST(? AS TEXT) AND lists.kind=? AND lists.book<>? "
-                  "ORDER BY lists.updated DESC,lists.book LIMIT 1"),
+                  "SELECT CAST(book AS BLOB),seen FROM ("
+                  "SELECT lists.book,lists.updated AS seen FROM books JOIN lists ON lists.book=books.book "
+                  "WHERE books.identity=CAST(? AS TEXT) AND lists.kind=? "
+                  "UNION ALL SELECT book,? FROM lists WHERE book=? AND kind=?) "
+                  "WHERE book<>? ORDER BY seen DESC,book LIMIT 1"),
           "invalid-database");
     q.addBindValue(storage::profileBytes(book.identity));
+    q.addBindValue(kind);
+    q.addBindValue(last.updated);
+    q.addBindValue(last.key);
     q.addBindValue(kind);
     q.addBindValue(book.key);
     check(q.exec(), "invalid-database");
@@ -489,8 +592,8 @@ Source source(Connection &c, const AnnotationBook &book, int kind)
     check(!q.lastError().isValid(), "invalid-database");
     q.finish();
 
-    const auto folders =
-            QDir(book.root).entryList({ "file-*" }, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    const auto folders = QDir(book.root).entryList(
+            { "file-*" }, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name);
     if (folders.isEmpty())
         return best;
     QSqlQuery migrated(c.db);
@@ -500,7 +603,7 @@ Source source(Connection &c, const AnnotationBook &book, int kind)
             continue;
         const QString folder = book.root + '/' + folders[i];
         const QFileInfo file(folder + '/' + listName(kind) + ".json");
-        if (!file.exists())
+        if (file.isSymLink() || !file.exists() || QFileInfo(folder + "/book.json").isSymLink())
             continue;
         const qint64 modified = file.lastModified().toMSecsSinceEpoch();
         if (!best.key.isEmpty() && modified <= best.updated)
@@ -531,8 +634,11 @@ void metadata(const QString &folder)
         return;
     check(read.status == storage::ReadStatus::Ok, "invalid-metadata");
     check(read.object.value("version") == QJsonValue(1), "unsupported-format");
-    check(read.object.value("identity").isString() && read.object.value("title").isString()
-                  && read.object.value("fingerprint").isString(),
+    const auto identity = read.object.value("identity").toString();
+    const auto fingerprint = read.object.value("fingerprint");
+    check(!identity.isEmpty() && read.object.value("title").isString() && fingerprint.isString()
+                  && BookmarkStore::bookKey(identity, fingerprint.toString().toLatin1())
+                          == QFileInfo(folder).fileName(),
           "invalid-metadata");
 }
 
@@ -558,10 +664,17 @@ void ensureBook(Connection &c, const AnnotationBook &book, const LegacyReader &r
         return;
     }
     check(afterLock == 0, "invalid-database");
-    metadata(book.root + '/' + book.key);
+    // A linked legacy directory may belong to another profile. Do not mark
+    // either list as imported while its own source is inaccessible.
+    const auto folder = book.root + '/' + book.key;
+    check(!QFileInfo(book.root).isSymLink() && !QFileInfo(folder).isSymLink()
+                  && !QFileInfo(folder + "/book.json").isSymLink(),
+          "invalid-metadata");
+    metadata(folder);
     putBook(c, book);
+    const auto last = lastEdition(c, book);
     for (int kind : { bookmarkKind, highlightKind }) {
-        const Source selected = source(c, book, kind);
+        const Source selected = source(c, book, kind, last);
         QVector<Highlight> rows;
         AnnotationDatabaseState state;
         if (selected.database)
@@ -598,6 +711,35 @@ void ensureBook(Connection &c, const AnnotationBook &book, const LegacyReader &r
             writePins(c, book.key, rows);
     }
     c.commit();
+}
+
+QString pairingPrefix(const AnnotationBook &book, const AnnotationScope &scope)
+{
+    // These parts become a GLOB prefix. Neither can contain separators or wildcards.
+    check(!scope.provider.isEmpty() && scope.provider.size() <= 32
+                  && std::all_of(scope.provider.cbegin(), scope.provider.cend(),
+                                 [](QChar c) { return c >= 'a' && c <= 'z'; })
+                  && scope.accountDocumentHash.size() == 64
+                  && std::all_of(
+                          scope.accountDocumentHash.cbegin(), scope.accountDocumentHash.cend(),
+                          [](QChar c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }),
+          "invalid-scope");
+    return scope.provider + ":" + book.key + ":" + scope.accountDocumentHash + ":";
+}
+
+void writePairings(Connection &c, const QString &prefix, const QJsonObject &records)
+{
+    QSqlQuery q(c.db);
+    check(q.prepare(
+                  "INSERT OR REPLACE INTO profile_state(name,format,revision,payload) VALUES(?,1,0,CAST(? AS TEXT))"),
+          "database-write");
+    for (auto it = records.constBegin(); it != records.constEnd(); ++it) {
+        auto bytes = QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact);
+        check(bytes.size() <= 16384, "storage-limit");
+        q.bindValue(0, prefix + it.key());
+        q.bindValue(1, bytes);
+        execute(q);
+    }
 }
 
 void saveRows(const AnnotationBook &book, int kind, const QVector<Highlight> &rows,
@@ -640,8 +782,15 @@ void saveRows(const AnnotationBook &book, int kind, const QVector<Highlight> &ro
         for (int i = 0; i < rows.size(); ++i)
             next.ordinals.append(i);
     }
-    QVector<int> changed, moved;
-    QHash<int, Highlight> changedRows;
+
+    struct ChangedRow
+    {
+        int index;
+        Highlight row;
+    };
+
+    QVector<ChangedRow> changed;
+    QVector<int> moved;
     Connection c;
     c.open(book.root, book.database);
     c.begin();
@@ -670,8 +819,7 @@ void saveRows(const AnnotationBook &book, int kind, const QVector<Highlight> &ro
             }
             validate({ full }, kind);
             next.rowBytes.insert(h.id, rowBytes(full, kind));
-            changedRows.insert(i, full);
-            changed.append(i);
+            changed.append({ i, std::move(full) });
         }
     }
     const qint64 bytes = totalBytes(next.rowBytes, kind);
@@ -702,9 +850,9 @@ void saveRows(const AnnotationBook &book, int kind, const QVector<Highlight> &ro
         }
     QSqlQuery insert(c.db);
     prepareInsert(insert);
-    for (int i : changed)
-        insertRow(insert, book, kind, changedRows.value(i), next.ordinals[i],
-                  next.rowBytes.value(rows[i].id));
+    for (const auto &change : changed)
+        insertRow(insert, book, kind, change.row, next.ordinals[change.index],
+                  next.rowBytes.value(change.row.id));
     QSqlQuery reorder(c.db);
     check(reorder.prepare(
                   "UPDATE entries SET ordinal=? WHERE book=? AND kind=? AND id=CAST(? AS TEXT)"),
@@ -718,12 +866,52 @@ void saveRows(const AnnotationBook &book, int kind, const QVector<Highlight> &ro
     }
     if (kind == bookmarkKind)
         writePins(c, book.key, rows);
+    if (!next.pairings.rows.isEmpty()) {
+        writePairings(c, pairingPrefix(book, next.pairings.scope), next.pairings.rows);
+        next.pairings = {};
+    }
     c.commit();
     next.revision++;
     next.adoptedFrom.clear();
     *state = next;
 }
 } // namespace
+
+// Each record identifies a row present on both sides at the last successful
+// exchange. No credentials, quotations or notes go into the comparison data.
+bool AnnotationDatabase::exchangeState(const AnnotationBook &book, const AnnotationScope &scope,
+                                       QJsonObject *records, bool write)
+{
+    QString error;
+    return guarded(&error, [&] {
+        Connection c;
+        c.open(book.root, book.database);
+        c.begin();
+        const auto prefix = pairingPrefix(book, scope);
+        QSqlQuery q(c.db);
+        if (!write) {
+            check(q.prepare(
+                          "SELECT substr(name,?),format,length(CAST(payload AS BLOB)),CAST(payload AS BLOB) FROM profile_state WHERE name GLOB ?"),
+                  "invalid-database");
+            q.addBindValue(int(prefix.size() + 1));
+            q.addBindValue(prefix + "*");
+            execute(q);
+            while (q.next()) {
+                check(q.value(1).toInt() == 1 && q.value(2).toInt() <= 16384
+                              && records->size() < 8000,
+                      "invalid-database");
+                auto json = QJsonDocument::fromJson(q.value(3).toByteArray());
+                check(json.isObject(), "invalid-database");
+                records->insert(q.value(0).toString(), json.object());
+            }
+            check(!q.lastError().isValid(), "invalid-database");
+            q.finish();
+        } else {
+            writePairings(c, prefix, *records);
+        }
+        c.commit();
+    });
+}
 
 bool annotationDatabaseEnabled()
 {
@@ -802,8 +990,11 @@ bool AnnotationDatabase::loadRows(const AnnotationBook &book, int requestedKind,
         });
         AnnotationDatabaseState loaded;
         c.beginRead();
-        auto result = readRows(c, book.key, requestedKind, &loaded, compact);
+        QHash<QString, int> corrected;
+        auto result = readRows(c, book.key, requestedKind, &loaded, compact, &corrected);
         c.commit();
+        if (!corrected.isEmpty())
+            saveCorrectedSizes(c, book.key, loaded, corrected);
         *rows = std::move(result);
         *state = loaded;
     });
@@ -929,8 +1120,8 @@ bool AnnotationDatabase::load(const AnnotationBook &book, QVector<Bookmark> *row
             throw Failure{ problem };
         QVector<Bookmark> bookmarks;
         for (const auto &h : result)
-            bookmarks.append(
-                    { h.start, h.chapter, h.text, h.created, h.bookmarkName, h.bookmarkIcon });
+            bookmarks.append({ h.start, h.chapter, h.text, h.created, h.bookmarkName,
+                               h.bookmarkIcon, h.id });
         *rows = std::move(bookmarks);
         *state = loaded;
     });

@@ -307,6 +307,70 @@ void PageMap::observe(int item, int first, int last, int characters, int pages)
     refit();
 }
 
+PageMap::ObservedRange PageMap::observedRange(int item, int at, int characters) const
+{
+    const auto key = qint64(item) << 32;
+    // A resumed search can start inside a part counted by a longer layout.
+    auto it = observed_.upperBound(key | quint32(at));
+    if (it == observed_.cbegin())
+        return { at, at };
+    --it;
+    if (it.key() >> 32 != item || it->characters != characters || it->last <= at)
+        return { at, at };
+    ObservedRange range{ it->first, it->last };
+    for (++it; it != observed_.cend() && it.key() >> 32 == item && it->first == range.last
+         && it->characters == characters;
+         ++it)
+        range.last = it->last;
+    return range;
+}
+
+int PageMap::partAcross(int item, int after, int last) const
+{
+    const auto key = qint64(item) << 32;
+    for (auto it = observed_.upperBound(key | quint32(after));
+         it != observed_.cend() && it.key() >> 32 == item && it->first < last; ++it) {
+        if (it->last > last)
+            return it->first;
+    }
+    return -1;
+}
+
+void PageMap::splitParts(int item, int first, const QVector<PartStart> &starts)
+{
+    const auto key = qint64(item) << 32;
+    bool changed = false;
+    // The pages from `first` to the part at `it`.
+    int pages = 0, to = first;
+    auto it = observed_.find(key | quint32(first));
+    for (const auto &start : starts) {
+        while (it != observed_.end() && it.key() >> 32 == item && it->first == to
+               && it->last <= start.first) {
+            pages += it->pages;
+            to = it->last;
+            ++it;
+        }
+        if (it == observed_.end() || it.key() >> 32 != item || it->first != to)
+            break;
+        const int before = start.pages - pages;
+        if (start.first <= to || before < 0 || before > it->pages)
+            continue;
+        auto rest = *it;
+        it->last = rest.first = start.first;
+        it->pages = before;
+        rest.pages -= before;
+        it->ready = rest.ready = false;
+        it->fit = it->fit && it->pages > 0;
+        rest.fit = rest.fit && rest.pages > 0;
+        pages += before;
+        to = start.first;
+        it = observed_.insert(key | quint32(start.first), rest);
+        changed = true;
+    }
+    if (changed)
+        refit();
+}
+
 QMap<int, int> PageMap::completeItems() const
 {
     auto result = observedItems();
@@ -486,6 +550,11 @@ double PageMap::estimate(int index, double fraction) const
     const auto &item = items_[index];
     const auto key = qint64(index) << 32;
     auto it = observed_.lowerBound(key);
+    // A spine item without text, images or rules has no page in a layout.
+    if (it == observed_.end() || it.key() >> 32 != index) {
+        if (item.measurement.parsed && item.measurement.blocks.isEmpty())
+            return 0;
+    }
     // The observed parts count with their real pages, and only the stretches
     // between them count with the model. Where the observed parts reach the
     // result is exact: a stretch without a gap adds nothing.

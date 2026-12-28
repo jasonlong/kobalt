@@ -1,14 +1,23 @@
 #include "hosts/kobo/common/native_keyboard.h"
 #ifndef Q_MOC_RUN
 #  include "platform/api/keyboard_state.h"
+#  include "support/reading_density.h"
 #  include "hosts/kobo/common/library_session.h"
+#  include "hosts/kobo/common/home_sleep_screen.h"
+#  include "library/book_metadata.h"
+#  include "assets/font_catalog.h"
 #  include "hosts/kobo/common/reader_host_services.h"
-#  include "hosts/standalone/start_screen.h"
-#  include "hosts/standalone/canvas.h"
+#  include "hosts/shared/start_screen.h"
+#  include "hosts/shared/canvas.h"
 #  include "app/library/library_view.h"
 #endif
 #include <QPushButton>
 #include <QTemporaryDir>
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFileInfo>
+#include <QFile>
 #include <QApplication>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -111,6 +120,73 @@ extern "C" void *nh_dlhook(void *, const char *, void *)
 {
     require(false, "keyboard test attempted to install a loader hook");
     return nullptr;
+}
+
+// Exercise the real Library session and its replaceable view with no native book selected.
+void librarySleep()
+{
+    using namespace kobalt;
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary Library sleep profile");
+    storage::Paths paths;
+    paths.directory = directory.path();
+    library::Index seed;
+    require(seed.loadDatabase(directory.path()), "open Library sleep profile");
+    seed.addFolder({ directory.path(), "Books" });
+    for (int i = 0; i < 18; ++i) {
+        QFile file(directory.path() + '/' + QString::number(i) + ".epub");
+        require(file.open(QIODevice::WriteOnly), "create Library scan entry");
+        file.close();
+        // Two unchanged catalogue entries, followed by new unreadable books.
+        if (i < 2) {
+            library::Book book;
+            book.folder = directory.path();
+            book.key = file.fileName();
+            book.name = QFileInfo(file).fileName();
+            book.modified = QFileInfo(file).lastModified().toMSecsSinceEpoch();
+            book.metadata = library::metadataVersion;
+            book.opened = i + 1;
+            seed.books.insert(book.key, book);
+        }
+    }
+    require(seed.saveDatabase(directory.path()), "save Library sleep profile");
+    const auto recent = directory.path() + "/1.epub";
+    const auto previous = "file://" + directory.path() + "/0.epub";
+    nickel::LibrarySession session(paths, {}, {}, nickel::readerHostServices, directory.path());
+    auto *start = session.findChild<shell::StartScreen *>();
+    nickel::HomeSleepScreen sleep(paths, nullptr);
+    nickel::LibrarySleepSource source;
+    int selections = 0;
+    source.identity = [&] {
+        ++selections;
+        return session.lastBookIdentity();
+    };
+    sleep.setLibrarySource(source);
+    selections = 0;
+    QObject::connect(&session, &nickel::LibrarySession::booksChanged, &sleep,
+                     &nickel::HomeSleepScreen::refreshBook);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto ready = [&](const QString &identity) {
+        while ((!sleep.bookReady(identity) || start->library()->isScanning())
+               && elapsed.elapsed() < 10000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        return sleep.bookReady(identity) && !start->library()->isScanning();
+    };
+    require(ready("file://" + recent), "last opened Library book not ready for sleep");
+    std::printf("Library sleep scan: selections=%d us=%lld\n", selections,
+                static_cast<long long>(elapsed.nsecsElapsed() / 1000));
+    require(selections == 1, "new Library books caused repeated sleep selection");
+    auto *first = start->library();
+    QJsonObject preferences;
+    preferences["interface_text_size"] = 125;
+    start->applyLibraryTheme(preferences, {});
+    require(first != start->library(), "interface text size did not replace Library view");
+    start->removeBookRequested(recent);
+    require(session.lastBookIdentity() == previous, "removal left a stale Library selection");
+    require(!sleep.bookReady("file://" + recent), "text size change lost sleep notification");
+    elapsed.restart();
+    require(ready(previous), "second Library book did not load before sleep");
 }
 
 int main(int argc, char **argv)
@@ -218,15 +294,23 @@ int main(int argc, char **argv)
         require(directory.isValid(), "temporary Library profile");
         kobalt::storage::Paths paths;
         paths.directory = directory.path();
+        // A Touch opens the Library before any Nickel book has set the density.
+        qputenv("PRODUCT", "trilogy");
         kobalt::nickel::LibrarySession session(paths, {}, {}, kobalt::nickel::readerHostServices,
                                                directory.path());
-        auto *start = session.findChild<kobalt::standalone::StartScreen *>();
+        auto *start = session.findChild<kobalt::shell::StartScreen *>();
         auto *view = start->library();
         auto *query = view->findChild<QLineEdit *>("librarySearchQuery");
+        session.resize(600, 800);
         session.show();
         session.activateWindow();
         QCoreApplication::processEvents();
-        view->findChild<QPushButton *>("librarySearch")->click();
+        auto *search = view->findChild<QPushButton *>("librarySearch");
+        auto *grid = view->findChild<QPushButton *>("libraryViewGrid");
+        require(grid && grid->width() == 58 && search && search->width() == 66,
+                "Touch Library controls must use 167 ppi before the first book opens");
+        require(kobalt::readingPpi.load() == 167, "Touch book layout must use the panel density");
+        search->click();
         auto *frame = start->libraryCanvas()->findChild<KeyboardFrame *>(
                 "searchKeyboard", Qt::FindDirectChildrenOnly);
         require(frame && frame->isVisible(), "Library keyboard must be on the canvas");
@@ -245,10 +329,19 @@ int main(int argc, char **argv)
         QApplication::sendEvent(query, &release);
         QCoreApplication::processEvents();
         require(frame->isVisible(), "tapping the submitted query must reopen the keyboard");
+        // After sleep, Qt can report no focus for the field that the reader taps.
+        emit controller->commitRequested();
+        query->clearFocus();
+        QCoreApplication::processEvents();
+        require(!frame->isVisible(), "the submitted query must keep the keyboard hidden");
+        QApplication::sendEvent(query, &release);
+        QCoreApplication::processEvents();
+        require(frame->isVisible(), "tapping a query without focus must open the keyboard");
         view->findChild<QPushButton *>("librarySort")->click();
         require(!frame->isVisible() && query->text() == "book",
                 "sort must preserve the query and hide the keyboard");
     }
+    librarySleep();
     std::puts("PASS: native keyboard construction, ownership, submission, language, text box and "
               "cleanup");
 }

@@ -154,6 +154,17 @@
   },
   {
     "group": "engine",
+    "name": "MD4C",
+    "version": "0.6.0",
+    "description": "Markdown parsing and HTML generation, by Martin Mitáš.",
+    "license": "MIT",
+    "url": "https://github.com/mity/md4c",
+    "notices": [
+      "MD4C"
+    ]
+  },
+  {
+    "group": "engine",
     "name": "libjpeg-turbo",
     "version": "3.1.4.1",
     "description": "JPEG decoding. This software is based in part on the work of the Independent JPEG Group.",
@@ -296,6 +307,17 @@
     "description": "Fallback glyphs for Greek, Cyrillic, phonetic symbols and mathematics, by the Noto Project Authors.",
     "license": "SIL Open Font License 1.1",
     "url": "https://github.com/notofonts",
+    "notices": [
+      "Noto-OFL"
+    ]
+  },
+  {
+    "group": "fonts",
+    "name": "Noto Emoji",
+    "version": "3.006",
+    "description": "Fallback glyphs for emoji in one color. Copyright 2013-2026 Google LLC.",
+    "license": "SIL Open Font License 1.1",
+    "url": "https://github.com/googlefonts/noto-emoji",
     "notices": [
       "Noto-OFL"
     ]

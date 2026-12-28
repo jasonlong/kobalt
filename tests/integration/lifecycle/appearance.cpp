@@ -1,3 +1,4 @@
+#include "ui/dialogs/modal_overlay.h"
 #include "suite.h"
 #include "fixture.h"
 
@@ -135,7 +136,7 @@ void ReaderLifecycleTests::appearanceApplyOnNavigation()
         auto *slider = host.window()->findChild<QSlider *>(name);
         QVERIFY(slider);
         QCOMPARE(slider->minimum(), 0);
-        QCOMPARE(slider->maximum(), 120);
+        QCOMPARE(slider->maximum(), 315);
         QCOMPARE(slider->singleStep(), 3);
     }
     QCOMPARE(inspect()["preview_settings"].toObject()["font_pixels"], textDraft["font_pixels"]);
@@ -433,7 +434,7 @@ void ReaderLifecycleTests::overflowClosesCurrentPanel()
     QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("readingMenuSettings")));
     QTRY_VERIFY(host.window()->findChild<QWidget *>("settingsPanel")->isVisible());
     for (const auto *name : { "readingMenuPanel", "choices", "lightPanel", "chapterGraph",
-                              "bookmarkList", "search", "readingMenuControlsBottom" }) {
+                              "bookmarkList", "search", "bottomNavigation" }) {
         auto *panel = host.window()->findChild<QWidget *>(name);
         QVERIFY(panel);
         QVERIFY2(!panel->isVisible(), name);
@@ -510,13 +511,16 @@ void ReaderLifecycleTests::appearanceSettingsRetainsDraft()
 void ReaderLifecycleTests::appearanceWriteFailureRetainsDraft_data()
 {
     QTest::addColumn<bool>("exit");
-    QTest::newRow("navigation-retry") << false;
-    QTest::newRow("exit-retry") << true;
+    QTest::addColumn<bool>("discard");
+    QTest::newRow("sleep-retry") << false << false;
+    QTest::newRow("exit-retry") << true << false;
+    QTest::newRow("exit-discard") << true << true;
 }
 
 void ReaderLifecycleTests::appearanceWriteFailureRetainsDraft()
 {
     QFETCH(bool, exit);
+    QFETCH(bool, discard);
     ReaderFixture host(testPaths(), testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     QSignalSpy opened(&host, &ReaderFixture::opened);
@@ -527,7 +531,6 @@ void ReaderLifecycleTests::appearanceWriteFailureRetainsDraft()
     canvas.show();
     QVERIFY(QTest::qWaitForWindowExposed(&canvas));
     QTRY_VERIFY(!host.session()->busy());
-    const auto original = host.session()->state();
     QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
     auto *layout = host.window()->findChild<QPushButton *>("navigationLayout");
     QVERIFY(layout);
@@ -545,7 +548,8 @@ void ReaderLifecycleTests::appearanceWriteFailureRetainsDraft()
     auto *landscape = host.window()->findChild<QPushButton *>("orientation2");
     QVERIFY(portrait);
     QVERIFY(landscape);
-    QVERIFY(click(canvas, landscape->isChecked() ? portrait : landscape));
+    const int orientation = landscape->isChecked() ? 1 : 2;
+    QVERIFY(click(canvas, orientation == 1 ? portrait : landscape));
     QTRY_VERIFY(!inspectReader(host)["preview_busy"].toBool());
     QTRY_VERIFY(host.window()->readyForPresentation());
     const QString path = testPaths().preferences();
@@ -582,39 +586,56 @@ void ReaderLifecycleTests::appearanceWriteFailureRetainsDraft()
 
     auto *search = host.window()->findChild<QPushButton *>("readingMenuSearchOpen");
     QVERIFY(search);
-    // Leaving Layout waits for the settings write, which fails here.
+    // Leaving Layout applies the draft before reporting the failed write.
     QVERIFY(click(canvas, search));
-    auto *error = host.window()->findChild<QLabel *>("previewLabel");
-    QVERIFY(error);
-    QTRY_VERIFY(error->isVisible() && !error->text().isEmpty());
-    QVERIFY(inspectReader(host)["preview_ready"].toBool());
-    QCOMPARE(inspectReader(host)["preview_settings"].toObject(), draft);
-    QCOMPARE(host.session()->state()["margin_pixels"], original["margin_pixels"]);
-    QVERIFY(!panelVisible(host.window(), "search"));
-    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsWriteErrorConfirm")));
+    QTRY_VERIFY(panelVisible(host.window(), "search") && !host.session()->busy());
+    QCOMPARE(host.session()->state()["margin_pixels"], draft["margin_pixels"]);
+    auto confirm = [&] {
+        return host.window()->findChild<QPushButton *>("settingsWriteErrorConfirm");
+    };
+    QTRY_VERIFY(confirm() && confirm()->isVisible());
+    QVERIFY(click(canvas, confirm()));
     QTRY_VERIFY(!host.window()->findChild<QWidget *>("settingsWriteError"));
     if (exit) {
         host.window()->close();
-        QVERIFY(!host.idle());
-        QVERIFY(host.window()->isEnabled());
-        QVERIFY(inspectReader(host)["preview_ready"].toBool());
-        auto *confirm = host.window()->findChild<QPushButton *>("settingsWriteErrorConfirm");
-        QTRY_VERIFY((confirm = host.window()->findChild<QPushButton *>("settingsWriteErrorConfirm"))
-                    && confirm->isVisible());
-        QVERIFY(click(canvas, confirm));
-        QTRY_VERIFY(!host.window()->findChild<QWidget *>("settingsWriteError"));
-    }
-    QVERIFY(QDir(path).removeRecursively());
-    if (exit) {
-        QVERIFY(click(canvas, layout));
+        QTRY_VERIFY(host.window() && host.window()->findChild<QPushButton *>("closeSaveRetry"));
+        QVERIFY(!confirm());
+        QVERIFY(!host.window()->findChild<QPushButton *>("closeSaveQuit"));
+        if (discard) {
+            const auto identity = host.book()->identity();
+            const auto position = host.session()->state().value("position");
+            // A newer profile blocks preference edits but allows the book checkpoint.
+            QVERIFY(QDir(path).removeRecursively());
+            QVERIFY(savedFile.open(QIODevice::WriteOnly));
+            QCOMPARE(savedFile.write("{\"schema\":2}"), qint64(12));
+            savedFile.close();
+            // The first close may already have saved this position.
+            QTRY_VERIFY(!host.window()->pendingStorageSave());
+            auto prior = storage::readBookState(testPaths(), identity).object;
+            prior["position"] = "previous";
+            QVERIFY(storage::writeBookState(testPaths(), identity, prior));
+            QVERIFY(storage::readBookState(testPaths(), identity).object.value("position")
+                    != position);
+            host.window()->findChild<QPushButton *>("closeSaveRetry")->click();
+            QTRY_VERIFY(host.window()->findChild<QPushButton *>("closeSaveQuit"));
+            host.window()->findChild<QPushButton *>("closeSaveQuit")->click();
+            QTRY_VERIFY_WITH_TIMEOUT(host.idle(), 10000);
+            QCOMPARE(storage::readBookState(testPaths(), identity).object.value("position"),
+                     position);
+            return;
+        }
+        QVERIFY(QDir(path).removeRecursively());
+        host.window()->findChild<QPushButton *>("closeSaveRetry")->click();
         QTRY_VERIFY_WITH_TIMEOUT(host.idle(), 10000);
         host.open(fixture(), nativeSize);
         QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 30000);
     } else {
-        QVERIFY(click(canvas, search));
-        QTRY_VERIFY_WITH_TIMEOUT(panelVisible(host.window(), "search") && !host.session()->busy(),
-                                 10000);
+        QVERIFY(QDir(path).removeRecursively());
+        host.window()->sleepReader();
+        QTRY_VERIFY(!host.window()->pendingStorageSave());
+        host.window()->wakeReader();
     }
+    QTRY_COMPARE(storage::readJson(path).value("orientation").toInt(), orientation);
     QCOMPARE(host.session()->state()["margin_pixels"], draft["margin_pixels"]);
 }
 
@@ -763,6 +784,60 @@ void ReaderLifecycleTests::appearanceApplyFailureCanExit()
     QTRY_VERIFY_WITH_TIMEOUT(host.idle(), 10000);
 }
 
+// A failed resource read must allow another page turn and closing Settings.
+void ReaderLifecycleTests::appearanceResourceFailureKeepsPageTurnsAndSettings()
+{
+    const auto path = fixture();
+    std::weak_ptr<ResourceCache> resources;
+    ReaderFixture host(testPaths(), testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    host.resources = [&](std::shared_ptr<SourceLease> lease) {
+        return [&, factory = localResourceFactory(path, lease)](
+                       QMap<QString, qint64> sizes, const QString &font,
+                       std::shared_ptr<std::atomic_bool> rejected) {
+            sizes.insert("missing.png", 1024);
+            auto cache = factory(sizes, font, rejected);
+            resources = cache;
+            return cache;
+        };
+    };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(path, nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    // Fail an actual ZIP read after opening. The document still has usable pages.
+    bool failed = false;
+    qt::invoke(
+            engineWorker(),
+            [&] {
+                if (auto cache = resources.lock()) {
+                    cache->readBounded("missing.png", ResourceCache::budgetBytes);
+                    failed = cache->failure() == ResourceCache::Failure::Transfer;
+                }
+            },
+            Qt::BlockingQueuedConnection);
+    QVERIFY(failed);
+    for (int direction : { 1, 1, -1 }) {
+        const auto previous = host.session()->image().cacheKey();
+        QVERIFY(host.session()->turn(direction));
+        QTRY_VERIFY(!host.session()->busy());
+        QVERIFY(host.session()->image().cacheKey() != previous);
+        QCOMPARE(host.session()->turnDirection(), direction);
+        QVERIFY(host.session()->error().isEmpty());
+        QVERIFY(!host.session()->notice().isEmpty());
+    }
+    QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
+    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("readingMenuSettings")));
+    QPointer<QPushButton> close = host.window()->findChild<QPushButton *>("settingsClose");
+    QVERIFY(close && close->isVisible());
+    QVERIFY(click(canvas, close));
+    QTRY_VERIFY(!close || !close->isVisible());
+}
+
 void ReaderLifecycleTests::appearanceCloseDuringPreview_data()
 {
     QTest::addColumn<bool>("edit");
@@ -801,7 +876,7 @@ void ReaderLifecycleTests::appearanceCloseDuringPreview()
         QTRY_VERIFY(larger->isEnabled());
         larger->click();
         if (!shutdown)
-            expectedPixels = halfPointPixels(size->value());
+            expectedPixels = quarterPointPixels(size->value());
     } else
         text->click();
     if (edit)
@@ -908,13 +983,13 @@ void ReaderLifecycleTests::appearanceDragsDuringPreview()
     watch();
     QCOMPARE(weight->value(), thickness + 1);
     // Text size snaps to stops, so keep the value the finger lands on.
-    const int halfPoints = size->value();
+    const int points = size->value();
     // An earlier row may have saved a large size for this book.
-    const bool smaller = halfPoints > (size->minimum() + size->maximum()) / 2;
+    const bool smaller = points > (size->minimum() + size->maximum()) / 2;
     dragAcross(canvas, size, smaller ? .8 : .3, smaller ? .2 : .8, watch);
     watch();
     const int landed = size->value();
-    QVERIFY(landed != halfPoints);
+    QVERIFY(landed != points);
     QVERIFY2(disabled.isEmpty(), qPrintable(disabled.join(',')));
     // The latest values stay on the controls while the preview renders.
     QCoreApplication::processEvents();
@@ -940,7 +1015,7 @@ void ReaderLifecycleTests::appearanceDragsDuringPreview()
                                      && !inspectReader(host)["appearance_panel_open"].toBool(),
                              15000);
     QCOMPARE(host.session()->state()["weight_steps"].toInt(), thickness + 1);
-    QCOMPARE(host.session()->state()["font_pixels"].toInt(), kobalt::halfPointPixels(landed));
+    QCOMPARE(host.session()->state()["font_pixels"].toInt(), kobalt::quarterPointPixels(landed));
     QVERIFY(host.session()->state()["font_pixels"] != original["font_pixels"]);
 }
 
@@ -1090,8 +1165,7 @@ void ReaderLifecycleTests::appearanceRetryCooldown()
     QVERIFY(QDir().rmdir(preferences));
     QVERIFY(QFile::rename(backup, preferences));
     // Background progress must not bypass the appearance retry policy.
-    QJsonObject snapshot;
-    QVERIFY(host.book()->checkpoint(&snapshot, true));
+    QCOMPARE(host.book()->queueCheckpoint().value("top_margin_pixels"), expectedMargin);
     QTRY_VERIFY(!host.book()->savesPending());
     for (int i = 0; i < 6; ++i)
         turn(i % 2 ? -1 : 1);

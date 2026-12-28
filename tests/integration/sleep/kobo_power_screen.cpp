@@ -4,7 +4,7 @@
 #include "hosts/kobo/common/reader_environment.h"
 #include "support/font_fixtures.h"
 #include "hosts/kobo/common/window_presentation.h"
-#include "app/reader/views/sleep_screen.h"
+#include "app/reader/sleep/sleep_screen.h"
 #include "render/image_damage.h"
 #include "render/sleep_paint.h"
 #include "ui/style/fonts.h"
@@ -27,6 +27,7 @@
 #include <QScreen>
 #include <QScopeGuard>
 #include <QSemaphore>
+#include <QThread>
 #include <atomic>
 #include <array>
 #include <algorithm>
@@ -92,6 +93,13 @@ class MainWindowView : public QWidget
     Q_OBJECT
 };
 
+class ReadingView : public QWidget
+{
+    Q_OBJECT
+public:
+    using QWidget::QWidget;
+};
+
 class AbstractPowerView : public QWidget
 {
     Q_OBJECT
@@ -155,7 +163,126 @@ protected:
 class PowerScreenTests : public QObject
 {
     Q_OBJECT
+
+    static void turn(Qt::ScreenOrientation orientation)
+    {
+        QWindowSystemInterface::handleScreenOrientationChange(QGuiApplication::primaryScreen(),
+                                                              orientation);
+        QWindowSystemInterface::flushWindowSystemEvents();
+    }
+
 private slots:
+
+    void batteryFollowsNickelViews()
+    {
+        using State = kobalt::nickel::BatteryTracker::State;
+        MainWindowView window;
+        QWidget home(&window);
+        home.setObjectName("HomePageView");
+        window.show();
+        QTemporaryDir directory;
+        kobalt::nickel::HomeSleepScreen screen({ directory.path() }, nullptr);
+        int changes = 0;
+        screen.observeActivity([&] { ++changes; });
+        QVERIFY(screen.activity() == State::Home);
+        ReadingView reader(&window);
+        reader.show();
+        QVERIFY(screen.activity() == State::BuiltIn);
+        home.hide();
+        QWidget controls(&reader);
+        controls.show();
+        QCOMPARE(changes, 1);
+        reader.hide();
+        QVERIFY(screen.activity() == State::Other);
+        QWidget store(&window);
+        store.setObjectName("WebStoreView");
+        store.show();
+        QVERIFY(screen.activity() == State::Store);
+        store.hide();
+        home.show();
+        QVERIFY(screen.activity() == State::Home);
+        QCOMPARE(changes, 5);
+    }
+
+    // Home gets the saved mode before a book opens. A stale USB result
+    // must not change the mode after a newer profile has arrived.
+    void systemGrayscaleFollowsCurrentProfile()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVERIFY(!kobalt::test::copyOpeningFontFixture(QStringLiteral(KOBALT_TEST_ASSET_ROOT),
+                                                      root.path())
+                         .isEmpty());
+        QList<bool> changes;
+        kobalt::nickel::ReaderEnvironment environment(root.path());
+        environment.paths.directory = root.path();
+        environment.setSystemGrayscale = [&](bool on) {
+            QCOMPARE(QThread::currentThread(), qApp->thread());
+            changes.append(on);
+        };
+        const auto settings = environment.paths.preferences();
+        QVERIFY(kobalt::storage::writeJson(settings,
+                                           { { "schema", 1 },
+                                             { "system_grayscale", true },
+                                             { "system_grayscale_confirmed", true } }));
+        environment.verifyAssets(this, "boot");
+        QTRY_COMPARE(changes, QList<bool>{ true });
+        QVERIFY(environment.grayscaleConfirmed);
+        environment.verifyAssets(this, "usb");
+        QSemaphore done;
+        kobalt::qt::invoke(kobalt::engineWorker(), [&] { done.release(); }, Qt::QueuedConnection);
+        done.acquire();
+        QVERIFY(kobalt::storage::writeJson(settings,
+                                           { { "schema", 1 }, { "system_grayscale", "true" } }));
+        environment.verifyAssets(this, "usb");
+        QTRY_COMPARE(changes, QList<bool>({ true, false }));
+        QVERIFY(!environment.grayscaleConfirmed);
+    }
+
+    void manageKobaltSavesOnlyGrayscale()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVERIFY(!kobalt::test::copyOpeningFontFixture(QStringLiteral(KOBALT_TEST_ASSET_ROOT),
+                                                      root.path())
+                         .isEmpty());
+        std::atomic<quint64> permit{ 1 };
+        QList<bool> changes, results;
+        kobalt::nickel::ReaderEnvironment environment(root.path());
+        environment.paths.directory = root.path();
+        const auto settings = environment.paths.preferences();
+        QVERIFY(kobalt::storage::writeJson(settings, { { "schema", 1 }, { "dark_mode", true } }));
+        environment.setSystemGrayscale = [&](bool on) {
+            QCOMPARE(QThread::currentThread(), qApp->thread());
+            changes.append(on);
+        };
+        environment.verifyAssets(this, "boot", {}, [&] { return permit.load(); });
+        QTRY_COMPARE(changes, QList<bool>{ false });
+        const auto done = [&](bool ok) {
+            QCOMPARE(QThread::currentThread(), qApp->thread());
+            results.append(ok);
+        };
+        environment.saveSystemGrayscale(true, done);
+        QTRY_COMPARE(results, QList<bool>{ true });
+        QCOMPARE(changes, QList<bool>({ false, true }));
+        const auto saved = kobalt::storage::readPreferencesOnly(settings).object;
+        QVERIFY(saved.value("system_grayscale").toBool());
+        QVERIFY(saved.value("system_grayscale_confirmed").toBool());
+        QVERIFY(environment.grayscaleConfirmed);
+        QVERIFY(saved.value("dark_mode").toBool());
+
+        QVERIFY(kobalt::storage::writeJson(settings, { { "schema", 99 } }));
+        environment.saveSystemGrayscale(false, done);
+        QTRY_COMPARE(results, QList<bool>({ true, false }));
+        QCOMPARE(kobalt::storage::readJson(settings).value("schema").toInt(), 99);
+        QCOMPARE(changes.size(), 2);
+
+        QVERIFY(kobalt::storage::writeJson(settings, saved));
+        environment.saveSystemGrayscale(false, done);
+        permit.store(0);
+        QTRY_COMPARE(results, QList<bool>({ true, false, false }));
+        QCOMPARE(changes.size(), 2);
+    }
 
     void openingFontsDeliverOnlyToCurrentRequest()
     {
@@ -477,10 +604,6 @@ private slots:
         const auto resetDevice = qScopeGuard([device] { device->claraColour = false; });
         auto *screen = QGuiApplication::primaryScreen();
         const auto original = screen->orientation();
-        const auto turn = [screen](Qt::ScreenOrientation orientation) {
-            QWindowSystemInterface::handleScreenOrientationChange(screen, orientation);
-            QWindowSystemInterface::flushWindowSystemEvents();
-        };
         const auto restore = qScopeGuard([&] { turn(original); });
         turn(Qt::ScreenOrientation(reading));
         QCOMPARE(screen->orientation(), Qt::ScreenOrientation(reading));
@@ -604,8 +727,26 @@ private slots:
                     owner.clear();
                 }
             }
-            // A verified private snapshot retains anonymous statistics after restart.
+            // Revocation forgets the snapshot. Nickel can still select this
+            // private book while its failed local save waits for Retry.
             QJsonObject preferences;
+            sleep::setDesign(preferences, sleep::Design::Stock);
+            QVERIFY(storage::writePreferences(paths.preferences(), preferences));
+            owner.refreshBook();
+            QTRY_VERIFY(owner.bookReady("private"));
+            owner.forget();
+            owner.pauseBookUpdates(true);
+            QVERIFY(owner.prepareHomeScreen(false, "private"));
+            owner.present();
+            auto *hidden = power.findChild<QWidget *>("sleepFrame");
+            QVERIFY(hidden);
+            const auto neutral = sleep::privateSnapshot(window.size(), preferences);
+            QCOMPARE(hidden->grab().toImage().convertToFormat(QImage::Format_RGB32),
+                     reader::sleepDesignImage(neutral.image, neutral, 67,
+                                              reader::SleepStatus::Charging));
+            owner.clear();
+            owner.pauseBookUpdates(false);
+            // A verified private snapshot retains anonymous statistics after restart.
             sleep::setDesign(preferences, sleep::Design::Ring);
             QVERIFY(storage::writePreferences(paths.preferences(), preferences));
             sleep::Snapshot progress;
@@ -873,6 +1014,80 @@ private slots:
         QVERIFY(!owner.prepareHomeScreen());
     }
 
+    void homeSleepKeepsPortraitDirection_data()
+    {
+        QTest::addColumn<bool>("privateBook");
+        QTest::newRow("book") << false;
+        QTest::newRow("private-book") << true;
+    }
+
+    // Nickel can turn its power view upright between sleep and power-off.
+    void homeSleepKeepsPortraitDirection()
+    {
+        using namespace kobalt;
+        QFETCH(bool, privateBook);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const storage::Paths paths{ directory.path() };
+        QVERIFY(storage::writeBookState(
+                paths, "book",
+                { { "book", "book" }, { "hide_book_on_sleep_screen", privateBook } }));
+        QJsonObject preferences;
+        sleep::setDesign(preferences, sleep::Design::Seal);
+        QVERIFY(storage::writePreferences(paths.preferences(), preferences));
+        nickel::selectedPowerBook = { { "ContentID", "book" }, { "ReadStatus", 1 } };
+        nickel::HomeSleepScreen owner(paths, nullptr);
+        owner.refreshBook();
+        QTRY_VERIFY(owner.bookReady("book"));
+
+        auto *screen = QGuiApplication::primaryScreen();
+        const auto original = screen->orientation();
+        const auto restore = qScopeGuard([&] { turn(original); });
+        MainWindowView window;
+        window.resize(screen->size());
+        AbstractPowerView power(&window);
+        power.setGeometry(window.rect());
+        window.show();
+        power.show();
+        const auto present = [&] {
+            owner.present();
+            auto *frame = power.findChild<QWidget *>("sleepFrame");
+            return frame ? frame->grab().toImage() : QImage();
+        };
+        const auto capture = [&](bool off) {
+            return owner.prepareHomeScreen(off) ? present() : QImage();
+        };
+        turn(Qt::PortraitOrientation);
+        const auto asleep = capture(false);
+        const auto off = capture(true);
+        QVERIFY(!asleep.isNull() && !off.isNull());
+        owner.clear();
+
+        turn(Qt::InvertedPortraitOrientation);
+        QCOMPARE(screen->orientation(), Qt::InvertedPortraitOrientation);
+        QCOMPARE(capture(false), asleep);
+        turn(Qt::PortraitOrientation);
+        const auto inverted = QTransform().rotate(180);
+        owner.clearFrame(); // Cancelled wake.
+        QCOMPARE(capture(false), asleep.transformed(inverted));
+        QCOMPARE(capture(true), off.transformed(inverted));
+        owner.clear();
+        QCOMPARE(capture(false), asleep);
+        owner.clear();
+        turn(Qt::InvertedPortraitOrientation);
+        QCOMPARE(capture(true), off);
+        for (auto orientation : { Qt::InvertedPortraitOrientation, Qt::LandscapeOrientation,
+                                  Qt::InvertedLandscapeOrientation }) {
+            owner.clear();
+            turn(orientation);
+            QVERIFY(owner.prepareHomeScreen());
+            turn(Qt::PortraitOrientation);
+            QCOMPARE(present(),
+                     orientation == Qt::InvertedPortraitOrientation ? asleep.transformed(inverted)
+                                                                    : asleep);
+        }
+    }
+
     void browserBookAndNickelPowerBook()
     {
         using namespace kobalt;
@@ -907,6 +1122,50 @@ private slots:
         owner.setLibrarySource(library);
         owner.setPrivacy("replacement", true);
         QVERIFY(owner.prepareHomeScreen(true));
+    }
+
+    void librarySleepSelection()
+    {
+        using namespace kobalt;
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const storage::Paths paths{ directory.path() };
+        QJsonObject preferences;
+        sleep::setDesign(preferences, sleep::Design::Stock);
+        QVERIFY(storage::writePreferences(paths.preferences(), preferences));
+        QVERIFY(storage::writeBookState(paths, "public", { { "book", "public" } }));
+        QVERIFY(storage::writeBookState(
+                paths, "private",
+                { { "book", "private" }, { "hide_book_on_sleep_screen", true } }));
+        nickel::selectedPowerBook = { { "ContentID", "native" } };
+        QString current = "private";
+        nickel::HomeSleepScreen owner(paths, nullptr);
+        nickel::LibrarySleepSource library;
+        library.identity = [&] { return current; };
+        owner.setLibrarySource(library);
+        QTRY_VERIFY(owner.bookReady("private") && owner.bookReady("native"));
+        QVERIFY(owner.prepareHomeScreen());
+        current = "public";
+        owner.refreshBook();
+        // Sleep before the queued read is delivered must use the private fallback.
+        QVERIFY(!owner.bookReady("public"));
+        QVERIFY(owner.prepareHomeScreen());
+        QTRY_VERIFY(owner.bookReady("public"));
+        QVERIFY(!owner.prepareHomeScreen());
+        owner.setPrivacy(current, true);
+        QVERIFY(owner.prepareHomeScreen());
+        owner.releaseBooks();
+        QVERIFY(!owner.bookReady(current));
+        owner.restoreBooks();
+        QTRY_VERIFY(owner.bookReady(current));
+        QVERIFY(!owner.prepareHomeScreen());
+        owner.pauseBookUpdates(true);
+        current = "private";
+        owner.refreshBook();
+        QVERIFY(!owner.bookReady(current));
+        owner.pauseBookUpdates(false);
+        QTRY_VERIFY(owner.bookReady(current));
+        QVERIFY(owner.prepareHomeScreen());
     }
 
     void homeSleepWhileProfileWriterIsBusy()
@@ -960,9 +1219,8 @@ private slots:
         QTest::newRow("ambiguous-last-book") << false << true;
     }
 
-    // In Standalone Mode the Library's last book takes the place of Nickel's
-    // last-read book, with the Library's details, also for a book Nickel
-    // does not know.
+    // While Kobalt Library is open, its last book takes the place of
+    // Nickel's last-read book, even for a book outside My Books.
     void homeScreenFollowsLibraryBook()
     {
         using namespace kobalt;
@@ -1486,12 +1744,8 @@ private slots:
         QFETCH(bool, landscape);
         auto *display = QGuiApplication::primaryScreen();
         const auto original = display->orientation();
-        const auto orient = [display](Qt::ScreenOrientation value) {
-            QWindowSystemInterface::handleScreenOrientationChange(display, value);
-            QWindowSystemInterface::flushWindowSystemEvents();
-        };
-        const auto restore = qScopeGuard([&] { orient(original); });
-        orient(landscape ? Qt::LandscapeOrientation : Qt::PortraitOrientation);
+        const auto restore = qScopeGuard([&] { turn(original); });
+        turn(landscape ? Qt::LandscapeOrientation : Qt::PortraitOrientation);
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         MainWindowView window;
@@ -1526,10 +1780,6 @@ private slots:
         using namespace kobalt;
         auto *screen = QGuiApplication::primaryScreen();
         const auto original = screen->orientation();
-        const auto turn = [screen](Qt::ScreenOrientation orientation) {
-            QWindowSystemInterface::handleScreenOrientationChange(screen, orientation);
-            QWindowSystemInterface::flushWindowSystemEvents();
-        };
         const auto restore = qScopeGuard([&] { turn(original); });
         turn(Qt::PortraitOrientation);
         MainWindowView window;

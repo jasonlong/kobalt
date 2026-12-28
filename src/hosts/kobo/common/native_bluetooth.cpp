@@ -1,9 +1,8 @@
-#include "hosts/kobo/common/native_ui.h"
-#include "hosts/kobo/common/native_wifi_power.h"
+#include "native_bluetooth_dbus.h"
+#include "native_ui.h"
 #include "platform/api/reader_host_services.h"
 #include "support/diagnostics.h"
 #include <QDBusArgument>
-#include <QDBusError>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
@@ -15,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <dlfcn.h>
 #include <utility>
@@ -100,10 +100,10 @@ public:
         const auto manager = reinterpret_cast<QObject *(*)()>(
                 dlsym(RTLD_DEFAULT, "_ZN16BluetoothManager14sharedInstanceEv"));
         if (manager) {
-            if (auto *object = manager())
-                connect(object, SIGNAL(adapterPowered(bool)), this, SLOT(powered(bool)));
+            auto *object = manager();
+            if (object && connect(object, SIGNAL(adapterPowered(bool)), this, SLOT(powered(bool))))
+                adapter = object;
         }
-        auto bus = QDBusConnection::systemBus();
         // An empty path matches every object of the service.
         bus.connect(serviceName, QString(), QStringLiteral("org.freedesktop.DBus.Properties"),
                     QStringLiteral("PropertiesChanged"), this,
@@ -120,11 +120,25 @@ public:
                     devices.clear();
                     // A device query from the old owner must not refill the list.
                     ++deviceGeneration;
-                    powered(false);
+                    setPower(false, owner.isEmpty());
                     if (!owner.isEmpty())
                         query();
                 });
         query();
+    }
+
+    // Discard any reply from before the wake or adapter change.
+    void refresh()
+    {
+        setPower(false, false);
+        query();
+    }
+
+    BluetoothPower power() const
+    {
+        if (!powerKnown || (!changed && (!adapter || !bus.isConnected())))
+            return BluetoothPower::Unknown;
+        return enabled ? BluetoothPower::On : BluetoothPower::Off;
     }
 
     void activity(QKeyEvent *event)
@@ -159,9 +173,18 @@ public:
 
 private slots:
 
-    void powered(bool value)
+    void powered(bool value) { setPower(value, true); }
+
+private:
+    void setPower(bool value, bool known)
     {
+        powerKnown = known;
         ++generation;
+        if (!changed) {
+            enabled = value;
+            diagnostic("bluetooth-power", { { "power", int(power()) } }, false);
+            return;
+        }
         if (enabled == value)
             return;
         enabled = value;
@@ -174,10 +197,24 @@ private slots:
         report();
     }
 
+private slots:
+
     void propertiesChanged(const QDBusMessage &message)
     {
         const auto arguments = message.arguments();
-        if (arguments.size() < 2 || arguments.at(0).toString() != deviceInterface())
+        if (arguments.size() < 2)
+            return;
+        if (message.path() == QStringLiteral("/org/bluez/hci0")
+            && arguments.at(0).toString() == QStringLiteral("org.bluez.Adapter1")) {
+            const auto key = QStringLiteral("Powered");
+            const auto value = qdbus_cast<QVariantMap>(arguments.at(1)).value(key);
+            if (value.userType() == QMetaType::Bool)
+                powered(value.toBool());
+            else if (value.isValid() || qdbus_cast<QStringList>(arguments.value(2)).contains(key))
+                refresh();
+            return;
+        }
+        if (!changed || arguments.at(0).toString() != deviceInterface())
             return;
         const auto properties = qdbus_cast<QVariantMap>(arguments.at(1));
         if (!properties.contains(QStringLiteral("Connected")))
@@ -192,7 +229,10 @@ private slots:
         if (arguments.size() < 2)
             return;
         const auto added = interfaces(dbusArgument(arguments.at(1)));
-        if (!added.contains(deviceInterface()))
+        if (qdbus_cast<QDBusObjectPath>(arguments.at(0)).path() == QStringLiteral("/org/bluez/hci0")
+            && added.contains(QStringLiteral("org.bluez.Adapter1")))
+            refresh();
+        if (!changed || !added.contains(deviceInterface()))
             return;
         ++deviceGeneration;
         setConnected(qdbus_cast<QDBusObjectPath>(arguments.at(0)).path(),
@@ -202,8 +242,13 @@ private slots:
     void interfacesRemoved(const QDBusMessage &message)
     {
         const auto arguments = message.arguments();
-        if (arguments.size() < 2
-            || !qdbus_cast<QStringList>(arguments.at(1)).contains(deviceInterface()))
+        if (arguments.size() < 2)
+            return;
+        const auto removed = qdbus_cast<QStringList>(arguments.at(1));
+        if (qdbus_cast<QDBusObjectPath>(arguments.at(0)).path() == QStringLiteral("/org/bluez/hci0")
+            && removed.contains(QStringLiteral("org.bluez.Adapter1")))
+            refresh();
+        if (!changed || !removed.contains(deviceInterface()))
             return;
         ++deviceGeneration;
         setConnected(qdbus_cast<QDBusObjectPath>(arguments.at(0)).path(), false);
@@ -215,12 +260,8 @@ private:
         const auto requestGeneration = generation;
         // QDBusInterface introspection and QObject::property both wait for
         // replies. Send the firmware's adapter query without either wrapper.
-        auto request = QDBusMessage::createMethodCall(
-                serviceName, QStringLiteral("/org/bluez/hci0"),
-                QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
-        request << QStringLiteral("org.bluez.Adapter1") << QStringLiteral("Powered");
-        auto *pending = new QDBusPendingCallWatcher(
-                QDBusConnection::systemBus().asyncCall(request, 1500), this);
+        const auto request = bluetoothPowerRequest(serviceName);
+        auto *pending = new QDBusPendingCallWatcher(bus.asyncCall(request, 1500), this);
         connect(pending, &QDBusPendingCallWatcher::finished, this,
                 [this, requestGeneration](QDBusPendingCallWatcher *call) {
                     const QDBusPendingReply<QDBusVariant> reply = *call;
@@ -228,7 +269,8 @@ private:
                     // A live notification is newer than this initial snapshot.
                     if (requestGeneration != generation)
                         return;
-                    powered(!reply.isError() && reply.value().variant().toBool());
+                    const auto power = adapterPower(reply);
+                    setPower(power == BluetoothPower::On, power != BluetoothPower::Unknown);
                 });
     }
 
@@ -237,12 +279,8 @@ private:
     void queryDevices()
     {
         const auto requestGeneration = deviceGeneration;
-        auto request =
-                QDBusMessage::createMethodCall(serviceName, QStringLiteral("/"),
-                                               QStringLiteral("org.freedesktop.DBus.ObjectManager"),
-                                               QStringLiteral("GetManagedObjects"));
-        auto *pending = new QDBusPendingCallWatcher(
-                QDBusConnection::systemBus().asyncCall(request, 1500), this);
+        const auto request = bluetoothDevicesRequest(serviceName);
+        auto *pending = new QDBusPendingCallWatcher(bus.asyncCall(request, 1500), this);
         connect(pending, &QDBusPendingCallWatcher::finished, this,
                 [this, requestGeneration](QDBusPendingCallWatcher *call) {
                     const QDBusMessage reply = call->reply();
@@ -284,12 +322,32 @@ private:
     std::function<void(BluetoothStatus)> changed;
     const QString serviceName;
     quint64 generation = 0, deviceGeneration = 0;
-    bool enabled = false, reported = false;
+    QDBusConnection bus = QDBusConnection::systemBus();
+    QPointer<QObject> adapter;
+    bool enabled = false, reported = false, powerKnown = false;
     QSet<QString> devices;
     BluetoothStatus last;
     QElapsedTimer lastHeartbeat;
 };
 } // namespace
+
+void refreshNativeBluetoothPower(QObject *context)
+{
+    if (auto *observer =
+                context->findChild<BluetoothObserver *>(QString(), Qt::FindDirectChildrenOnly))
+        observer->refresh();
+    else
+        new BluetoothObserver(context, {});
+}
+
+BluetoothPower observedBluetoothPower(QObject *context)
+{
+    if (context) {
+        if (auto *observer = context->findChild<BluetoothObserver *>())
+            return observer->power();
+    }
+    return BluetoothPower::Unknown;
+}
 
 void observeNativeBluetooth(QObject *context, std::function<void(BluetoothStatus)> changed)
 {
@@ -302,30 +360,15 @@ void queryNativeBluetoothPower(QObject *context, std::function<void(BluetoothPow
         answer(BluetoothPower::Unknown);
         return;
     }
-    auto request = QDBusMessage::createMethodCall(
-            bluetoothServiceName(), QStringLiteral("/org/bluez/hci0"),
-            QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
-    request << QStringLiteral("org.bluez.Adapter1") << QStringLiteral("Powered");
-    // An opened book and the power saver at sleep wait for this answer, so
-    // keep the timeout short.
+    const auto request = bluetoothPowerRequest(bluetoothServiceName());
+    // The power saver at sleep waits for this answer, so keep the timeout short.
     auto *pending = new QDBusPendingCallWatcher(
             QDBusConnection::systemBus().asyncCall(request, 500), context);
     QObject::connect(pending, &QDBusPendingCallWatcher::finished, context,
                      [answer](QDBusPendingCallWatcher *call) {
                          const QDBusPendingReply<QDBusVariant> reply = *call;
                          call->deleteLater();
-                         if (!reply.isError()) {
-                             answer(reply.value().variant().toBool() ? BluetoothPower::On
-                                                                     : BluetoothPower::Off);
-                             return;
-                         }
-                         // A stopped stack or a missing adapter cannot be powered.
-                         // A timeout or another error leaves the state unknown.
-                         const auto type = reply.error().type();
-                         answer(type == QDBusError::ServiceUnknown
-                                                || type == QDBusError::UnknownObject
-                                        ? BluetoothPower::Off
-                                        : BluetoothPower::Unknown);
+                         answer(adapterPower(reply));
                      });
 }
 
@@ -333,8 +376,7 @@ void reportNativeBluetoothActivity(QObject *context, QKeyEvent *event)
 {
     if (!context)
         return;
-    if (auto *observer =
-                context->findChild<BluetoothObserver *>(QString(), Qt::FindDirectChildrenOnly))
+    if (auto *observer = context->findChild<BluetoothObserver *>())
         observer->activity(event);
 }
 } // namespace kobalt

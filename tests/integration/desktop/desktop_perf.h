@@ -8,8 +8,10 @@
 // scenario player, as it does on a device. Timings come from the reader's own
 // diagnostics events.
 
+#include "ui/controls/text.h"
 #include "platform/api/dictionary_service.h"
 #include "tools/scenario/player.h"
+#include "tools/scenario/sync_server.h"
 #include "support/diagnostics.h"
 #include <QElapsedTimer>
 #include <QWindow>
@@ -286,6 +288,7 @@ private:
                     services.integrations.dictionary = [] {
                         return std::unique_ptr<kobalt::DictionaryService>(new Dictionary);
                     };
+                    kobalt::scenario::useSyncServer(services);
                     if (checks) {
                         services.hardware.lightAvailable = [] { return true; };
                         services.hardware.light = [light](QWidget *) {
@@ -324,9 +327,12 @@ private:
         };
         host.idle = [&] { return fixture.window.idle(); };
         host.light = [checks] { return checks; };
+        host.sleepScreens = [] { return true; };
         // Parsed books and layouts are disposable caches.
         kobalt::storage::RecordWriter scenarioWriter;
         host.forget = [&](const QString &) {
+            // A cold scenario must also release any prepared fonts.
+            fixture.window.discardPreparedFonts();
             return kobalt::scenario::clearCaches(scenarioWriter, fixture.paths);
         };
         // The reader is drawn into the window's canvas scene, so input goes to
@@ -343,11 +349,13 @@ private:
         };
         kobalt::scenario::Options options;
         options.filter = filter;
+        options.scratchProfile = true;
         options.repeatScale = repetitions / 5.0;
         if (watch)
             options.started = [](const QString &id) {
                 std::printf("%s\n", qPrintable(id));
                 std::fflush(stdout);
+                return true;
             };
         for (const auto &result : kobalt::scenario::run(file, host, options)) {
             const auto id = result.value("id").toString();

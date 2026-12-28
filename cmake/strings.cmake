@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+
 # Keep the source literals intact so C++ decodes escapes exactly once.
 function(kobalt_generate_strings input output)
     file(STRINGS "${input}" lines ENCODING UTF-8)
@@ -25,7 +27,12 @@ function(kobalt_generate_strings input output)
     endif()
     foreach(source IN LISTS ARGN)
         file(READ "${source}" code)
-        string(REGEX MATCHALL [=[strings::(get|key)[ \t\r\n]*\([ \t\r\n]*"[a-z0-9_.]+"]=] references "${code}")
+        string(FIND "${code}" "strings::" prefix)
+        if(prefix EQUAL -1)
+            continue()
+        endif()
+        # A quoted CMake argument expands the whitespace escapes before the regex runs.
+        string(REGEX MATCHALL "strings::(get|key)[ \t\r\n]*\\([ \t\r\n]*\"[a-z0-9_.]+\"" references "${code}")
         foreach(reference IN LISTS references)
             string(REGEX REPLACE [=[.*"([a-z0-9_.]+)"$]=] "\\1" key "${reference}")
             if(NOT key IN_LIST keys)
@@ -46,3 +53,25 @@ function(kobalt_generate_strings input output)
     endif()
     file(WRITE "${output}" "${content}")
 endfunction()
+
+function(kobalt_add_strings input source_dir output)
+    file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${source_dir}/*.cpp" "${source_dir}/*.h")
+    # The Kobo syntax check needs the table after configure, before a native build.
+    kobalt_generate_strings("${input}" "${output}" ${sources})
+
+    # A source edit can add a missing key without changing the table. Track
+    # successful validation separately so it does not force a recompile.
+    set(stamp "${CMAKE_CURRENT_BINARY_DIR}/strings.checked")
+    add_custom_command(OUTPUT "${stamp}" BYPRODUCTS "${output}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${input}" "-DOUTPUT=${output}"
+            "-DSOURCE_DIR=${source_dir}" -P "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${stamp}"
+        DEPENDS "${input}" "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" ${sources}
+        COMMENT "Checking UI strings" VERBATIM)
+    add_custom_target(kobalt-strings ALL DEPENDS "${stamp}")
+endfunction()
+
+if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
+    file(GLOB_RECURSE sources "${SOURCE_DIR}/*.cpp" "${SOURCE_DIR}/*.h")
+    kobalt_generate_strings("${INPUT}" "${OUTPUT}" ${sources})
+endif()

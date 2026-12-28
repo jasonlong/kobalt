@@ -29,15 +29,17 @@
 
 - Tap the top-right area of the page, covering the rightmost 33% of its width and 120 pixels in height at 300 ppi, to bookmark the page or to remove its bookmark. A link in that corner still opens.
 - A bookmarked page shows a ribbon at the top: with a header it hangs just left of the top-right slot and runs a little past the strip, and without a header it is shorter and stays in the top margin.
-  - A page keeps at most one ordinary bookmark. Pinned bookmarks retain separate destinations after reflow. With no saved bookmarks, the first tap is available as soon as the reading page is ready after opening or reflow.
-  - When a layout change puts several ordinary bookmarks on one page, they become one at the page start with the oldest date.
+  - Named and pinned bookmarks keep their positions after reflow. With no saved bookmarks, the first tap is available as soon as the reading page is ready after opening or reflow.
+  - When a layout change puts several unnamed, unpinned bookmarks on one page, they become one at the page start with the oldest date. Kobalt skips this merge while CrossPoint bookmark sync is active.
 - The bookmark icon next to the menu button opens Bookmarks, sorted by page: each row shows the chapter, the page, the page's first words and the date.
   - Screen readers announce the page, the chapter or pin name, and a short excerpt for each bookmark or annotation. The row's action button also announces the passage.
   - Opening Bookmarks while a bookmark is saving keeps the list open and shows the new row when saving finishes. Saving a bookmark does not change the selected Annotations tab. An open Bookmarks list updates its page numbers when a layout change finishes.
 - A row goes to its page and saves the passage you left, as an internal link does.
   - Open the reading menu to return to that passage. Bookmark and link jumps share the same return history, so repeated returns retrace multiple jumps. Completed jumps refresh the reading text, header, footer and bookmark ribbon together without a page-turn animation.
   - Page turns and layout changes keep the saved passages. A failed jump or a jump to the current position adds no return entry.
-- The bookmark button at the top right of the Bookmarks tab offers Bookmark current page or Remove bookmarked page. Each row's … menu offers removal with confirmation. Removing a pinned bookmark also removes its shortcut. Removing it from the page corner or the current-page action asks for the same confirmation. Cancel keeps the bookmark and shortcut.
+- The bookmark button at the top right of the Bookmarks tab offers Bookmark current page or Remove bookmarked page. Each row's … menu offers removal with confirmation. The page corner and the current-page action also ask before removing a named or pinned bookmark. Removing a pinned bookmark removes its shortcut.
+  - If several bookmarks share the current page, tap the page corner or the bookmark button in the Bookmarks tab to see the first match in the list. Use the … menu on the row you want to remove.
+  - If Kobalt is still finding the pages of saved bookmarks, the menu shows Finding pages… until the current page action is ready. You can dismiss the menu while you wait.
 - Opening a bottom navigation tab closes Bookmarks and opens that tab. Annotations comes before Bookmarks in the shared menu. When both tabs are enabled, the menu opens Bookmarks unless the book has highlights and no bookmarks. In that case it opens Annotations. Both headings use the same Kobalt typeface as Chapters.
 - The Text tab shows Aa in the selected reading font, including pending font changes. Opening Bookmarks from Settings, Text or Layout applies the pending changes first. If saving settings fails, the current panel stays open and shows the error.
 
@@ -53,6 +55,7 @@
 - The bar appears when the reading menu is open and no panel is open.
   - Stats also shows shortcuts in the space above its chart. On short screens they use one column beside Stats instead. Both layouts show as many pins as fit at the usual button size, in book order.
   - Open Bookmarks to reach any pins that do not fit. This also applies when Stats is the default menu view.
+  - If the device sleeps while the editor is open, the name and icon are still there after waking. Closing the book closes the editor without saving.
 - Each book permits up to eight pins. Pinned rows show a pin icon beside the name. The shortcut tray uses each bookmark’s assigned icon and orders shortcuts by their position in the book.
 - Tap a shortcut to jump to its saved passage. Moving between pinned shortcuts keeps the return destination at the reading location before the first shortcut. Return takes you back there; the next shortcut starts a new return point. Ordinary bookmark and link jumps keep their normal return history.
 - For pinned bookmarks, the first action is Modify pinned bookmark. Use it to rename the bookmark or change its icon. Choose Unpin bookmark in the same menu to remove its shortcut and keep the bookmark. Choose Remove this bookmark to delete it after confirmation.
@@ -78,11 +81,13 @@
   - Opening the annotations list resolves the saved passages' page numbers and book order when needed. The list shows Finding pages… while that work runs, with the tabs and close button still available. Page turns keep resolved locations for the current layout.
   - Reflow invalidates those locations; recoloring or restyling a saved passage preserves them.
 
-- Hold a word to select that word. A visible line break (`<br>`) separates words, even without spaces. Hold detection uses input timestamps when rendering delays delivery. Cancelling a contact cancels its pending hold, including in the library and font picker.
+- Hold a word to select that word. A visible line break (`<br>`) separates words, even without spaces. Cancelling a contact cancels its pending hold, including in the library and font picker.
+  - If a short tap ends before the hold threshold but the release arrives late, Kobalt clears any temporary word selection and handles the tap. It uses the press and release timestamps when both are available. Otherwise, the hold timer decides.
 - In normal reading, releasing it opens dictionary lookup. The selection has an outline and adjustment handles. Moving during the initial hold keeps the original word.
 - After release, drag either handle to select a phrase. Releasing a handle looks up the complete phrase in the selected dictionary, with line breaks and repeated spaces treated as one space. Lookup handles stay on the current page and do not enable highlight mode or save an annotation. Tap inside the selection for Dictionary and applicable link actions.
 - Normal selection menus offer dictionary lookup, applicable link actions and Clear selection, without annotation tools.
   - Closing the dictionary with X or a tap outside the selection clears the entire lookup selection and its handles when highlight mode is off. The outside tap does not turn a page or open the menu.
+  - If you open the reading menu before the dictionary appears, Kobalt cancels the lookup and clears the selection.
   - Closing the dictionary requests a full screen refresh.
 - Enable highlight mode from the reading menu before selecting text to annotate.
   - Highlight mode also allows held selection and handle dragging across pages. Saving or clearing a selection keeps that mode active until you turn it off. Ordinary taps keep their page and menu actions. Ordinary swipes keep turning pages.
@@ -107,8 +112,9 @@
 - When a highlight ends at the last selectable word on a page and the section continues, its end handle grows and shows an arrow in the book's forward page direction. Tap it for Adjust selection or Extend to next page. Adjust selection closes the pop-up and leaves the handles available to drag. Extend to next page turns the page and adds its first word to the draft.
   - If a saved highlight blocks the extension, Kobalt returns to the previous page, keeps your selection and shows a message.
   - If the highlight starts on an earlier page, tap the end handle for End selection at previous page. This goes back one page and ends the selection at its last word. The handle is a plain dot until the selection reaches a word that allows forward extension.
+- With Immediately save highlight on, drag past the last word and hold for half a second to turn the page. Lift your finger, drag the end handle to the word you want, then tap Mark text. Lifting before the page turns saves the highlight on the current page.
+  - If you already saved the highlight, hold the marked text and choose Adjust to use its handles.
 - In highlight mode, drag either handle beyond the first or last word to turn to the previous or next page and continue selecting.
-  - If Immediately save highlight is on, hold the new saved highlight and choose Adjust to use its handles.
   - Each cross-page extension ends the drag at the last word of the previous page or the first word of the next page. Holding or moving the same press cannot turn another page or move that boundary.
   - Release and grab a handle again to continue adjusting the selection. An extension cannot cross another saved highlight.
 
@@ -120,22 +126,24 @@
 
 - The menu has no section headings. It uses a fine grid, with a thin divider between rows.
 - Color swatches come first when available, as unlabeled circles centered in their row; their names are their accessible names.
+  - With [CrossPoint annotation sync](sync.md#crosspoint-annotations), underlines sync as highlights. Kobalt keeps the local style. Grayscale readers show color names and a grayscale preview.
   - Shaded, Solid and Dotted samples follow in one row, without labels; their names are their accessible names. Each style stays on paper, and a small checkmark beside the sample marks the selected choice. The mark choices remain available on grayscale displays.
-- Actions stay below the choices: Mark text, Add note and Clear selection for a draft, Apply changes, Add note or Edit note, and Discard while a saved highlight is adjusted, or Apply changes, Add note, Adjust and Delete for a saved highlight without a note.
+- Actions stay below the choices: Mark text, Add note and Clear selection for a draft, Apply changes, Add note or Edit note, and Discard while a saved highlight is adjusted, or Apply changes, Add note, Adjust, Look up and Delete for a saved highlight without a note.
   - Every menu keeps one order and leaves out what does not apply: save, note, color, adjust, look up, follow link, then the action that discards. Add note or Edit note while adjusting applies the new range first, then opens the note.
   - The dictionary action is called Look up in every menu. Four actions share one row when their labels fit, and form two rows otherwise. There is no Dismiss button; tap outside the menu or press Escape to close it.
   - Action cells place their icons above full labels at the same text size as the style samples. The selected style is checked.
 - Color displays offer Yellow, Green, Blue, Pink and Gray above the style samples, with a divider below the palette. Changing a choice updates the samples without saving. Mark text saves both choices and dismisses the menu. New highlights use the last saved style and color, initially Shaded and Yellow. Underlines and dotted underlines use the chosen color.
-- Immediately save highlight is off by default. Turn it on in Settings > System > Nitpicks > Controls to save a new highlight when you lift your finger. This uses the last saved color and style and skips the selection menu, including in Quick annotation mode. Leave it off to adjust a new draft with handles or open Add note from the selection menu. To adjust a saved highlight or add a note later, hold the marked text in annotation mode.
+- Immediately save highlight is off by default. Turn it on in Settings > System > Nitpicks > Controls to save a new highlight when you lift your finger. This uses the last saved color and style and skips the selection menu, including in Quick annotation mode. If you hold past the last word to turn the page, the selection stays open until you save or clear it. To adjust a saved highlight or add a note later, hold the marked text in annotation mode.
 - Grayscale devices omit the color picker, draw shading in gray and use black or white underlines. They preserve stored colors. Outlines mark only the draft being adjusted.
 - A long press on saved text opens that highlight’s actions only in highlight mode. Outside highlight mode, it looks up the selected word. In highlight mode, selection handles stop before another saved highlight, including when dragged beyond it. Adjust changes the saved passage without allowing it to overlap a different highlight.
 - Tapping outside the menu, including on the selected text, dismisses it without turning a page or opening the reading menu. In annotation mode, the draft and its choices remain available. Outside annotation mode, dismissal clears the word selection. A failed save keeps the draft for another attempt. Annotation mode stays active after saving.
 
 - Saved highlights are local to Kobalt.
 - Open Bookmarks and choose Annotations to see each saved passage once, with its excerpt and page or page range.
-  - A highlight with a note shows up to two lines of it below the excerpt, after a note icon. Tap a row to go to its start. The row's remove button asks before deleting.
+  - A highlight with a note shows up to two lines of it below the excerpt, after a note icon. Tap a row to go to its start. The row's remove button asks before deleting. If the highlight has a note, the question says that the note is deleted too.
   - Bookmarks and Annotations use the interface font for labels and the selected reading font for excerpts, at the same size as Search results.
-- In annotation mode, hold a saved passage for its actions. Without a note, the menu shows the appearance pickers and Apply changes, Add note, Adjust and Delete. With a note, the menu shows up to three lines of the note and one row of actions: Edit note, Color, Adjust and Delete. Grayscale displays name the second action Style.
+- In annotation mode, hold a saved passage for its actions. Without a note, the menu shows the appearance pickers and Apply changes, Add note, Adjust, Look up and Delete. With a note, the menu shows up to three lines of the note and Edit note, Color, Adjust, Look up and Delete. Grayscale displays name the second action Style.
+  - Look up opens the dictionary for the entire saved passage. It keeps the highlight and note unchanged and discards any unsaved color or style choice. In Quick annotation mode with Immediately save highlight on, hold a word to save it, then hold it again and tap Look up.
 - Color opens the pickers in the same menu, with Apply changes and Discard. Discard returns to the note and abandons unsaved appearance changes. Apply changes saves the chosen color and style together and dismisses the menu. Closing the menu abandons unsaved appearance changes. A failed change keeps the previous saved appearance.
 - Adjust explicitly enters annotation mode and loads the saved range as an outlined draft with handles. Apply changes saves the adjusted range with the same ID. Close or Discard drops the adjustment and keeps the saved original.
 - New highlights and range edits cannot overlap another saved highlight. A rejected save keeps the selection and saved passages unchanged. Legacy overlapping highlights remain readable. Switching away from a failed complete draft offers save and discard actions; tapping outside keeps the draft.
@@ -144,9 +152,10 @@
   - Add note and Edit note on a saved highlight open the same editor. The editor is a centered card with the patterned backdrop. Its heading reads Add note or Edit note.
   - Below it, the chapter and up to three lines of the passage appear in the reading font with the highlight's marking. A longer passage ends with an ellipsis. The text box shows four lines and opens with the keyboard.
   - On Kobo it uses Nickel's keyboard. If you put the reader to sleep with the keyboard open, Save and Cancel stay above it when you wake the reader. When the keyboard leaves too little room, the card hides the heading, then the passage, then shrinks the text box to two lines. They return when the keyboard closes.
-  - Save, Enter and Done save the note, including the word you are typing, and close the card. Shift+Enter starts a new line.
-  - Cancel or a tap outside closes the card without saving. Cancel after Add note on a draft keeps the saved highlight without a note.
+  - Tap Save on the card or on Kobalt’s keyboard to save the note and close the card. Enter and the system keyboard’s Done key do the same. The note includes the word you are typing. Shift+Enter starts a new line.
+  - Cancel closes the card without saving. A tap or swipe outside the card, or Escape, does the same if the text has no unsaved changes. Otherwise Kobalt asks “Discard changes to this note?” Discard closes the card. Keep editing, or a tap outside the question, returns to the text with the cursor and keyboard as they were. Cancel after Add note on a draft keeps the saved highlight without a note.
   - Saving an empty note, or one of only spaces and line breaks, removes the note. A note can hold 65,536 UTF-16 code units. A longer note, or a failed save, shows an error below the text box and keeps the text.
+  - If the reader closes while the editor or its question is open, for example for USB or with a Home button, Kobalt saves the text and closes the editor. A text over the limit is cut at the limit.
   - Notes are plain text. Adjust keeps the note when it changes the saved range.
 
 ## Quick annotation mode
@@ -154,8 +163,8 @@
 - Settings > Controls > Annotations > Highlighting chooses how highlighting starts.
   - Toggleable annotation mode is the default and works as described above. Quick annotation mode hides the Annotate button and the On and Off indicator, and ignores the two-finger tap, right-click and navigation-bar Annotate shortcuts.
   - In Quick annotation mode, hold a word and drag to extend the selection. Use the same handle controls as in highlight mode to extend it across pages.
-  - By default, releasing opens the menu with the color and style choices and Mark text, Add note, Look up and Clear selection. When the selection touches a link, Follow link is added; five actions use rows of three.
-  - The selection keeps its black outline, as in highlight mode. Holding a saved highlight opens its actions. Look up leaves annotation mode, keeps the selection and opens the dictionary, as an ordinary lookup does.
+  - By default, releasing opens the menu with the color and style choices and Mark text, Add note, Look up and Clear selection. When the selection touches a link, Follow link is added. Five actions use three buttons in the first row and two in the second.
+  - The selection keeps its black outline, as in highlight mode. Look up leaves annotation mode and opens the dictionary. A new selection keeps its handles. Holding a saved highlight and choosing Look up uses the saved passage without handles.
   - The other actions and a tap outside the menu end the selection.
   - Annotation mode lasts only as long as one selection, its menu, the note editor or the delete confirmation, so link taps, edge light gestures and other reading input work as usual between selections.
   - Changing the setting while a selection is open ends it.

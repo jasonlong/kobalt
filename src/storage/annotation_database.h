@@ -1,6 +1,7 @@
 #pragma once
 #include <QByteArray>
 #include <QHash>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -20,12 +21,25 @@ struct AnnotationBook
     QString database = {};
 };
 
+struct AnnotationScope
+{
+    QString provider;
+    QString accountDocumentHash;
+};
+
+struct AnnotationPairings
+{
+    AnnotationScope scope;
+    QJsonObject rows;
+};
+
 struct AnnotationDatabaseState
 {
     qint64 revision = -1;
     QHash<QString, int> rowBytes;
     QVector<qint64> ordinals;
     QString adoptedFrom;
+    AnnotationPairings pairings;
 };
 
 // Every operation runs on the profile writer thread, which keeps one connection
@@ -49,6 +63,8 @@ public:
                      const QVector<Highlight> &previous, AnnotationDatabaseState *, QString *error);
     static bool save(const AnnotationBook &, const QVector<Bookmark> &,
                      const QVector<Bookmark> &previous, AnnotationDatabaseState *, QString *error);
+    static bool exchangeState(const AnnotationBook &, const AnnotationScope &scope,
+                              QJsonObject *records, bool write);
     static QString path(const QString &root);
 
 private:

@@ -1,4 +1,10 @@
 #include "window.h"
+#include "build_info.h"
+#include <cstdio>
+#ifdef KOBALT_DEVICE_EVAL
+#  include "platform/posix/diagnostics.h"
+#  include <QFile>
+#endif
 #include "dictionary.h"
 #include "assets/assets.h"
 #include "assets/bundled_fonts.h"
@@ -24,15 +30,19 @@
 #include <QDebug>
 #include <QDir>
 #include <QFileInfo>
+#include <QSaveFile>
+#include "support/main_thread.h"
 #include <QKeyEvent>
 #include <QLabel>
 #include <QWindow>
 #include <QScreen>
 #include <QSocketNotifier>
+#include <QStyleHints>
 #include <QTimer>
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <optional>
 #include <unistd.h>
 #include <utility>
 
@@ -73,7 +83,7 @@ void requestTermination(int)
 class TerminationHandler
 {
 public:
-    bool install(QWidget &window)
+    bool install(kobalt::kindle::Window &window)
     {
         if (::pipe(descriptors) != 0)
             return false;
@@ -85,7 +95,7 @@ public:
         QObject::connect(notifier.get(), &QSocketNotifier::activated, &window, [this, &window] {
             char buffer[64];
             while (::read(descriptors[0], buffer, sizeof(buffer)) > 0) { }
-            window.close();
+            window.interruptClose();
         });
         struct sigaction action{};
         action.sa_handler = requestTermination;
@@ -124,6 +134,33 @@ private:
 int main(int argc, char **argv)
 {
     using namespace kobalt;
+    const int build = QString::fromLatin1(kobaltBuildNumber).toInt();
+    if (argc == 3 && QByteArray(argv[1]) == "--select-kindle-runtime") {
+#ifdef KOBALT_DEVICE_EVAL
+        // Evaluation builds must always start the packaged scenario player.
+        return 0;
+#else
+        QCoreApplication app(argc, argv);
+        const readerota::Installation base{
+            QDir(QFile::decodeName(argv[2])), build, build, {}, readerota::Target::Kindle
+        };
+        auto selected = base;
+        bool record = false;
+        if (!readerota::selectRuntime(base, selected.slot, &selected.installed)) {
+            qCritical("Cannot select the Kindle runtime. Check the update state and storage.");
+            return 2;
+        }
+        if (!readerota::checkProfile(selected, record))
+            return 2;
+        // A pre-launch dictionary import must never write a new index into
+        // the old profile before a candidate can confirm its runtime.
+        if (record)
+            std::printf("trial:");
+        if (!selected.slot.isEmpty())
+            std::printf("%d/%s\n", build, qPrintable(selected.slot));
+        return 0;
+#endif
+    }
     if (argc == 4 && QByteArray(argv[1]) == "--index-kindle-dictionaries") {
         // A large import can continue alongside the reader after startup.
         nice(10);
@@ -132,14 +169,18 @@ int main(int argc, char **argv)
                 ? 0
                 : 1;
     }
-    FontCopies copies;
+    // File-backed fonts must outlive Qt if in-memory registration fails.
+    std::optional<FontCopies> fallbackCopies;
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Kobalt"));
     app.setOrganizationName(QStringLiteral("Kobalt"));
     app.setApplicationVersion(QStringLiteral(KOBALT_VERSION));
     app.setStyle(QStringLiteral("Fusion"));
+    // Text fields draw a steady cursor. Without this, Qt would still repaint
+    // it, and so refresh the screen, twice a second.
+    QGuiApplication::styleHints()->setCursorFlashTime(0);
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Kobalt standalone Kindle reader prototype"));
+    parser.setApplicationDescription(QStringLiteral("Kobalt Kindle reader"));
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addOption(
@@ -177,23 +218,86 @@ int main(int argc, char **argv)
     }
     const auto home =
             qEnvironmentVariable("KOBALT_KINDLE_HOME", QCoreApplication::applicationDirPath());
-    const auto profile = parser.isSet("profile") ? QDir(parser.value("profile")).absolutePath()
-                                                 : QDir(home).filePath("data");
+    auto profile = parser.isSet("profile") ? QDir(parser.value("profile")).absolutePath()
+                                           : QDir(home).filePath("data");
+    auto library = parser.value("library");
+    bool useTestViewport = smoke || captures;
+#ifdef KOBALT_DEVICE_EVAL
+    scenario::DeviceRun benchmark;
+    const bool evaluate = !smoke && !captures && !preview;
+    if (evaluate) {
+        useTestViewport = app.platformName() == QStringLiteral("minimal");
+        benchmark.unattended = useTestViewport;
+        setDiagnosticSystem(platform::processDiagnosticSystem());
+        if (parser.isSet("book") || !benchmark.prepare(home)) {
+            qCritical("Cannot prepare the Kindle benchmark");
+            return 2;
+        }
+        profile = benchmark.directory + "/profile";
+        library = benchmark.directory + "/kobalt-eval";
+        if (app.platformName() == QStringLiteral("kindle")) {
+            // Record only the model code used by check-model.sh, never the serial.
+            QFile id("/proc/usid");
+            if (id.open(QIODevice::ReadOnly)) {
+                const auto serial = id.readLine(32).trimmed();
+                if (serial.size() == 16)
+                    benchmark.header["model"] = QString::fromLatin1(
+                            serial.startsWith('B') || serial.startsWith('9') ? serial.mid(2, 2)
+                                                                             : serial.mid(3, 3));
+            }
+            QFile version("/etc/prettyversion.txt");
+            if (!version.exists())
+                version.setFileName("/etc/version.txt");
+            if (version.open(QIODevice::ReadOnly))
+                benchmark.header["firmware"] = QString::fromLatin1(version.readLine(256).trimmed());
+        }
+    }
+#endif
     if (!QDir().mkpath(profile)) {
         qCritical() << "Cannot create profile" << profile;
         return 2;
     }
-    AssetBundle assets(parser.value("assets"), QStringLiteral(KOBALT_VERSION));
+    // The launcher closes the reader before exporting USB storage.
+    AssetBundle assets(parser.value("assets"), QStringLiteral(KOBALT_VERSION),
+                       AssetBundle::Verification::UntilInvalidated);
     if (!assets.available() || !ui::initializeInterfaceFonts(assets)) {
         qCritical() << "Kobalt bundled assets are unavailable" << assets.root();
         return 2;
     }
+    readerota::Installation running{ QDir(home), build, build, {}, readerota::Target::Kindle };
+    QUrl feed;
+    bool updated = false;
+#ifndef KOBALT_DEVICE_EVAL
+    if (qEnvironmentVariableIsSet("KOBALT_KINDLE_HOME") && profile == running.profile()) {
+        // The supervisor preflighted this runtime and supplies its asset directory.
+        QDir bundle(parser.value("assets"));
+        if (!bundle.cdUp())
+            return 2;
+        if (bundle != running.home) {
+            running.slot = bundle.dirName();
+            if ((running.slot != "a" && running.slot != "b") || !bundle.cdUp()
+                || !bundle.dirName().startsWith(".ota-"))
+                return 2;
+            running.base = bundle.dirName().mid(5).toInt();
+            if (running.base <= 0 || running.base >= build || !bundle.cdUp()
+                || bundle != running.home)
+                return 2;
+        }
+#  ifdef KOBALT_READER_UPDATE_URL
+        if (qgetenv("KOBALT_KINDLE_OTA") == "kindle-v1")
+            feed = QUrl(QStringLiteral(KOBALT_READER_UPDATE_URL));
+#  endif
+        if (!readerota::readyForProfile(running, feed, updated))
+            return 2;
+    }
+#endif
     const auto *screen =
             app.platformName() == QStringLiteral("kindle") ? app.primaryScreen() : nullptr;
     const int panelPpi = screen ? qRound(screen->physicalDotsPerInch()) : 300;
     readingPpi.store(panelPpi);
     ui::setDensity(panelPpi);
-    app.setFont(ui::interfaceFont());
+    const auto interfaceFont = ui::interfaceFont();
+    app.setFont(interfaceFont);
     initializeDiagnostics(profile + "/diagnostics");
     const storage::Paths paths{ profile + "/config" };
     if (!QDir().mkpath(paths.directory)) {
@@ -211,8 +315,10 @@ int main(int argc, char **argv)
     }
     auto fonts = engineFontInputs(assets, {}, profile + "/fonts");
     fonts.sources.sideloadDirectories.append(QStringLiteral("/mnt/us/fonts"));
-    kindle::Window window(paths, std::move(fonts), placeholderFontFamily(assets, copies),
-                          parser.value("library"));
+    auto placeholder = interfaceFont.family();
+    if (placeholder.isEmpty())
+        placeholder = placeholderFontFamily(assets, fallbackCopies.emplace());
+    kindle::Window window(paths, std::move(fonts), placeholder, library, running, feed);
     TerminationHandler termination;
     if (!termination.install(window)) {
         qCritical() << "Cannot install graceful termination handler";
@@ -226,7 +332,7 @@ int main(int argc, char **argv)
         const auto scale = qMin(1.0, qMin(bounds.width() / 618.0, bounds.height() / 824.0));
         window.resize(qRound(618 * scale), qRound(824 * scale));
         window.show();
-    } else if (smoke || captures) {
+    } else if (useTestViewport) {
         // The minimal plugin reports a small dummy screen. Keep the PW5
         // viewport so the smoke check exercises the device's book layout.
         window.show();
@@ -246,8 +352,15 @@ int main(int argc, char **argv)
                                QFileInfo(parser.value("screenshots")).absoluteFilePath());
 #endif
     if (smoke) {
+        // Check before the event loop can start a deferred scan.
+        auto *empty = window.findChild<QWidget *>("libraryEmpty");
+        if (empty && empty->isVisible()) {
+            qCritical() << "Kindle Library showed an empty shelf before scanning";
+            return 1;
+        }
 #ifdef KOBALT_KINDLE_NATIVE_TESTING
-        const auto host = kindle::readerServices(kindle::makeDevice());
+        const auto host = kindle::readerServices(kindle::makeDevice(), paths.directory);
+        kindle::checkFolderDictionary(window, profile, host.integrations);
         if (!host.integrations.kosyncSleepWake || !host.integrations.kosyncWifiControl
             || !host.integrations.syncNetwork || !host.integrations.syncNetwork()
             || !host.integrations.dictionaryWifiFallback) {
@@ -265,7 +378,7 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        // Exercise the real standalone controller and its saved checkpoint.
+        // Exercise the real reader controller and its saved checkpoint.
         // The outer timeout closes through the same draining path as Exit.
         struct SmokeState
         {
@@ -274,7 +387,7 @@ int main(int argc, char **argv)
             QByteArray initialImage, turnedImage;
             bool failed = false;
 #ifdef KOBALT_KINDLE_NATIVE_TESTING
-            bool rotationChecked = false, retirementChecked = false;
+            bool rotationChecked = false, retirementChecked = false, checkingRescan = false;
 #endif
         };
 
@@ -293,6 +406,10 @@ int main(int argc, char **argv)
         auto *poll = new QTimer(&window);
         poll->setInterval(200);
         QObject::connect(&window, &kindle::Window::bookOpened, &window, [&window, state, poll] {
+#ifdef KOBALT_KINDLE_NATIVE_TESTING
+            if (state->checkingRescan)
+                return;
+#endif
             window.readerWindow()->checkpoint();
             state->stage = state->stage == 2 ? 3 : 1;
             poll->start();
@@ -420,6 +537,18 @@ int main(int argc, char **argv)
                     fail(QStringLiteral("Opened book is missing from the library"));
                     return;
                 }
+#ifdef KOBALT_KINDLE_NATIVE_TESTING
+                // The rescan check drives its own opening and close. Then
+                // verify the original book still restores the same page.
+                if (state->checkingRescan)
+                    return;
+                state->checkingRescan = true;
+                if (!kindle::checkLibraryRescan(window, book)) {
+                    fail(QStringLiteral("Library rescan regression"));
+                    return;
+                }
+                state->checkingRescan = false;
+#endif
                 QTimer::singleShot(0, &window, [&window, book] { window.openBook(book); });
             } else if (state->stage == 4) {
 #ifdef KOBALT_KINDLE_NATIVE_TESTING
@@ -447,10 +576,35 @@ int main(int argc, char **argv)
         });
         QTimer::singleShot(60000, &window, [fail] { fail(QStringLiteral("60 second timeout")); });
     }
-    if (parser.isSet("book") && !captures)
+    const auto runDir = qEnvironmentVariable("KOBALT_KINDLE_RUN_DIR");
+    const auto resumeFile = QDir(runDir).filePath("restart-book");
+    if (parser.isSet("book") && !captures) {
+        if (updated)
+            window.announceUpdate(book);
         QTimer::singleShot(0, &window, [&window, book] { window.openBook(book); });
+    } else if (qgetenv("KOBALT_KINDLE_RESTART") == "resume") {
+        if (!runDir.isEmpty())
+            window.resumeAfterUpdate(resumeFile, updated);
+    } else if (updated) {
+        window.announceUpdate({});
+    }
+#ifdef KOBALT_DEVICE_EVAL
+    if (evaluate)
+        window.startBenchmark(benchmark, paths.directory);
+#endif
     const int result = app.exec();
     if (result)
         return result;
+    // Publish only after the normal close has drained the book. The
+    // supervisor owns this private directory and removes it on exit.
+    if (window.restarting() && !runDir.isEmpty()) {
+        mainthread::blocking("Write Kindle update handoff");
+        QSaveFile file(resumeFile);
+        const auto path = QFile::encodeName(window.restartBook());
+        if (file.open(QFile::WriteOnly) && file.write(path) == path.size() && file.commit())
+            return 75;
+        qWarning() << "Could not request Kindle update restart";
+        return 1;
+    }
     return window.deviceFailed() ? 1 : 0;
 }

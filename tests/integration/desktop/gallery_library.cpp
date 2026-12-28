@@ -1,4 +1,9 @@
+#include "ui/controls/loading.h"
+#include "support/strings.h"
+#include "app/reader/views/reading_page.h"
+#include "render/page_content.h"
 #include "suite.h"
+#include "ui/style/metrics.h"
 #include "ui/style/widget_theme.h"
 
 #include "fixture.h"
@@ -20,7 +25,7 @@ void ScreenshotTests::screens()
     const auto device = screenshotDevice(preset);
     const auto name = device + ('-' + screenshotTheme(dark));
     // Onboarding is part of the Library and follows both themes.
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     QTRY_VERIFY(start && start->library()->size() == librarySize(preset));
     QVERIFY(capture(fixture, name + "-library-empty"));
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
@@ -32,6 +37,70 @@ void ScreenshotTests::screens()
     QCOMPARE(kobalt::ui::WidgetTheme::locallyDark(reader), dark);
     QVERIFY(hasText(reader->findChild<QWidget *>("readingPage")->grab().toImage()));
     QVERIFY(capture(fixture, name + "-cover"));
+    // The cover is already laid out. Processing queued reader updates here
+    // can replace a staged placeholder with the real cover before the grab.
+    const auto captureImage = [&](const QString &suffix) {
+        return capture(fixture, name + suffix, nullptr, CaptureTiming::CurrentFrame);
+    };
+    auto *page = static_cast<kobalt::ReadingPage *>(fixture.widget("readingPage"));
+    const auto cover = page->image;
+    auto content = kobalt::pageContent(cover);
+    QVERIFY(!content.images.rectangles.isEmpty());
+    content.placeholders = { { content.images.rectangles.first(), -1 } };
+    page->image.fill(dark ? Qt::black : Qt::white);
+    kobalt::setPageContent(page->image, content);
+    page->refreshContent();
+    QVERIFY(captureImage("-image-loading"));
+    QCOMPARE(kobalt::pagePlaceholders(page->image), content.placeholders);
+    QCOMPARE(page->imageRetryAt(content.placeholders.first().bounds.center()), -1);
+    const auto point = content.placeholders.first().bounds.center() + QPoint(0, page->topHeight());
+    auto *hold = page->findChild<QTimer *>("readingPageHoldTimer");
+    QVERIFY(hold);
+    bool openedImage = false;
+    const auto imageHeld = page->imageHeld;
+    page->imageHeld = [&](QPoint) {
+        openedImage = true;
+        return true;
+    };
+    QTest::mousePress(page, Qt::LeftButton, Qt::NoModifier, point);
+    QVERIFY(QMetaObject::invokeMethod(hold, "timeout", Qt::DirectConnection));
+    QTest::mouseRelease(page, Qt::LeftButton, Qt::NoModifier, point);
+    page->imageHeld = imageHeld;
+    QVERIFY(!openedImage);
+    content.placeholders.first().failedResource = 7;
+    kobalt::setPageContent(page->image, content);
+    page->refreshContent();
+    QVERIFY(captureImage("-image-failed"));
+    const auto area = content.placeholders.first().bounds;
+    QCOMPARE(page->imageRetryAt(area.topLeft()), 7);
+    QCOMPARE(page->imageRetryAt(area.center()), 7);
+    QCOMPARE(page->imageRetryAt(area.bottomRight()), 7);
+
+    // Check an illustration and a thumbnail narrower than the usual icon.
+    const int side = qMin(int(kobalt::ui::metrics::reading::loadingIcon), area.height() / 8);
+    const auto centre = area.center();
+    QRect illustration(0, 0, qMin(area.width(), 4 * side), 3 * side);
+    illustration.moveCenter(centre - QPoint(0, 2 * side));
+    QRect thumbnail(0, 0, side, side * 3 / 4);
+    thumbnail.moveCenter(centre + QPoint(0, side));
+    QVERIFY(area.contains(illustration));
+    QVERIFY(area.contains(thumbnail));
+    content.placeholders = { { illustration, -1 }, { thumbnail, -1 } };
+    kobalt::setPageContent(page->image, content);
+    page->refreshContent();
+    QVERIFY(captureImage("-image-loading-small"));
+    QCOMPARE(page->imageRetryAt(thumbnail.center()), -1);
+    content.placeholders = { { illustration, 7 }, { thumbnail, 8 } };
+    kobalt::setPageContent(page->image, content);
+    page->refreshContent();
+    QVERIFY(captureImage("-image-failed-small"));
+    QCOMPARE(page->imageRetryAt(illustration.topLeft()), 7);
+    QCOMPARE(page->imageRetryAt(illustration.center()), 7);
+    QCOMPARE(page->imageRetryAt(thumbnail.topLeft()), 8);
+    QCOMPARE(page->imageRetryAt(thumbnail.bottomRight()), 8);
+    QCOMPARE(page->imageRetryAt(centre), -1);
+    page->image = cover;
+    page->refreshContent();
     openPrologueBody(fixture);
     QVERIFY(capture(fixture, name + "-reading"));
     tour(fixture, name, true);
@@ -53,10 +122,83 @@ void ScreenshotTests::screens()
     QVERIFY(fixture.press("kosyncPasswordReveal"));
     QCOMPARE(input->echoMode(), QLineEdit::Normal);
     QVERIFY(capture(fixture, name + "-kosync-password-shown"));
+    // The field's own style sheet must not paint over its fill and border.
+    const auto field = input->grab().toImage();
+    const auto paper = ui::themeColors(dark).paper;
+    QCOMPARE(field.pixelColor(field.width() - 8, 8), paper);
+    QVERIFY(field.pixelColor(field.width() / 2, 0) != paper);
     QVERIFY(fixture.press("kosyncEditCancel"));
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel"));
     captureReturnPressed(fixture, name);
+}
+
+void ScreenshotTests::librarySettings_data()
+{
+    screenshotVariants();
+}
+
+void ScreenshotTests::librarySettings()
+{
+    QFETCH(int, preset);
+    QFETCH(bool, dark);
+    Fixture fixture(dark);
+    QVERIFY(fixture.prepared);
+    QVERIFY(storage::writeJson(fixture.paths.syncAccount(),
+                               { { "schema", 1 },
+                                 { "server", "https://127.0.0.1" },
+                                 { "username", "reader" },
+                                 { "key", QString(32, 'a') },
+                                 { "device_id", "local" },
+                                 { "automatic", false } }));
+    selectPreview(fixture, preset);
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
+    auto *view = start->library();
+    QTRY_COMPARE(view->size(), librarySize(preset));
+    const auto prefix = screenshotDevice(preset) + '-' + screenshotTheme(dark);
+    view->findChild<QPushButton *>("libraryMore")->click();
+    auto *entry = view->findChild<QPushButton *>("libraryMoreSettings");
+    QVERIFY(entry);
+    if (!entry->isVisible())
+        view->pageButton(1);
+    QTRY_VERIFY(entry->isVisible());
+    QVERIFY(capture(fixture, prefix + "-library-settings-entry"));
+    entry->click();
+    auto *settings = view->findChild<QWidget *>("librarySettings");
+    QTRY_VERIFY(settings && settings->isVisible());
+    auto *hint = settings->findChild<QWidget *>("librarySettingsHint");
+    QVERIFY(hint && hint->isVisible());
+    QCOMPARE(hint->mapTo(settings, QPoint(0, hint->height())).y(), settings->height());
+    const auto labels = hint->findChildren<QLabel *>();
+    QCOMPARE(labels.size(), 2);
+    const auto content = labels.first()->geometry().united(labels.last()->geometry());
+    QVERIFY(qAbs(content.center().x() - hint->rect().center().x()) <= 1);
+    QVERIFY(capture(fixture, prefix + "-library-settings"));
+    auto *defaults = settings->findChild<QPushButton *>("settingsDefaults");
+    QVERIFY(defaults && defaults->isVisible());
+    defaults->click();
+    QVERIFY(capture(fixture, prefix + "-library-settings-defaults"));
+    auto *back = settings->findChild<QPushButton *>("settingsBack");
+    if (back->isVisible())
+        back->click();
+    auto *system = settings->findChild<QPushButton *>("settingsSystem");
+    QVERIFY(system && system->isVisible());
+    system->click();
+    QVERIFY(capture(fixture, prefix + "-library-settings-system"));
+    auto *sleepRow = settings->findChild<QPushButton *>("settingsSleepScreen");
+    QVERIFY(sleepRow && sleepRow->isEnabled());
+    sleepRow->click();
+    auto *gallery = settings->findChild<QWidget *>("sleepGallery");
+    QTRY_VERIFY(gallery && gallery->isVisible());
+    QVERIFY(capture(fixture, prefix + "-library-settings-sleep"));
+    QVERIFY(start->dismissModal());
+    if (back->isVisible())
+        back->click();
+    auto *sync = settings->findChild<QPushButton *>("settingsKosync");
+    QVERIFY(sync && sync->isEnabled());
+    sync->click();
+    QVERIFY(capture(fixture, prefix + "-library-settings-sync"));
+    QVERIFY(!fixture.window.readerWindow());
 }
 
 // Captures the Library About screen without creating a reader or opening a book.
@@ -65,23 +207,36 @@ void ScreenshotTests::libraryAbout_data()
     screenshotVariants();
 }
 
-void ScreenshotTests::libraryAbout()
+void ScreenshotTests::otaTrial_data()
 {
-    QFETCH(int, preset);
-    QFETCH(bool, dark);
+    screenshotVariants();
+}
+
+static void captureAbout(int preset, bool dark, bool trial)
+{
     Fixture fixture(dark);
     QVERIFY(fixture.prepared);
     selectPreview(fixture, preset);
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     auto *view = start->library();
     QTRY_COMPARE(view->size(), librarySize(preset));
+    view->updatePreference.trial = trial;
     view->findChild<QPushButton *>("libraryMore")->click();
-    view->findChild<QPushButton *>("libraryMoreAbout")->click();
-    QTRY_VERIFY(view->findChild<QWidget *>("libraryAbout")->isVisible());
+    auto *entry = view->findChild<QPushButton *>("libraryMoreSettings");
+    QVERIFY(entry);
+    if (!entry->isVisible())
+        view->pageButton(1);
+    QTRY_VERIFY(entry->isVisible());
+    entry->click();
+    auto *tab = view->findChild<QPushButton *>("settingsAbout");
+    QVERIFY(tab);
+    tab->click();
+    QTRY_VERIFY(view->findChild<QWidget *>("about")->isVisible());
     QVERIFY(!fixture.window.readerWindow());
-    const auto name = screenshotDevice(preset) + '-' + screenshotTheme(dark) + "-library-about";
-    auto *next = view->findChild<QPushButton *>("libraryAboutNext");
-    auto *counter = view->findChild<QLabel *>("libraryAboutPage");
+    const auto prefix = screenshotDevice(preset) + '-' + screenshotTheme(dark);
+    const auto name = prefix + (trial ? "-library-about-trial" : "-library-about");
+    auto *next = view->findChild<QPushButton *>("settingsOptionsNext");
+    auto *counter = view->findChild<QLabel *>("settingsOptionsPage");
     QVERIFY(next && counter);
     for (int page = 1; page <= 20; ++page) {
         QVERIFY(capture(fixture, name + (page == 1 ? QString() : '-' + QString::number(page))));
@@ -91,6 +246,15 @@ void ScreenshotTests::libraryAbout()
         const auto previous = counter->text();
         next->click();
         QTRY_VERIFY(counter->text() != previous);
+    }
+    if (trial) {
+        auto *manage = view->findChild<QPushButton *>("manageUpdates");
+        QVERIFY(manage);
+        manage->click();
+        auto *row = view->findChild<QPushButton *>("trialChannel");
+        QTRY_VERIFY(row && row->isVisible());
+        QVERIFY(capture(fixture, prefix + "-updates-trial"));
+        return;
     }
     view->findChild<QPushButton *>("openAcknowledgments")->click();
     auto *first = view->findChild<QPushButton *>("acknowledgment0");
@@ -105,6 +269,21 @@ void ScreenshotTests::libraryAbout()
                     screenshotDevice(preset) + '-' + screenshotTheme(dark) + "-library-license"));
 }
 
+void ScreenshotTests::libraryAbout()
+{
+    QFETCH(int, preset);
+    QFETCH(bool, dark);
+    captureAbout(preset, dark, false);
+}
+
+// Capture the shared About and update controls with a fixed Trial channel.
+void ScreenshotTests::otaTrial()
+{
+    QFETCH(int, preset);
+    QFETCH(bool, dark);
+    captureAbout(preset, dark, true);
+}
+
 void ScreenshotTests::pocketbookIntegration_data()
 {
     screenshotVariants();
@@ -117,7 +296,7 @@ void ScreenshotTests::pocketbookIntegration()
     Fixture fixture(dark);
     QVERIFY(fixture.prepared);
     selectPreview(fixture, preset);
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     QVERIFY(start);
     start->showLibrary();
     auto *view = start->library();
@@ -128,6 +307,7 @@ void ScreenshotTests::pocketbookIntegration()
     pocketbookLibrary.setDark(dark);
     pocketbookLibrary.setGeometry(view->rect());
     pocketbookLibrary.exitApp = [] { };
+    pocketbookLibrary.exitToHome = true;
     pocketbookLibrary.show();
     QWidget page(view);
     page.setGeometry(view->rect());
@@ -136,43 +316,49 @@ void ScreenshotTests::pocketbookIntegration()
     pocketbookLibrary.openPocketBookIntegration = [&] {
         page.show();
         page.raise();
-        notice = new pocketbook::Integration(&page, &pocketbookLibrary, true, true);
+        notice = new pocketbook::Integration(&page, &pocketbookLibrary, { true, true });
         notice->show();
     };
     pocketbookLibrary.findChild<QPushButton *>("libraryMore")->click();
     auto *entry = pocketbookLibrary.findChild<QPushButton *>("libraryPocketBookIntegration");
     QVERIFY(entry && entry->isVisible());
+    auto *home = pocketbookLibrary.findChild<QPushButton *>("libraryMoreExit");
+    QVERIFY(home && home->isVisible());
+    QCOMPARE(home->text(), strings::get("reader.home"));
     QVERIFY(capture(fixture, name + "menu"));
     entry->click();
     QTRY_VERIFY(notice && notice->isVisible());
-    QVERIFY(notice->standaloneChoice->isChecked() && notice->apply->isEnabled());
-    auto *standaloneHint = notice->findChild<QLabel *>("pocketbookChangeModeHint");
-    QVERIFY(standaloneHint && standaloneHint->isVisible());
-    QCOMPARE(standaloneHint->text(), strings::get("pocketbook.change_standalone"));
+    QVERIFY(notice->choices().automatic && notice->choices().showLibrary);
+    auto *libraryHint = notice->findChild<QLabel *>("pocketbookChangeIntegrationHint");
+    QVERIFY(libraryHint);
+    QCOMPARE(libraryHint->text(), strings::get("pocketbook.change_library"));
     QVERIFY(capture(fixture, name + "integration"));
     delete notice;
-    pocketbook::Integration firstLaunch(&page, &pocketbookLibrary, false, false);
+    pocketbook::Integration firstLaunch(&page, &pocketbookLibrary, { false, false });
     firstLaunch.show();
     auto *defaultReader = firstLaunch.findChild<QCheckBox *>("pocketbookDefaultReader");
-    QVERIFY(defaultReader && !defaultReader->isChecked()
-            && !firstLaunch.standaloneChoice->isChecked());
-    auto *changeMode = firstLaunch.findChild<QLabel *>("pocketbookChangeModeHint");
-    QVERIFY(changeMode && changeMode->isHidden());
-    QVERIFY(!firstLaunch.apply->isEnabled());
+    auto *showLibrary = firstLaunch.findChild<QCheckBox *>("pocketbookShowLibrary");
+    QVERIFY(defaultReader && showLibrary && !defaultReader->isChecked()
+            && !showLibrary->isChecked());
+    auto *hint = firstLaunch.findChild<QLabel *>("pocketbookChangeIntegrationHint");
+    QVERIFY(hint && firstLaunch.apply->isEnabled());
     QVERIFY(capture(fixture, name + "setup"));
     defaultReader->click();
-    QVERIFY(defaultReader->isChecked() && firstLaunch.apply->isEnabled());
-    QVERIFY(changeMode->isVisible());
-    QCOMPARE(changeMode->text(), strings::get("pocketbook.change_default"));
+    QVERIFY(defaultReader->isChecked() && !showLibrary->isChecked());
+    QCOMPARE(hint->text(), strings::get("pocketbook.change_default"));
     QCOMPARE(firstLaunch.apply->text(), strings::get("pocketbook.finish"));
     QVERIFY(capture(fixture, name + "default-reader"));
-    firstLaunch.standaloneChoice->click();
-    QVERIFY(!defaultReader->isChecked() && firstLaunch.standaloneChoice->isChecked());
-    QCOMPARE(changeMode->text(), strings::get("pocketbook.change_standalone"));
+    showLibrary->click();
+    QVERIFY(firstLaunch.choices().automatic && firstLaunch.choices().showLibrary);
+    QCOMPARE(hint->text(), strings::get("pocketbook.change_library"));
     QCOMPARE(firstLaunch.apply->text(), strings::get("pocketbook.continue"));
-    pocketbook::Integration configured(&page, &pocketbookLibrary, true, false);
-    QVERIFY(configured.findChild<QCheckBox *>("pocketbookDefaultReader")->isChecked());
-    QVERIFY(!configured.standaloneChoice->isChecked() && configured.apply->isEnabled());
+    defaultReader->click();
+    QVERIFY(!firstLaunch.choices().automatic && firstLaunch.choices().showLibrary);
+    showLibrary->click();
+    QVERIFY(!firstLaunch.choices().automatic && !firstLaunch.choices().showLibrary);
+    QVERIFY(firstLaunch.apply->isEnabled());
+    pocketbook::Integration configured(&page, &pocketbookLibrary, { true, false });
+    QVERIFY(configured.choices().automatic && !configured.choices().showLibrary);
 }
 
 void ScreenshotTests::library_data()
@@ -193,7 +379,7 @@ void ScreenshotTests::library()
         Fixture fixture(dark);
         QVERIFY(fixture.prepared);
         selectPreview(fixture, preset);
-        auto *start = fixture.window.findChild<standalone::StartScreen *>();
+        auto *start = fixture.window.findChild<shell::StartScreen *>();
         auto *view = start->library();
         auto *canvas = start->libraryCanvas();
         // The portrait phone's Library starts below its camera band.
@@ -210,7 +396,7 @@ void ScreenshotTests::library()
         Fixture fixture(dark, false, true, reading);
         QVERIFY(fixture.prepared);
         selectPreview(fixture, preset);
-        auto *start = fixture.window.findChild<standalone::StartScreen *>();
+        auto *start = fixture.window.findChild<shell::StartScreen *>();
         QVERIFY(start);
         start->showLibrary();
         auto *view = start->library();

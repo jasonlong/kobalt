@@ -4,6 +4,8 @@ On PocketBook, the firmware controls the lock screen and the power-off logo. Use
 
 Saving a highlight immediately before sleep finishes the accepted save before hardware suspend. The engine pauses after the save's text queries finish, and a write that completes after the initial sleep checkpoint requests another checkpoint before suspend. Sleep alone does not save an unconfirmed selection.
 
+- Search in a book closes when the device sleeps. After wake the page shows. Show previous search results brings submitted results back, but text that was typed and not submitted is lost.
+
 - If sleep interrupts a book opening and the final checkpoint fails three times, Kobalt keeps the unsaved position in memory.
   - The device can suspend once active writes finish. After wake and PIN unlock, Kobalt tries the checkpoint again. If that attempt fails, Retry saves the retained position after storage recovers. Quit discards it.
   - Power-off and reboot try the checkpoint again within their ten-second limit. Low-battery power-off leaves it unsaved.
@@ -13,9 +15,10 @@ Saving a highlight immediately before sleep finishes the accepted save before ha
   - Kobalt leaves the PIN prompt in Nickel's control. `sleep-start` records whether the signal, hook or queued check started sleep. `sleep-view-handoff` records when Kobalt hands off its reader, and `sleep-view-unavailable` records a check that could not hand off.
   - These events describe the application transition. They do not prove that the hardware entered suspend.
 
-- For Nickel Screensaver 1.3.1, Kobalt checks the power-off callback chain before opening its reader.
-  - If Screensaver has replaced Kobalt's hook, Kobalt reconnects its save gate through Screensaver's call-through pointer. Both load orders retain Screensaver's image preparation and block new Kobalt saves before Nickel powers off. This also applies to battery-low software shutdown.
-  - An unrecognized callback chain leaves Kobalt unavailable for that startup attempt and records `screensaver-power-hook` with `ready=false`. Kobalt does not rename libraries or reinstall another mod.
+- Kobalt checks the power-off callback chain before opening its reader with Nickel Screensaver.
+  - Versions 1.0 through 1.2.1 hook only sleep functions. Kobalt leaves those hooks in place and checks that its power-off callback still reaches Nickel.
+  - Versions 1.3.0 and 1.3.1 also hook power-off. If Screensaver has replaced Kobalt's hook, Kobalt reconnects its save gate through Screensaver's call-through pointer. Both load orders retain Screensaver's image preparation and block new Kobalt saves before Nickel powers off. This also applies to battery-low software shutdown.
+  - Other NickelHook mods can forward power-off calls between Kobalt, Screensaver and Nickel. Kobalt checks their declared callbacks without changing them. If a callback loops or Kobalt cannot verify the path to Nickel, the reader stays unavailable for that startup attempt and records `screensaver-power-hook` with `ready=false`.
 
 - Select **Stock** when Nickel Screensaver should supply the image.
   - The Kobalt options display their own image above Nickel's sleep view. Nickel Screensaver 1.3.1 recognizes only Nickel's built-in reader for its reading-page overlay. Kobalt can use the same PNG files directly in its own overlay mode.
@@ -26,6 +29,7 @@ Saving a highlight immediately before sleep finishes the accepted save before ha
   - When Kobalt shows its own sleep screen, it requests a full flashing refresh with the first cover frame if the outgoing page had a large illustration, visible color on a color panel, or an open image.
   - A plain text page in Kobalt needs no extra flash. When returning from Nickel Home, My Books, the browser or a native dialog to a Kobalt sleep cover, Kobalt always requests a full flash.
   - If Kobalt cannot identify the outgoing screen, it requests the full refresh. Battery and clock updates do not request this cleanup again.
+  - On monochrome MediaTek and i.MX6SLL Kobos, Kobalt requests hardware dithering for sleep and power-off previews and full sleep images. Other i.MX models, Sage and the original Elipsa use Kobo's software dithering on firmware 4. The request keeps the existing refresh area and flash policy. Colour models and the Nia on firmware 6 keep their normal rendering.
   - On Kobo, a change in charging percentage repaints the area around the changed digits and battery icon, even when Nickel displays the sleep image rotated.
   - While Kobo's awake PIN screen is visible, Kobalt lets Kobo receive orientation sensor readings so the PIN screen can rotate.
   - Kobalt keeps the saved reading orientation and stays hidden. Returning to sleep blocks those readings again. After wake, Kobalt waits for Nickel's sleep or PIN view to close and for USB storage to finish remounting.
@@ -42,6 +46,7 @@ Saving a highlight immediately before sleep finishes the accepted save before ha
 - On Kobo and Tolino, Settings > System > Sleep screen while reading opens the Lock screen gallery. It shows four previews per page with the current book and reading progress. Tap a preview to save it and close the gallery.
 - The first page offers **Stock** on Kobo and Tolino, followed by Custom, Reading page and Bookmark. On Kindle, Custom comes first.
   - The setting also applies outside the reader, such as on Home and in My Books, when Kobalt opened Nickel's last-read book. Nickel chooses the book from its in-memory library. If it chooses an unread or finished book, Kobalt still honors that book’s privacy setting. A public unread or finished book uses Nickel’s screen.
+  - Outside the reader, Kobalt keeps the current portrait direction, including upside down. From landscape, it uses upright portrait. If the device powers off while asleep, the power-off screen keeps the same direction.
   - Kobalt then draws the screen at sleep or power-off from current data: the book's saved position for its status, Nickel's progress, title, author and full-size cover, and the wallpaper folder.
   - Nickel's progress matches My Books, also after reading the book in Nickel's own reader. While Nickel's own reader shows a book, Nickel keeps its own sleep screen.
 - Reading page and PNG over text dim Nickel's current screen, such as Home, and draw the status over it. PNG over text adds a PNG from the same folders as in the reader. If Kobalt cannot capture that screen, it uses the cover. Without a cover or wallpaper, the status stays on blank paper.
@@ -69,16 +74,16 @@ Saving a highlight immediately before sleep finishes the accepted save before ha
 - Battery changes redraw only each design's status area.
 
 - Custom combines one background with one status.
-  - The backgrounds are Book cover, Reading page, PNG over page, Wallpaper and Blank. The statuses are None, Bookmark, Card, Seal, Stamp, Pill and Caption. Tap Custom in the gallery to open its editor.
-  - The editor shows the screen large, with a Background row and a Status row that step through the choices. Each row shows its place in the list, such as 2 of 7.
+  - The backgrounds are Book cover, Reading page, PNG over page, Wallpaper and Blank. The statuses are None, Random status, Bookmark, Card, Seal, Stamp, Pill and Caption. Tap Custom in the gallery to open its editor.
+  - The editor shows a large preview. The Background and Status rows center the choice and its position between the arrows, as in Reading page (2 of 5). Long wallpaper names end with an ellipsis so the position stays visible.
   - Done saves Custom and returns to the gallery with Custom chosen. The first time the editor opens, it starts from the chosen design when that design is a background with one status.
   - Same screen for sleep and power off is on by default. Turn it off to edit a separate power-off screen with the Sleeping and Powered off buttons. Charging uses the sleeping screen.
   - A Custom screen with a hidden book keeps its status over the neutral background and leaves out its wallpaper and PNG.
 
 - On Kobo and Tolino, put PNG and JPEG wallpapers in `.adds/kobalt/wallpapers` on the device. Kindle has no wallpaper folder or wallpaper help button.
-  - The question button in the editor's header explains this. Kobalt records the previous value when it adds its folder. Uninstall restores that value if the setting still matches what Kobalt wrote.
+  - The question button in the editor's header explains this.
   - Kobalt adds `.adds/kobalt` to Nickel's `ExcludeSyncFolders` setting when it starts, so these images and the PNGs for PNG over text stay out of My Books. It keeps any exclusion that is already set, and does nothing when that already covers `.adds/kobalt`.
-  - Removing Kobalt takes its part out again. The Background row has one stop for each file and a Random wallpaper stop before them. Random picks a file at random again after each wake, which can be the same one.
+  - Uninstalling Kobalt leaves this exclusion in place. Kobalt's covers and images stay on the drive, and Nickel would otherwise list each one as a book. The Background row has one stop for each file and a Random wallpaper stop before them. Random picks a file at random again after each wake, which can be the same one.
   - Kobalt decodes wallpapers off the reading thread when a book opens, and again after wake only for Random. They are scaled to cover the screen within the image limit. The Custom editor decodes a wallpaper at the size of its preview.
   - A wallpaper fills the screen and is cropped at its longer side. Without a usable wallpaper, the reading page stands in, as for a book without a cover.
 
@@ -96,13 +101,12 @@ Saving a highlight immediately before sleep finishes the accepted save before ha
   - Put your PNGs directly in `.adds/kobalt/screensaver` or `.adds/screensaver` on the Kobo drive. Kobalt chooses from both folders and can use either one on its own. It does not require Nickel Screensaver or use its wallpaper subfolders.
   - If neither folder has a usable PNG, tapping its preview explains where to add one. An existing PNG selection falls back to the dimmed reading page until an image is available.
 
-- Settings > System has a Power management section with Smart Wi-Fi power saving on hosts that can turn Wi-Fi off for it.
-  - Kobo currently hides the section (`wifiPowerSaverReleased` in `src/hosts/kobo/common/reader_host_services.cpp`). Settings cleanup removes any saved choice, so the saver stays off.
-  - When enabled, the saver turns Wi-Fi off when a book opens and when the device sleeps; see [Power mechanisms](../power-mechanisms.md) for the rules at sleep.
-  - When a book opens and Wi-Fi is on, Kobalt turns Wi-Fi off through Nickel before the book takes input. The book must be one that Kobalt would sync with KOSync, and automatic KOSync must be off or not set up.
-  - Wi-Fi stays on for store books and books from services that sync through Nickel's own sync, because Nickel uploads their position. It also stays on with automatic KOSync, while Bluetooth is on or its state is unknown, and while Nickel syncs.
+- Settings > System > Power Savings offers Smart Wi-Fi power saving on supported Kobo firmware 4 devices. It defaults to on.
+  - The saver checks Wi-Fi after the final sleep sync. It can also skip Nickel's automatic reconnect on wake. See [Power mechanisms](../power-mechanisms.md) for the rules.
+  - Opening a book leaves Wi-Fi on. Nickel can block a page turn while it shuts Wi-Fi down.
+  - The saver leaves Wi-Fi alone for books that Nickel syncs, while Bluetooth is on or its state is unknown, while a connection or sync is active, and after the user turns Wi-Fi on in the current book.
   - Nickel turns Wi-Fi off by itself after about two minutes without network traffic. Firmware 4.x also waits until 15 minutes after its last Bluetooth activity signal.
-  - Nickel sends one when it starts and when its own reader opens a book, whether Bluetooth is on or not, so Wi-Fi can stay on for about 15 minutes. Opening a book in Kobalt does not send one.
+  - Nickel sends one when it starts and when its own reader opens a book, even with Bluetooth off. Opening a book in Kobalt sends none. On [supported firmware 4 builds](../validation/kobo.md#pewter-the-fake-nickel), Kobalt can ask Nickel to retry its idle check while reading when Bluetooth is off. This works independently of the power saver.
   - Desktop previews do not show the setting.
 
 - The gallery replaces the separate Sleep indicator setting.
@@ -117,14 +121,15 @@ Saving a highlight immediately before sleep finishes the accepted save before ha
   - Nickel's browser lies over the page, or covers it, as Nickel's own views do. A reader that is its own window hides while the browser shows and returns when it closes.
 
 - A confirmed USB connection first saves the open book: the position, reading time, Nickel's progress and queued bookmarks and highlights.
-  - Kobalt gives this save at most three seconds. A save that fails gets the usual attempts and no Retry dialog. When the save ends or the time is up, Kobalt drops the saves that have not started.
+  - For a local document, the Library saves only Kobalt’s records. Shared books use the same save as in My Books. USB can replace an open Retry prompt with a new save. If power-off starts during the USB save, it waits for the same save.
+  - Kobalt gives this save at most three seconds. Kobalt tries to save the reading position even if all bookmark or highlight retries fail. A save that fails gets the usual attempts and no Retry dialog. When the save ends or the time is up, Kobalt drops the saves that have not started.
   - A write or annotation export already using storage must finish and its files must close before Nickel can export storage. If the three seconds pass, recent changes can be lost.
-  - A book that is still opening, or one that is already closing, releases at once without the final save. This also applies when Nickel starts USB without asking. Reopen the book from the library afterwards.
+  - A book that is still opening releases without the final save. For books opened through Nickel, Kobalt also skips the final save if it is already releasing the book or if Nickel starts USB without asking. Reopen the book from the library afterwards.
 
 - Power-off, low-battery power-off and reboot first save the open book, as USB does.
   - While the reader is visible, a Shutting down or Restarting notice covers the page during the save. Kobalt gives the save at most ten seconds. A failed save gets the usual attempts and no Retry dialog.
   - When the save ends, Kobalt closes its profile and Nickel continues. When the ten seconds pass, Kobalt blocks new profile and native writes without waiting for a running write, and Nickel continues. Recent changes can then be lost.
   - Kobalt draws the configured power-off screen before the save, including when the device powers off from sleep.
-  - When the standalone application exits, Kobalt stops its engine worker before releasing any remaining cached engine documents.
+  - When the application exits, Kobalt stops its engine worker before releasing any remaining cached engine documents.
 
 - The Use Kobo screen preview follows Kobo’s current cover visibility, full-screen cover and information-panel settings. It represents the native layout with the open book’s cover and progress. Kobo draws the actual sleep and power-off screens.

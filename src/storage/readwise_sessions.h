@@ -1,5 +1,6 @@
 #pragma once
 #include <QJsonObject>
+#include <QSet>
 #include <QString>
 
 namespace kobalt::storage {
@@ -13,7 +14,8 @@ struct ReadwiseSessionRecord
 
 // Called only on the profile writer. Each delivery is a separate optional
 // profile record, so an interrupted upload cannot alter local reading history.
-bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record, bool *found);
+bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record, bool *found,
+                         const QSet<QString> &skipped = {});
 bool saveReadwiseSessionDelivery(const QString &directory, const QString &id,
                                  const QJsonObject &delivery, bool confirmed = false);
 } // namespace kobalt::storage

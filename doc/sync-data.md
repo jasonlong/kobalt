@@ -35,11 +35,15 @@ The page turn must never wait for storage. All writes to Nickel's database use N
 
 It checks for a changed committed position after Nickel's signals: the sync manager's `finished()` and `userProfileUpdated()`, and USB `doneProcessing()` and unplug. When these signals are connected, the read when a book opens counts as the first check (`NativeProgress::readOpening`). It clears the pending change before its query, so a signal that arrives during or after the read starts a check. A failed opening read leaves the first check pending. While the reader is open, the storage worker reads the committed row. The interface thread decodes the position when the result arrives. A newer sync notification or lifecycle read or write supersedes an outstanding poll. A signal that arrives while the device sleeps is checked at wake. Only when these signals cannot be connected does a one-minute check repeat it, and Kobalt logs `native-progress-signals-unavailable`. If another device moved the position, the reader asks before it moves (see [Progress sync](reader/sync.md)).
 
+On open and wake, `NativeProgress::requestBookmark` checks `BookmarkSyncManagerBase::syncReadingState` for books that use Kobo sync. It calls `SyncManagerBase::getBookmark` on Nickel's sync manager. Nickel contacts its configured server for this book. This works independently of a full library sync. Sideloaded books and Tolino skip this request.
+
+Nickel delivers the reply through `bookmarkRequestSuccess(Volume)`. This signal does not commit the bookmark to Nickel's database. Kobalt decodes the returned volume and offers a different position only if it belongs to the open book and is newer than the saved position. Until the reader chooses, Kobalt protects the reply from writeback. The next save still checks the committed row under Nickel's lock.
+
 ## What Kobalt writes to Nickel
 
 ### Reading status at opening
 
-`NativeProgress::markReading`, both packages. Under Nickel's transaction (`DatabaseAdapter::beginTransaction`), `VolumeManager::updateFields` sets `ReadStatus = 1`, `FirstTimeReading = false`, `ReadStateSynced = false` and `HideFromHomePage = false`, as Nickel's `updateReadingStatus` does on firmware 4.46 and 6.0. On firmware 6, reopening a Kobo Stack book already marked as reading preserves its sync flag. It does not change the position, the percentage, the estimates or `DateLastRead`. It runs once, before the reader takes input, and does not retry.
+`NativeProgress::markReading`, both packages. Under Nickel's transaction (`DatabaseAdapter::beginTransaction`), `VolumeManager::updateFields` sets `ReadStatus = 1`, `FirstTimeReading = false`, `ReadStateSynced = false` and `HideFromHomePage = false`, as Nickel's `updateReadingStatus` does on firmware 4.46 and 6.0. On firmware 6, reopening a Kobo Stack book already marked as reading preserves its sync flag. For a sideloaded book on Kobo, Kobalt checks the row in the same transaction. If all the fields it would set already match, it commits without calling `updateFields`. This avoids a redundant volume change notification. An unknown flag still requires a write. Opening does not change the position, the percentage, the estimates or `DateLastRead`. It runs once, before the reader takes input, and does not retry.
 
 ### Position and progress
 
@@ -185,8 +189,8 @@ A book whose Nickel content ID is not a `file:///` path came through Nickel's sy
 - `platform.native-progress` and `model.reading-progress`: progress signals and position rules.
 - `lifecycle.closeWritesPositionBeforeNativeTime` and `lifecycle.sleepWritesPositionBeforeNativeTime`: the progress write comes before the reading-time finish at close and sleep, and the failure handling of both. The Kobo session itself runs only on Nickel; check it on Kobo devices running firmware 4 and 6.
 - `pewter.event-history`, in both Kobo SDKs: the 10,000 trigger, whole-session retention, malformed histories, preserved fields and event-thread guard.
-- `pewter.progress`, in both Kobo SDKs: the status at opening, the position and progress write, the recent book at close, and their failure paths, as described above. It runs the firmware adapters against [pewter](validation/kobo.md#pewter-the-fake-nickel), a fake Nickel, with `bash cmake/kobo/build.sh qt5 --check` and `qt6 --check`.
-- Firmware behavior, such as the upload format and the analytics conditions, cannot be checked by the native tests or pewter. Check it on a device or an emulated Nickel after a firmware or code change, against a local sync server: the stored row after sleep and close, the `PUT .../state` body, and the `AnalyticsEvents` rows and their upload.
+- `pewter.progress`, in both Kobo SDKs: the status at opening, bookmark requests and replies, the position and progress write, the recent book at close, and their failure paths, as described above. It runs the firmware adapters against [pewter](validation/kobo.md#pewter-the-fake-nickel), a fake Nickel, with `bash cmake/kobo/build.sh qt5 --check` and `qt6 --check`.
+- Firmware behavior, such as the upload format and the analytics conditions, cannot be checked by the native tests or pewter. Check it on a device or an emulated Nickel after a firmware or code change, against a local sync server: the per-book `GET .../state` on open and wake, the choice for a newer position, the stored row after sleep and close, the `PUT .../state` body, and the `AnalyticsEvents` rows and their upload.
 
 When a Nickel symbol that Kobalt resolves at run time is missing on a new firmware, the matching write is skipped or refused. The required ones are listed in each `Api::ready()` in the native files. Optional ones, such as `Volume::setCurrentChapterProgress`, are checked where they are used.
 
@@ -196,16 +200,26 @@ Kobalt uses the KOSync protocol on Kobo, Kindle, PocketBook, Android and desktop
 
 ### What is sent
 
-Kobalt talks to the KOSync server over HTTPS with the standard KOSync protocol:
+Kobalt signs in with `GET /users/auth` and sends the same credentials with sync requests. After successful sign-in, it saves them in [`kosync.json`](storage/sync-and-android.md#kosync-account).
 
-- To sign in, it sends the user name and the MD5 hash of the password, in the headers `x-auth-user` and `x-auth-key`. The password itself is never stored or sent.
-- To read the server's position, it sends `GET /syncs/progress/{document}`.
-- To save its own position, it sends `PUT /syncs/progress` with five values:
-  - `document`: the book's identifier. By default this is an MD5 hash of parts of the file. With filename matching, it is the MD5 hash of the file name.
-  - `progress`: the position in the book, as a CREngine XPointer. For an EPUB book it starts with `/body/DocFragment[N]/body/`. See [Progress sync](reader/sync.md#document-matching-and-metadata).
-  - `percentage`: how far into the book, from 0 to 1.
-  - `device`: the device name, for example "Kobo Libra Colour (Kobalt)".
-  - `device_id`: a random identifier for this installation.
+- Standard KOSync sends the username in `x-auth-user` and a reusable MD5 hash of the password in `x-auth-key`. HTTPS is the default. HTTP sends the credentials and all sync data without encryption.
+- Calibre-Web Basic authentication requires HTTPS. Kobalt encodes `username:password` in Base64, adds the `Basic ` prefix and saves the result. It sends this value in the `Authorization` header. Anyone who can read the saved value can recover the password.
+
+Kobalt reads the server's position with `GET /syncs/progress/{document}`. Each `PUT /syncs/progress` upload includes these fields:
+
+- `document`: the book's identifier. By default this is an MD5 hash of parts of the file. With filename matching, it is the MD5 hash of the file name.
+- `progress`: the position in the book, as a CREngine XPointer. For an EPUB book it starts with `/body/DocFragment[N]/body/`. See [Progress sync](reader/sync.md#document-matching-and-metadata).
+- `percentage`: how far into the book, from 0 to 1.
+- `device`: the device name, for example "Kobo Libra Colour (Kobalt)".
+- `device_id`: a random identifier for this installation.
+
+**Send document metadata** adds a `metadata` object to the progress upload when values are available. It can contain the file name (`filename`), title (`title`) and authors (`authors`). [Deferred Android uploads](storage/sync-and-android.md#android-deferred-kosync) omit metadata if it makes the job too large.
+
+When you first set up [CrossPoint Sync](reader/sync.md#crosspoint-annotations), Kobalt selects both **Send document metadata** and **Sync highlights, notes and bookmarks**. You can turn either off before confirming. Annotation sync uses separate requests for eligible EPUB and KEPUB books:
+
+- `/api/v1/clippings/{document}` exchanges highlighted text, its location, chapter, creation time, color and notes. Kobalt sends note edits with `PATCH /api/v1/clippings/{document}/{id}`.
+- `/api/v1/bookmarks/{document}` exchanges bookmark positions, percentages, excerpts and names.
+- Both use item identifiers to sync edits and deletions.
 
 ### Where it lives in the code
 
@@ -216,7 +230,7 @@ Kobalt talks to the KOSync server over HTTPS with the standard KOSync protocol:
 - `src/app/reader/controllers/kosync_controller.cpp`: when the reader syncs.
 - `src/hosts/kobo/common/native_sync_network.*`: on Kobo, how the connection is made through Nickel's Wi-Fi.
 - `src/hosts/kindle/network.cpp`: how Kindle checks for a Wi-Fi connection and restores the radio after a silent sync.
-- `kosync.json`: the saved account and its settings. See [Storage compatibility](storage.md).
+- `src/reading/clipping_ranges.cpp` prepares CrossPoint highlight and bookmark uploads.
 
 ### How it touches Nickel
 

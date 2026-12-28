@@ -1,5 +1,5 @@
 #pragma once
-#include "buttons.h"
+#include "ui/controls/buttons/button.h"
 
 namespace kobalt::ui {
 void paintPageThumbnail(QPainter &painter, const QRect &card, const QImage &image, bool bookmarked,
@@ -8,7 +8,10 @@ void paintPageThumbnail(QPainter &painter, const QRect &card, const QImage &imag
 class PageThumbnail : public Button
 {
 public:
-    using Button::Button;
+    PageThumbnail(ControlIcon direction, QWidget *parent) : Button(parent), arrow(direction) { }
+
+    void setCardGeometry(const QRect &bounds);
+    bool containsPoint(QPoint parentPoint) const;
     void setImage(const QImage &source);
     bool bookmarked = false;
 
@@ -16,6 +19,8 @@ protected:
     void paintEvent(QPaintEvent *) override;
 
 private:
+    ControlIcon arrow;
+    QRect card;
     QImage image;
 };
 } // namespace kobalt::ui

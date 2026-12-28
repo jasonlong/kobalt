@@ -1,39 +1,46 @@
 # KOSync checks
 
-`desktop.settingsZenPage` opens Automatic sync from Zen before the Sync settings page has been visited. A signed-in account can enable automatic sync and change its schedule. It forces a schedule save to fail, checks that the switch returns to its saved position, and retries. It reads back the stored choices and verifies that the account controls stay unbuilt.
+Label `kosync`. Build `mac-tests`, then run `ctest --preset mac -L kosync` from the repository root. `ctest --preset mac -N -L kosync` lists its tests.
+
+`lifecycle.kosyncCrosspointUpgrade` opens a book with a beta 12 account and checks that automatic progress sync offers annotation sync once even when the reader releases Wi-Fi after sync. To check a real upgrade, sign in to a test CrossPoint server in beta 12. Reopen the same profile and EPUB in the new build without visiting Settings. Cancel the offer, restart and verify that the offer stays dismissed. Repeat with a fresh copy of the beta 12 profile and accept. Only the opted-in profile should import a highlight from the server.
+
+`lifecycle.kosyncCrosspointFallback` checks the warning and saved server type when a manually selected CrossPoint server returns an incompatible page. A temporary server failure keeps annotation sync enabled. An incompatible response switches later syncs to progress only.
+
+`lifecycle.kosyncCrosspointClippings` uses a local HTTP server and a synthetic EPUB for the CrossPoint confirmation, passage checks and two-way changes. Set `KOBALT_CROSSPOINT_TEST_PORT` only for a disposable CrossPoint Sync server on 127.0.0.1 with the test account `reader` and an authentication key of 32 lowercase a characters. Start with an empty database for each run. Two profiles edit and delete annotations in both reconnect orders. The test covers the review list, changes during review, lost replies and conflicts between edits and deletions. The toolbar reports conflicts without opening the comparison. Review changes in Settings lets the reader choose a version or defer the choice. The `kosyncManual` gallery case checks that both long notes have previews. It opens each copy, switches tabs, checks that each tab remembers its page and returns to the comparison. The Android pause check uses the native reader with the progress job held in the test. It does not simulate Android scheduling.
+
+`desktop.settingsZenPage` opens Sync mode from Zen before the Sync settings page has been visited. A signed-in account can enable automatic sync and open Automatic sync settings to change its schedule. It forces a schedule save to fail, checks that the switch returns to its saved position, and retries. It reads back the stored choices and verifies that the account controls stay unbuilt.
 
 `desktop.fastKosyncChoice` opens a synced passage choice for another chapter while reading in Fast mode. It checks the direction, chapter name and whole-book page graph, and that the current position stays on screen.
-
-Label `kosync`. Build `mac-tests`, then run `ctest --preset mac -L kosync` from the repository root. `ctest --preset mac -N -L kosync` lists its tests.
 
 These checks cover KOSync accounts, automatic and manual sync, sync moments and intervals, Wi-Fi connection and release, the Wi-Fi power saver, the Wi-Fi status indicator, the sync client and the KOSync settings controls. They use a controlled network transport, stalled loopback servers and substituted native Wi-Fi calls. The widget keyboard in the account editors is covered in [Widget keyboard](keyboard.md).
 
 | Test | Checks |
 | --- | --- |
-| `model.kosync` | The sync client: document identity, accounts, schedule, the opt-in document metadata, responses, retries and hostname lookups |
 | `model.readwise` | Direct Reader API transport, conservative paginated book discovery, selected links, original-file URL checks, fractional progress, phone-change conflicts and persisted local acknowledgements |
 | `model.readwise-sessions` | Completed-session fractions and timing, Books matching, feed publication, durable acknowledgements and duplicate protection after lost responses or rejected requests |
 | `desktop.kosyncReadwise` | Service selection, the masked token editor, searchable book linking and library selection across gallery viewports |
-| `model.sync-coordinator` | Book-scoped attempts, late connection answers, hidden readiness, final-upload handoffs and the reader's document metadata in uploads, without a reader window |
+| `model.kosync` | The sync client: document identity, accounts, schedule, setup confirmation, document metadata, responses, retries and hostname lookups |
+| `model.sync-coordinator` | Book-scoped attempts, cancelled and stale smart sync comparisons, equivalent positions, late connection answers, hidden readiness, final-upload handoffs and the reader's document metadata in uploads, without a reader window |
 | `desktop.syncChoiceView` | The choice's scales and their thresholds, the jump label, chapter starts and parents in nested contents, and the sync time text, with a long synthetic book |
 | `desktop.kosyncChoice` | The real asynchronous forward, backward and longer forward choice: titles, actions and focus, the scale, view height, visible bounds and card fit across gallery viewports and text scales |
-| `component.kosync-ui` | The KOSync Settings tab with the Send document metadata checkbox, the Automatic sync sheet, the password editor, late editor callbacks and the sync notice |
+| `component.kosync-ui` | The KOSync Settings tab with the Send document metadata checkbox, the Sync mode picker, the separate automatic settings sheet, the password editor, late editor callbacks and the sync notice |
 | `platform.native-sync-network` | The Kobo connection controller, Wi-Fi release, the Kobo side of the Wi-Fi power saver and the hold on Nickel's background connections |
 | `lifecycle.kosyncAccountGating` | No sync work without a usable account, and the toolbar sync button |
 | `lifecycle.kosyncReadwiseStore` | Explicit Reader linking and position choice on a Kobo-managed book |
-| `lifecycle.kosyncSignInValidation` | Missing password, retries with retained drafts after a failed sign-in, unchanged account edits, and clearing the draft on sign-in and sign-out |
+| `lifecycle.kosyncAutoApplyForward` | Automatic jumps, fully manual choices and smart sync from the toolbar and Sync now. Checks repeated taps while Settings is open, upload contents, missing and matching positions, the same device, misleading percentages and unknown order. |
+| `lifecycle.kosyncSignInValidation` | Missing password, retries with retained drafts after a failed sign-in, paused setup, manual confirmation, account edits and clearing the password draft |
 | `lifecycle.kosyncPasswordSleep` | Sleep dismisses the editor and clears its draft before wake |
 | `lifecycle.kosyncBackgroundWifi` | Periodic syncs and their silent Wi-Fi connection |
 | `lifecycle.kosyncWifiRelease` | Which syncs release their Wi-Fi request when they end |
 | `lifecycle.kosyncMoments` | Each sync moment switched off |
 | `lifecycle.kosyncNetwork` | The wait for a connection before HTTP |
-| `lifecycle.kosyncOpening`, `lifecycle.kosyncFinal` | Opening, close and sleep syncs against a stalled server |
+| `lifecycle.kosyncOpening`, `lifecycle.kosyncFinal`, `lifecycle.kosyncHome` | Opening, close, sleep, PocketBook Home and same-book resume with stalled and controlled replies. Check background execution on [PocketBook hardware](pocketbook.md). |
 | `lifecycle.kosyncSleepSavesSyncTime` | Sleep saves the sync time, also when the sleep sync ends after the reader sleeps |
 | `lifecycle.kosyncMissingProgress` | First uploads after absent progress, with no upload on route, authentication or server errors |
 | `lifecycle.kosyncFailure` | Failed progress reads and uploads retain the specific error, fit its guidance and keep local progress |
 | `lifecycle.kosyncManualToolbar`, `lifecycle.kosyncManualConnection` | Manual sync, its Syncing notice, and cancellation of the active request and deadline |
 | `lifecycle.kosyncDialogResume` | A successful response waits under a native dialog, then resumes without another fetch when the host releases input |
-| `lifecycle.wifiPowerSaver`, `lifecycle.wifiPowerSaverAtSleep` | When the reader asks the host to turn Wi-Fi off |
+| `lifecycle.wifiPowerSaver`, `lifecycle.wifiPowerSaverAtSleep` | First paint before shutdown, default and saved choices, manual Wi-Fi control, Bluetooth, automatic sync, final sleep sync and cancellation on wake |
 | `lifecycle.wifiStatus` | The Wi-Fi indicator in the status strip |
 
 `session.reader-session`, in [Startup and reading](reading.md), checks the sync digests and position imports of an opened book.
@@ -46,7 +53,7 @@ The interval clock uses one origin for each book opening. Failed and backward ho
 
 ## Progress API contract
 
-The client uses the KOReader v1 API with `Accept: application/vnd.koreader.v1+json`. Standard KOSync uses `x-auth-user` and the password MD5 in `x-auth-key`. Detected Calibre-Web Automated and NextGen servers use Basic over HTTPS, including from Android deferred sync. Sign-in checks the product using credential-free requests on the configured origin and preserves the proxy prefix. An unrecognized server keeps the entered sync endpoint and uses standard KOSync. Requests do not follow redirects or disable TLS checks. `model.kosync` checks HTTP account persistence, prefixed authentication, progress reads and uploads, plus a real loopback HTTP sign-in and redirect rejection.
+The client uses the KOReader v1 API with `Accept: application/vnd.koreader.v1+json`. Standard KOSync uses `x-auth-user` and the password MD5 in `x-auth-key`. Detected Calibre-Web Automated and NextGen servers use Basic over HTTPS, including from Android deferred sync. Auto-detect checks public HTML without credentials and preserves the proxy prefix. After standard authentication on an unidentified custom server, Kobalt requests `GET /api/v1/bookmarks/{document}?cursor=0&limit=1` with the account headers. It uses 32 zeros for the document ID. A version 2 bookmark page that echoes this ID identifies CrossPoint even when the website redirects. The probe has a 1.5-second timeout and a 128 KiB response limit. An unrecognized server keeps the entered sync endpoint and uses standard KOSync. Requests do not follow redirects or disable TLS checks. `model.kosync` checks HTTP account persistence, prefixed authentication, progress reads and uploads, plus a real loopback HTTP sign-in and redirect rejection.
 
 | Request | Successful response |
 | --- | --- |
@@ -102,7 +109,13 @@ The sync coordinator owns request cancellation, deadlines, waiting responses, co
 
 ## Android pause and retries
 
-Android's Gradle unit test `org.kobalt.android.KosyncWorkTest` checks retained remote comparisons, changed remote positions from this and other devices, consecutive worker uploads, absent progress, malformed responses and exclusive foreground/worker ownership. Run `./gradlew testDebugUnitTest` in the generated Android build after building the APK. These checks do not establish Android scheduler timing, process-death recovery or OEM battery behavior. WorkManager uses a connected-network constraint and exponential backoff; Android 12 and newer use expedited work, with ordinary scheduling when its quota is exhausted. Android 9–11 use ordinary scheduling without a foreground service or notification. The Java checks inspect the actual work requests for both API ranges. They also check the same narrowly accepted Grimmory missing-progress rows and upload acknowledgements as the foreground client, including rejection of ambiguous responses.
+`lifecycle.kosyncPause` rejects the first progress handoff, accepts the next checkpoint of the same pause and checks that further checkpoints queue nothing until resume. `lifecycle.kosyncCrosspointFallback` checks that retrying a rejected progress handoff does not repeat the annotation pull. These tests simulate the host response. WorkManager can still fail after accepting a request.
+
+`KosyncWorkTest.oversizedPauseMetadata` checks that a long author list can be omitted without dropping progress, the account policy or the last acknowledged position. It covers both the snapshot byte limit and WorkManager's encoded size limit. An oversized comparison still blocks the upload.
+
+Android's Gradle unit test `org.kobalt.android.KosyncWorkTest` checks retained remote comparisons, changed remote positions from this and other devices, consecutive worker uploads, absent progress, malformed responses and exclusive access to progress sync between the foreground reader and worker. Run `./gradlew testDebugUnitTest` in the generated Android build after building the APK. These checks do not establish Android scheduler timing, process-death recovery or OEM battery behavior. WorkManager uses a connected-network constraint and exponential backoff; Android 12 and newer use expedited work, with ordinary scheduling when its quota is exhausted. Android 9–11 use ordinary scheduling without a foreground service or notification. The Java checks inspect the actual work requests for both API ranges. They also check the same narrowly accepted Grimmory missing-progress rows and upload acknowledgements as the foreground client, including rejection of ambiguous responses.
+
+For the CrossPoint runtime check, use a temporary Android 36 ARM64 emulator, the debug APK and a disposable CrossPoint Sync server. Forward the server with `adb reverse`. Open `tests/fixtures/figure-caption.epub` with automatic sync and annotation sync enabled. Disconnect the forward and add a highlight on the server. Send the app to the background, wait for the progress worker to report a retry, restore the forward and return to the same page. Check the passage and note in Annotations. Repeat with an offline deletion in Kobalt. Check the server ID and deletion flag after returning and again after another sync. For process death, kill the background app with `adb shell am kill` before restoring the forward. Confirm the process ID changes and the server receives the deletion when the book reopens.
 
 A headless Android 36 ARM64 runtime check uses the production debug APK, the checked-in EPUB and a stateful local HTTP fixture. It checks pause and screen-lock uploads, a later changed position after a previous worker upload, offline work followed by automatic upload after connectivity returns, and a queued retry after background process death and a real emulator reboot. Recovery must complete without opening a reader activity. A newer remote position must permit a GET but no PUT. The boot ID, process IDs, WorkManager work ID/state and server traffic provide the evidence. This does not cover OEM battery policies, physical radios, a PIN-protected user before unlock, force-stop, or other Android API levels.
 

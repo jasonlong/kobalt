@@ -8,6 +8,8 @@
 #include <QSet>
 
 namespace kobalt {
+class ZipResourceIndex;
+
 // Lists archive members and checks decoded obfuscated fonts with FreeType.
 // Other payloads come from the selected resource adapter.
 class Publication
@@ -18,9 +20,12 @@ public:
     bool protectedBook() const { return protected_; }
 
     static QString packagePath(const QByteArray &container);
+    // One named resource with no archive or package document.
+    static Publication document(const QString &name, const QByteArray &bytes);
 
     bool inspect(const QByteArray &source, QString *error, OpeningResult *result = nullptr);
-    bool inspect(QIODevice &source, QString *error, OpeningResult *result = nullptr);
+    bool inspect(QIODevice &source, QString *error, OpeningResult *result = nullptr,
+                 ZipResourceIndex *index = nullptr);
 
     const QMap<QString, qint64> &sizes() const { return sizes_; }
 
@@ -28,7 +33,8 @@ public:
 
     const QSet<QString> &skippedFonts() const { return skippedFonts_; }
 
-    // SHA-256 of the file length, the ZIP directory and its end record. The
+    // For documents, SHA-256 of the name and contents. For archives, SHA-256
+    // of the file length, the ZIP directory and its end record. The
     // directory holds each member's CRC-32 and sizes, so an edit to any member
     // changes it without reading the whole book.
     const QByteArray &fingerprint() const { return fingerprint_; }

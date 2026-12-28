@@ -38,7 +38,7 @@
 namespace kobalt {
 namespace {
 QMutex mutex;
-std::atomic<int> retainedFontBytes{ 0 }, nativeFontBytes{ 0 }, previewBytes{ 0 };
+std::atomic<int> retainedFontBytes{ 0 }, previewBytes{ 0 };
 QString logPath, markerPath;
 bool paused = false, detailed = true;
 bool syncing = true;
@@ -75,8 +75,8 @@ struct Entry
     QString path;
     QByteArray event;
     QJsonObject fields;
-    DiagnosticSeverity severity;
-    qint64 monotonic, utc;
+    DiagnosticSeverity severity = DiagnosticSeverity::Activity;
+    qint64 monotonic = 0, utc = 0;
     qint64 boot = -1;
     quintptr thread = 0;
     bool mainThread = false;
@@ -95,6 +95,8 @@ std::thread *writer = nullptr;
 thread_local bool onWriter = false;
 bool stopping = false, writing = false, forceFlush = false;
 bool writerStartDeferred = false;
+int activeOpenings = 0;
+bool openingFinished = false;
 qint64 firstPending = 0, lastInput = 0;
 void addMemory(QJsonObject &fields);
 
@@ -149,8 +151,10 @@ bool releaseDescriptorReserve()
     return true;
 }
 
-void append(const QString &name, const QByteArray &bytes, bool sync, qint64 fileLimit, int history)
+// True only if the entire batch reached the active file and was synced.
+bool append(const QString &name, const QByteArray &bytes, bool sync, qint64 fileLimit, int history)
 {
+    bool synced = false;
     const auto path = QFile::encodeName(name);
     const int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     int fd = ::open(path.constData(), flags, 0600);
@@ -190,12 +194,13 @@ void append(const QString &name, const QByteArray &bytes, bool sync, qint64 file
                 written += count;
             }
             if (sync)
-                ::fdatasync(fd);
+                synced = ::fdatasync(fd) == 0 && written == bytes.size();
         }
     }
-    if (fd >= 0)
-        ::close(fd);
+    if (fd >= 0 && ::close(fd) != 0)
+        synced = false;
     takeDescriptorReserve();
+    return synced;
 }
 
 bool enqueue(Entry entry)
@@ -251,23 +256,27 @@ bool startWriter()
                     });
             const auto quiet = urgent ? quietMilliseconds : routineQuietMilliseconds;
             const auto longest = urgent ? maximumDelay : routineMaximumDelay;
-            const auto delay =
-                    std::min(firstPending + longest, std::max(firstPending, lastInput) + quiet)
-                    - now;
+            // A stalled opening must reach the log even if the user keeps
+            // tapping. Batch bursts of font and progress events together.
+            const auto deadline = activeOpenings
+                    ? firstPending + quietMilliseconds
+                    : std::min(firstPending + longest, std::max(firstPending, lastInput) + quiet);
+            const auto delay = deadline - now;
             const bool sampling = std::any_of(queue.begin(), queue.end(), [](const Entry &entry) {
                 return bool(entry.memorySample) || bool(entry.sample);
             });
-            if (!forceFlush && !sampling && delay > 0) {
+            if (!forceFlush && !openingFinished && !sampling && delay > 0) {
                 wake.wait(&mutex, static_cast<unsigned long>(delay));
                 continue;
             }
             std::deque<Entry> batch;
             batch.swap(queue);
             const bool sync = syncing
-                    && (forceFlush
+                    && (activeOpenings || openingFinished || forceFlush
                         || std::any_of(batch.begin(), batch.end(), [](const Entry &entry) {
                                return entry.severity != DiagnosticSeverity::Activity;
                            }));
+            openingFinished = false;
             const bool sample = now - lastMemory >= 1000;
             const bool writeSample = detailed;
             writing = true;
@@ -279,6 +288,12 @@ bool startWriter()
             bool sampled = false;
             for (const auto &entry : batch) {
                 if (entry.sample) {
+                    // A queued task can read or clear the log. Finish earlier
+                    // events first, even when they came in the same batch.
+                    if (!bytes.isEmpty()) {
+                        append(path, bytes, sync, fileLimit, history);
+                        bytes.clear();
+                    }
                     entry.sample();
                     continue;
                 }
@@ -289,11 +304,16 @@ bool startWriter()
                     continue;
                 }
                 if (entry.event.isEmpty()) {
+                    // A successful batch sync also covers this lifecycle boundary.
+                    // An empty batch still needs to sync earlier writes.
+                    bool synced = false;
                     if (!bytes.isEmpty()) {
-                        append(path, bytes, sync, fileLimit, history);
+                        synced = append(path, bytes, sync, fileLimit, history);
                         bytes.clear();
                     }
-                    append(entry.path, {}, sync, entry.fileLimit, entry.history);
+                    if (!synced || path != entry.path || fileLimit != entry.fileLimit
+                        || history != entry.history)
+                        append(entry.path, {}, sync, entry.fileLimit, entry.history);
                     continue;
                 }
                 auto fields = record(entry);
@@ -371,6 +391,18 @@ bool startWriter()
     return true;
 }
 
+// The caller holds the queue lock. Leave a rejected callback with its caller
+// so its captures are released after unlocking.
+bool enqueueTask(std::function<void()> &task)
+{
+    const bool queued = enqueue({});
+    if (queued)
+        queue.back().sample.swap(task);
+    if (startWriter())
+        wake.wakeAll();
+    return queued;
+}
+
 bool drain(int milliseconds)
 {
     if (!startWriter())
@@ -419,7 +451,6 @@ void addMemory(QJsonObject &fields)
             fields[it.key()] = it.value();
     }
     fields["private_font_bytes"] = retainedFontBytes.load();
-    fields["native_fallback_font_bytes"] = nativeFontBytes.load();
     fields["font_preview_bitmap_bytes"] = previewBytes.load();
     fields["resource_sample_monotonic_ms"] = double(monotonicMilliseconds());
     // Keep pressure evidence even in release logs. The available value is not
@@ -439,8 +470,7 @@ void addMemory(QJsonObject &fields)
     for (const auto *key :
          { "resource_sample_monotonic_ms", "rss_kib", "peak_rss_kib", "virtual_kib", "data_kib",
            "available_kib", "free_kib", "threads", "fd_count", "fd_highest", "fd_soft_limit",
-           "fd_hard_limit", "memory_pressure", "private_font_bytes", "native_fallback_font_bytes",
-           "font_preview_bitmap_bytes" })
+           "fd_hard_limit", "memory_pressure", "private_font_bytes", "font_preview_bitmap_bytes" })
         if (fields.contains(key))
             resources[key] = fields.value(key);
     const auto snapshot = QJsonDocument(resources).toJson(QJsonDocument::Compact) + '\n';
@@ -469,11 +499,6 @@ void setDiagnosticFontBytes(qint64 bytes)
 void setDiagnosticPreviewBytes(int bytes)
 {
     previewBytes.store(bytes);
-}
-
-void setDiagnosticNativeFontBytes(qint64 bytes)
-{
-    nativeFontBytes.store(int(bytes));
 }
 
 void setDiagnosticsSync(bool enabled)
@@ -584,6 +609,26 @@ void initializeDiagnostics(const QString &directory, bool verbose)
     diagnostic("startup", fields);
 }
 
+OpeningDiagnostics::OpeningDiagnostics()
+{
+    QMutexLocker lock(&mutex);
+    ++activeOpenings;
+    if (!queue.empty())
+        wake.wakeAll();
+}
+
+OpeningDiagnostics::~OpeningDiagnostics()
+{
+    QMutexLocker lock(&mutex);
+    --activeOpenings;
+    // The writer syncs any batch it already took. Request an immediate sync
+    // for the pending batch without keeping forceFlush set during reading.
+    if (!queue.empty()) {
+        openingFinished = true;
+        wake.wakeAll();
+    }
+}
+
 void diagnosticInput()
 {
     QMutexLocker lock(&mutex);
@@ -598,19 +643,8 @@ void sampleDiagnosticMemory(std::function<void(QJsonObject)> done)
     if (queue.size() < queueLimit) {
         if (queue.empty())
             firstPending = monotonicMilliseconds();
-        queue.push_front({ {},
-                           {},
-                           {},
-                           DiagnosticSeverity::Activity,
-                           0,
-                           0,
-                           -1,
-                           0,
-                           false,
-                           normalLimit,
-                           false,
-                           1,
-                           std::move(done) });
+        queue.emplace_front();
+        queue.front().memorySample.swap(done);
     }
     // Keep the owned callback queued if the worker cannot start yet.
     if (startWriter())
@@ -622,24 +656,7 @@ bool diagnosticTask(std::function<void()> task)
     QMutexLocker lock(&mutex);
     if (stopping || !task)
         return false;
-    const bool queued = enqueue(
-            { {},
-              {},
-              {},
-              DiagnosticSeverity::Activity,
-              0,
-              0,
-              -1,
-              0,
-              false,
-              normalLimit,
-              false,
-              1,
-              {},
-              std::move(task) });
-    if (startWriter())
-        wake.wakeAll();
-    return queued;
+    return enqueueTask(task);
 }
 
 void setDiagnosticsMarker(const QString &profile)
@@ -688,13 +705,10 @@ void setDetailedDiagnostics(bool value)
 namespace {
 QStringList logGenerations(const QString &log)
 {
-    const QFileInfo info(log);
-    QStringList found;
-    for (const auto &name :
-         QDir(info.absolutePath())
-                 .entryList({ info.fileName(), info.fileName() + ".previous*" }, QDir::Files))
-        found.append(info.absoluteDir().filePath(name));
-    return found;
+    QStringList paths{ log, log + ".previous" };
+    for (int generation = 2; generation <= verboseHistory; ++generation)
+        paths.append(log + ".previous." + QString::number(generation));
+    return paths;
 }
 } // namespace
 
@@ -737,24 +751,7 @@ bool sampleDiagnostics(std::function<void()> sample)
     QMutexLocker lock(&mutex);
     if (stopping || !sample || paused || (!detailed && !observer) || logPath.isEmpty())
         return false;
-    const bool queued = enqueue(
-            { {},
-              {},
-              {},
-              DiagnosticSeverity::Activity,
-              0,
-              0,
-              -1,
-              0,
-              false,
-              normalLimit,
-              false,
-              1,
-              {},
-              std::move(sample) });
-    if (startWriter())
-        wake.wakeAll();
-    return queued;
+    return enqueueTask(sample);
 }
 
 void markMemoryBase()

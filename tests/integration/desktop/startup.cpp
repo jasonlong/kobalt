@@ -1,3 +1,5 @@
+#include "app/reader/navigation/return_button.h"
+#include "ui/controls/buttons/button.h"
 #include "suite.h"
 #include "ui/style/widget_theme.h"
 
@@ -51,48 +53,44 @@ void DesktopTests::reading()
     QCOMPARE(returnTitle->parentWidget(), exit);
     QVERIFY(returnTitle->testAttribute(Qt::WA_TransparentForMouseEvents));
     QCOMPARE(returnTitle->height(), exit->height());
-    const auto originalCaption = returnTitle->text();
-    for (const auto &caption :
-         { strings::get("reader.exit"), strings::get("library.exit_to_library") }) {
-        returnTitle->setText(caption);
-        const auto image = returnTitle->grab().toImage();
-        int first = image.height(), last = -1;
-        for (int y = 0; y < image.height(); ++y)
-            for (int x = 0; x < image.width(); ++x) {
-                const auto pixel = image.pixel(x, y);
-                if (qAlpha(pixel) > 128 && (dark ? qGray(pixel) > 128 : qGray(pixel) < 128)) {
-                    first = qMin(first, y);
-                    last = qMax(last, y);
-                }
-            }
-        const auto buttonImage = exit->grab().toImage();
+    const auto checkCaption = [dark](QPushButton *button, QLabel *title) {
+        QVERIFY(title);
+        const auto caption = title->text();
+        const auto buttonImage = button->grab().toImage();
         const auto arrow =
-                returnInkBounds(buttonImage, QRect(0, 0, returnTitle->x(), exit->height()), dark);
-        const auto textArea = returnTitle->contentsRect().translated(returnTitle->pos());
+                returnInkBounds(buttonImage, QRect(0, 0, title->x(), button->height()), dark);
+        const auto textArea = title->contentsRect().translated(title->pos());
         const auto word = returnInkBounds(buttonImage, textArea, dark);
         const auto firstLetter = returnInkBounds(
                 buttonImage,
-                QRect(textArea.left(), 0,
-                      ui::interfaceTextWidth(caption.left(1), returnTitle->font()), exit->height()),
+                QRect(textArea.left(), 0, ui::interfaceTextWidth(caption.left(1), title->font()),
+                      button->height()),
                 dark);
         QVERIFY(!arrow.isEmpty() && !word.isEmpty() && !firstLetter.isEmpty());
         const int expectedGap = qRound(6 * ui::density() / 72.0);
         QVERIFY(qAbs(word.left() - arrow.right() - 1 - expectedGap) <= 2);
-        QVERIFY(qAbs(firstLetter.top() + firstLetter.bottom()
-                     + 2
-                             * (int(ui::metrics::chrome::returnArrowOffset)
-                                - int(ui::metrics::chrome::returnTitleOffset))
-                     - arrow.top() - arrow.bottom())
-                <= 2);
-        QVERIFY(last >= first);
-        QVERIFY2(qAbs(first + last - (image.height() - 1)
-                      - 2 * int(ui::metrics::chrome::returnTitleOffset))
-                         <= 2,
-                 qPrintable(QString("%1 ink center is %2 px from the toolbar center")
+        QVERIFY(qAbs(arrow.top() + arrow.bottom() - (button->height() - 1)) <= 1);
+        const int capHeight = ui::interfaceInkBounds(QStringLiteral("H"), title->font()).height();
+        const int xHeight = ui::interfaceInkBounds(QStringLiteral("x"), title->font()).height();
+        const int lift = qRound((capHeight - xHeight) / 8.0);
+        QVERIFY2(qAbs(firstLetter.top() + firstLetter.bottom() + 2 * lift - arrow.top()
+                      - arrow.bottom())
+                         <= 3,
+                 qPrintable(QString("%1 capital %2..%3, arrow %4..%5")
                                     .arg(caption)
-                                    .arg((first + last - image.height() + 1) / 2.0)));
+                                    .arg(firstLetter.top())
+                                    .arg(firstLetter.bottom())
+                                    .arg(arrow.top())
+                                    .arg(arrow.bottom())));
+    };
+    checkCaption(exit, returnTitle);
+    // The button sets the arrow gap from the caption's ink when it is constructed.
+    for (const auto &caption : { strings::get("reader.exit"), strings::get("common.back") }) {
+        kobalt::reader::ReturnButton button(caption, exit->parentWidget());
+        button.resize(button.sizeHint().width(), exit->height());
+        button.show();
+        checkCaption(&button, button.findChild<QLabel *>("readingMenuReturnTitle"));
     }
-    returnTitle->setText(originalCaption);
     auto *canvas = fixture.window.findChild<QGraphicsView *>();
     QVERIFY(canvas);
     const auto point = preset == 2
@@ -118,6 +116,61 @@ void DesktopTests::reading()
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 30000);
     QTRY_VERIFY_WITH_TIMEOUT(!fixture.state().value("busy").toBool(), 30000);
     QCOMPARE(fixture.state().value("position").toString(), position);
+    auto *reopened = fixture.window.readerWindow();
+    QVERIFY(reopened);
+    QVERIFY(fixture.click(reopened->findChild<QWidget *>("readingPage")));
+    auto *again = reopened->findChild<QPushButton *>("readingMenuReturn");
+    QTRY_VERIFY(again && again->isVisible());
+    QVERIFY(again->updatesEnabled());
+    QCOMPARE(again->grab().toImage().pixelColor(5, 5), ui::themeColors(dark).paper);
+}
+
+// Live polling must not write the explicit checkpoint report.
+void DesktopTests::pollingWithoutCheckpoint()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    auto *reader = fixture.window.readerWindow();
+    QVERIFY(reader);
+    QTRY_VERIFY(!reader->automation().inspect().value("busy").toBool());
+    reader->checkpoint();
+    QVERIFY(storage::drainWriterThread());
+    QVERIFY(storage::readJson(fixture.paths.stateReport).contains("page"));
+    QVERIFY(QFile::remove(fixture.paths.stateReport));
+    QSemaphore entered, release;
+    storage::RecordWriter blocker;
+    const auto unblock = qScopeGuard([&] { release.release(); });
+    blocker.post(
+            [&] {
+                entered.release();
+                return release.tryAcquire(1, 5000);
+            },
+            {});
+    QVERIFY(entered.tryAcquire(1, 5000));
+    QCOMPARE(fixture.state().value("page"), reader->automation().inspect().value("page"));
+    QVERIFY(!blocker.idle());
+    release.release();
+    QVERIFY(storage::drainWriterThread());
+    QVERIFY(!QFile::exists(fixture.paths.stateReport));
+}
+
+// Reject missing captures in either direction.
+void DesktopTests::hostileCaptureSets()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QJsonObject a{ { "file", "a.png" }, { "sha256", "a" } };
+    const QJsonObject b{ { "file", "b.png" }, { "sha256", "b" } };
+    QVERIFY(storage::writeJson(dir.filePath("manifest.json"), { { "images", QJsonArray{ a } } }));
+    const auto compare = [&](const QJsonArray &images) {
+        return test::hostileDifferences(dir.path(), dir.filePath("hostile"), images);
+    };
+    QVERIFY(compare({ a }).isEmpty());
+    QCOMPARE(compare({ a, b }), QStringList{ "b.png: no normal capture" });
+    QCOMPARE(compare({}), QStringList{ "a.png: no hostile capture" });
 }
 
 // Checks that a book marked finished in the Library reopens at the start and then resumes normally.
@@ -133,7 +186,7 @@ void DesktopTests::restartFinishedBooks()
     QVERIFY(fixture.state().value("page").toInt() > 0);
     fixture.window.readerWindow()->close();
     QTRY_VERIFY(fixture.window.idle());
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     QVERIFY(start && start->library());
     start->library()->markBook(QFileInfo(book).absoluteFilePath(), library::Book::Mark::Finished);
     fixture.window.openBook(book);

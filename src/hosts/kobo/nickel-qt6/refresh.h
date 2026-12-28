@@ -3,9 +3,15 @@
 #include <QRegion>
 #include <QList>
 class QBackingStore;
+class QDialog;
+class QElapsedTimer;
 class QWindow;
 
 namespace kobalt::platform {
+void setHomePressEnabled(bool enabled);
+void beginOpeningFeedback(QDialog *loading, const QElapsedTimer &press);
+void readerPageAppearing();
+void endOpeningFeedback(bool presented);
 using LookupRefreshFlags = void (*)(void *, quint64 &, const QRect &);
 extern LookupRefreshFlags nativeRefreshFlags;
 void lookupReaderRefreshFlags(void *screen, quint64 &flags, const QRect &rect);

@@ -1,4 +1,4 @@
-#include "ui/controls/text.h"
+#include "ui/controls/labels/interface_label.h"
 #include "paging.h"
 #include "widget_traits.h"
 #include "ui/style/metrics.h"
@@ -7,7 +7,9 @@
 #include "ui/style/private_text.h"
 #include "support/strings.h"
 #include "ui/input/input.h"
-#include "sliders.h"
+#include "ui/controls/sliders/range_overview.h"
+#include "ui/controls/sliders/range_slider.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "page_scrubber.h"
 #include <QApplication>
 #include <QAbstractSlider>
@@ -26,8 +28,19 @@ bool turnVisiblePageControl(QWidget *scope, int direction)
     int deepest = -1;
     auto widgets = scope->findChildren<QWidget *>();
     widgets.prepend(scope);
+    // A dialog can be a child of the list it covers. Restrict paging to
+    // the topmost blocking dialog, even if it has no arrows of its own.
+    bool blocked = false;
     for (auto *widget : widgets) {
-        if (!widget->isVisible() || !dynamic_cast<PagerBar *>(widget))
+        auto *modal = dynamic_cast<ModalOverlay *>(widget);
+        if (modal && modal->isVisible() && modal->inputBarrier()) {
+            scope = modal;
+            blocked = true;
+        }
+    }
+    for (auto *widget : widgets) {
+        if (!widget->isVisible() || !dynamic_cast<PagerBar *>(widget)
+            || (blocked && !scope->isAncestorOf(widget)))
             continue;
         int depth = 0;
         for (auto *parent = widget; parent && parent != scope; parent = parent->parentWidget())
@@ -42,7 +55,7 @@ bool turnVisiblePageControl(QWidget *scope, int direction)
         button = direction > 0 ? pager->next : pager->previous;
     if (button && button->isVisible() && button->isEnabled())
         button->click();
-    return selected;
+    return selected || blocked;
 }
 
 namespace {
@@ -53,12 +66,23 @@ class PageSwipes final : public QObject
 public:
     explicit PageSwipes(QWidget *pager) : QObject(pager), pager(pager)
     {
-        qApp->installEventFilter(this);
+        pager->installEventFilter(this);
     }
 
 protected:
     bool eventFilter(QObject *object, QEvent *event) override
     {
+        // A reader keeps several pagers in hidden panels. Only visible ones
+        // need to see input on other widgets in the application.
+        if (object == pager) {
+            if (event->type() == QEvent::Show)
+                qApp->installEventFilter(this);
+            else if (event->type() == QEvent::Hide) {
+                target.clear();
+                qApp->removeEventFilter(this);
+            }
+            return false;
+        }
         // An application-wide filter: check the event type first.
         switch (event->type()) {
         case QEvent::TouchCancel:
@@ -134,10 +158,13 @@ private:
         if (!scope || (widget != scope && !scope->isAncestorOf(widget)))
             return false;
         for (auto *ancestor = widget; ancestor; ancestor = ancestor->parentWidget()) {
+            auto *modal = dynamic_cast<ModalOverlay *>(ancestor);
+            if (ancestor != scope && modal && modal->inputBarrier())
+                return false;
             if (ancestor == pager || WidgetTraits::ownsSwipes(ancestor)
                 || qobject_cast<QAbstractSlider *>(ancestor) || qobject_cast<QLineEdit *>(ancestor)
                 || qobject_cast<QAbstractScrollArea *>(ancestor)
-                || dynamic_cast<RangeOverview *>(ancestor)
+                || dynamic_cast<RangeOverview *>(ancestor) || dynamic_cast<RangeSlider *>(ancestor)
                 || dynamic_cast<PageScrubber *>(ancestor))
                 return false;
             // The innermost paginated panel owns the gesture.

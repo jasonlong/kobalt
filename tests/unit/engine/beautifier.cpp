@@ -473,6 +473,27 @@ int main(int argc, char **argv)
     const QByteArray prose =
             " ordinary words continue through the paragraph, with enough text to distinguish prose from a heading or separator. The words keep their original order and their source anchors.";
     QString error;
+    // The marker counts trimmed UTF-16 units across inline elements.
+    // An incomplete prefix of whitespace still needs the remaining spans.
+    const QByteArray padded = "<span>" + QByteArray("&#160;").repeated(130) + "</span>";
+    for (const QByteArray end : { "x", "<span>x</span>", "&#x1F600;", "<span>y</span>" }) {
+        for (int length : { 79, 80 }) {
+            const int units = end == "&#x1F600;" ? 2 : 1;
+            const auto start = end == "<span>y</span>" ? padded : QByteArray("&#160;");
+            const auto body = "<p>" + start + QByteArray(length - units, 'a') + end + "&#160;</p>";
+            QMap<QString, qint64> sizes;
+            auto source = fixture(body, sizes);
+            EngineDocument model(test::readerFonts());
+            model.setUserStyleSheet("p[data-kobalt-beautify=body]{font-size:170% !important}");
+            require(model.openResources(source, sizes, { 1072, 1448 }, {}, &error),
+                    qPrintable(error));
+            EngineDocument plain(test::readerFonts());
+            require(plain.openResources(source, sizes, { 1072, 1448 }, {}, &error),
+                    qPrintable(error));
+            require((model.image(0) != plain.image(0)) == (length == 80),
+                    "The trimmed prose length threshold changed");
+        }
+    }
     for (bool dark : { false, true })
         for (bool wrapped : { false, true }) {
             const auto wrap = [wrapped](const QByteArray &value, int id) {

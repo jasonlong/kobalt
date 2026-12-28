@@ -8,7 +8,6 @@
 #include "native_progress.h"
 #include "native_publication.h"
 #include "platform/api/reader_orientation.h"
-#include "publication/native_resources.h"
 #include "publication/source_lease.h"
 #include "reading/reader_session.h"
 #include "storage/profile_database.h"
@@ -26,11 +25,19 @@ void ReaderCoordinator::drainReadingJobs(std::function<void()> finished)
 void ReaderCoordinator::disposeForTransition(std::function<void()> finished, bool nativeAllowed,
                                              bool usb)
 {
+    recentTarget.clear();
     environment_.cancelOpeningFontWait();
+    // Release font mappings before the engine drain that precedes USB export.
+    preparedSession.reset();
     cancelPreload();
     authorization->end();
-    if (run.fallbackAlert)
+    if (run.fallbackAlert) {
+        // The card's own handler would open the Library behind this transition.
+        ++generation;
         run.fallbackAlert->reject();
+        run.fallbackAlert.clear();
+        busy = false;
+    }
     cleanupCallbacks.append(std::move(finished));
     if (lifecycle->draining) {
         if (usb && !disposingForUsb && run.reader) {
@@ -43,11 +50,15 @@ void ReaderCoordinator::disposeForTransition(std::function<void()> finished, boo
     disposingForUsb = usb;
     saveBeforeUsb = usb && !busy;
     lifecycle->draining = true;
-    if (busy && run.reader && nativeAllowed && !lifecycle->storageBlocked()
-        && !lifecycle->shuttingDown()
-        && (lifecycle->sleepRequested() || NativeLifecycle::deviceSleeping())) {
-        sleepingOpening = run.reader;
-        sleepingOpening->setOpeningSaveState(OpeningSaveState::Sleeping);
+    if (run.reader && !usb && !lifecycle->storageBlocked() && !lifecycle->shuttingDown()) {
+        const bool asleep = lifecycle->sleepRequested() || NativeLifecycle::deviceSleeping();
+        // A revoked reader can already be waiting for Retry when sleep starts.
+        const bool revoked = !busy && !nativeAllowed;
+        if (revoked || (busy && nativeAllowed && asleep)) {
+            heldSave = run.reader;
+            if (asleep)
+                heldSave->setOpeningSaveState(OpeningSaveState::Sleeping);
+        }
     }
     const QString finalStatus = busy ? "cancelled" : "closed";
     ++generation;
@@ -82,8 +93,9 @@ void ReaderCoordinator::finishDisposal(const QString &finalStatus, bool nativeAl
             if (!saved && !usb)
                 kobalt::diagnostic("reader-disposed-unsaved", {},
                                    kobalt::DiagnosticSeverity::Error);
-            if (reader == guard->sleepingOpening)
-                guard->sleepingOpening.clear();
+            if (reader == guard->heldSave)
+                guard->heldSave.clear();
+            guard->run.openingDiagnostics = std::move(reader->openingDiagnostics);
             guard->releaseReaderPage();
             delete reader.data();
             if (guard)
@@ -95,6 +107,7 @@ void ReaderCoordinator::finishDisposal(const QString &finalStatus, bool nativeAl
             reader->finishStorageSave(released, nativeAllowed);
         return;
     }
+    run.cpus.release();
     homeSleep->setOpeningBook({}, {});
     run.session.reset();
     run.nativeProgress.reset();
@@ -108,13 +121,13 @@ void ReaderCoordinator::finishDisposal(const QString &finalStatus, bool nativeAl
         run.sourceLease.reset();
         QFile::remove(activePath);
         status(finalStatus);
-        kobalt::releaseResourceConnections([this] {
+        run.openingDiagnostics.reset();
+        ReaderEnvironment::releaseReaderStorage([this] {
             disposingForUsb = saveBeforeUsb = false;
             lifecycle->draining = false;
             if (lifecycle->blocked() && !lifecycle->storageBlocked())
                 kobalt::engineActivity().pause(true);
-            // The reader and its savers are gone; leave one closed file.
-            kobalt::storage::closeProfile();
+            profileForSwitch = false;
             // USB must not export storage with the history ownership file open.
             // Reacquire and recover on the next opening after this drain.
             historyProfile.reset();
@@ -132,6 +145,8 @@ void ReaderCoordinator::finishDisposal(const QString &finalStatus, bool nativeAl
 
 void ReaderCoordinator::release(bool endAuthorization)
 {
+    run.cpus.release();
+    recentTarget.clear();
     environment_.cancelOpeningFontWait();
     cancelPreload();
     if (endAuthorization)
@@ -153,5 +168,7 @@ void ReaderCoordinator::release(bool endAuthorization)
     run.sourceLease.reset();
     busy = false;
     QFile::remove(activePath);
+    if (std::exchange(profileForSwitch, false))
+        kobalt::storage::closeProfileAfterBook();
 }
 } // namespace kobalt::nickel

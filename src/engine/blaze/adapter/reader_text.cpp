@@ -1,4 +1,5 @@
 #include "stop_point.h"
+#include "publication/xhtml_scan.h"
 #include "column_view.h"
 #include "support/qt_compat.h"
 #include "engine_document.h"
@@ -25,6 +26,21 @@ QString qstring(const lString32 &s)
 lString32 cre(const QString &s)
 {
     return Utf8ToUnicode(s.toUtf8().constData());
+}
+
+// The bottom of a line for docToWindowPoint(). A page break in a tall table row can fall in
+// the leading below the text, so the line box of the last line can end on the next page.
+int lineBottomOnPage(ColumnView &view, int top, int bottom)
+{
+    const auto *pages = view.getPageList();
+    const int screen = view.getCurPage();
+    const int first = view.firstColumn(screen);
+    for (int page = first; page < first + view.columnCount(screen); ++page) {
+        const int end = pages->get(page)->start + pages->get(page)->height;
+        if (top >= pages->get(page)->start && top < end)
+            return qMin(bottom, end);
+    }
+    return bottom;
 }
 
 bool validTextEndpoint(ldomXPointerEx point)
@@ -87,14 +103,24 @@ QVector<PageTextRange> pageTextRanges(ColumnView &view)
 
 // Collapse whitespace in search context, but keep one space at an edge that
 // had one. The match joins its context without guessing at word boundaries.
-QString contextText(const QString &text)
+QString contextText(ldomXRange &range, bool beforeMatch)
 {
+    const auto text = qstring(range.getRangeText());
     auto result = text.simplified();
     if (result.isEmpty())
         return result;
-    if (text.at(0).isSpace())
+    // getRangeText inserts a delimiter only between two text fragments. At
+    // the match edge one fragment is outside the range, so check for a visible
+    // <br> with the same one-character step used for word selection.
+    bool atBreak = false;
+    if (range.getStart().getNode() != range.getEnd().getNode()) {
+        auto edge = beforeMatch ? range.getEnd() : range.getStart();
+        atBreak =
+                beforeMatch ? !edge.prevVisibleChar(true, true) : !edge.nextVisibleChar(true, true);
+    }
+    if (text.at(0).isSpace() || (!beforeMatch && atBreak))
         result.prepend(' ');
-    if (text.at(text.size() - 1).isSpace())
+    if (text.at(text.size() - 1).isSpace() || (beforeMatch && atBreak))
         result.append(' ');
     return result;
 }
@@ -342,7 +368,7 @@ QVector<int> EngineDocument::pagesOf(const QStringList &positions, bool rangeEnd
                         ? qMin(spineItemText(),
                                sliceForcedEnd_ > 0 ? sliceForcedEnd_ : sliceFirst_ + sliceReach())
                         : sliceEnd_;
-                const int before = textBefore(qstring(pointer.toString()));
+                const int before = textBefore(pointer);
                 // The layout holds each block that starts before its end as
                 // a whole, so the text of the last block runs past the end.
                 int blockStart = before;
@@ -351,17 +377,14 @@ QVector<int> EngineDocument::pagesOf(const QStringList &positions, bool rangeEnd
                     while (block && (block->isText() || block->getRendMethod() != erm_final))
                         block = block->getParentNode();
                     if (block && !block->isNodeName("DocFragment")) {
-                        const int start = textBefore(qstring(ldomXPointer(block, 0).toString()));
+                        const int start = textBeforeBlock(block);
                         if (start >= 0)
                             blockStart = start;
                     }
                 }
                 inSlice = before >= sliceFirst_ && blockStart < end;
             }
-            const int y = inSlice && !pointer.isNull() ? pointer.toPoint().y : -1;
-            entry.page[exclusive] = y < 0
-                    ? -1
-                    : engine_->screenOfColumn(engine_->getPageList()->FindNearestPage(y, 0));
+            entry.page[exclusive] = inSlice ? engine_->placedPage(pointer) : -1;
         }
         pages.append(entry.page[exclusive]);
     }
@@ -392,7 +415,11 @@ QString EngineDocument::pageExcerpt(int page) const
 {
     if (!engine_ || page < 0 || page >= pages())
         return {};
-    return qstring(engine_->getPageText(false, page)).simplified().left(200);
+    auto excerpt = qstring(engine_->getPageText(false, page)).simplified().left(200);
+    // Half a surrogate pair cannot be stored.
+    if (!excerpt.isEmpty() && excerpt.at(excerpt.size() - 1).isHighSurrogate())
+        excerpt.chop(1);
+    return excerpt;
 }
 
 namespace {
@@ -505,7 +532,8 @@ AnnotationToken sourceWord(ColumnView *engine, QSize size, ldomXPointerEx hit,
         range.getSegmentRects(rectangles);
         for (int i = 0; i < rectangles.length(); ++i) {
             const auto &r = rectangles[i];
-            lvPoint top(r.left, r.top), bottom(r.right, r.bottom);
+            lvPoint top(r.left, r.top);
+            lvPoint bottom(r.right, lineBottomOnPage(*engine, r.top, r.bottom));
             if (!engine->docToWindowPoint(top) || !engine->docToWindowPoint(bottom, true))
                 continue;
             const QRect rect(qMin(top.x, bottom.x), qMin(top.y, bottom.y), qAbs(bottom.x - top.x),
@@ -1811,16 +1839,30 @@ AnnotationGeometry EngineDocument::annotationGeometry(const QString &start, cons
             return edge;
         lvRect box;
         int context = RECT_CTX_NONE;
-        if (!pointer.getRectEx(box, false, &context) || box.height() <= 0) {
+        // Inside a box with another writing mode, find the edge along its own lines.
+        ldomNode *crossing = nullptr;
+        if (!pointer.getBoxRect(box, true, false, &context, crossing) || box.height() <= 0) {
             return edge;
         }
+        if (!crossing)
+            box.bottom = lineBottomOnPage(*engine_, box.top, box.bottom);
         const bool rtl = (context & RECT_CTX_IS_RTL) != 0;
         const bool right = ending != rtl;
         const int x = right ? box.right : box.left;
-        lvPoint first(x, box.top), last(x, box.bottom), middle(x, box.top + box.height() / 2);
-        lvPoint inside(x + (right ? -1 : 1), middle.y);
-        if (!engine_->docToWindowPoint(first) || !engine_->docToWindowPoint(last, true)
-            || !engine_->docToWindowPoint(middle) || !engine_->docToWindowPoint(inside)) {
+        const auto place = [&](int x, int y) {
+            lvRect point(x, y, x, y);
+            if (crossing)
+                crossing->rectToAbs(point);
+            return point.topLeft();
+        };
+        const int center = box.top + box.height() / 2;
+        lvPoint first = place(x, box.top), last = place(x, box.bottom), middle = place(x, center);
+        lvPoint inside = place(x + (right ? -1 : 1), center);
+        // Any side of a crossing box can be at the end of the page.
+        const bool atEnd = crossing != nullptr;
+        if (!engine_->docToWindowPoint(first, atEnd) || !engine_->docToWindowPoint(last, true)
+            || !engine_->docToWindowPoint(middle, atEnd)
+            || !engine_->docToWindowPoint(inside, atEnd)) {
             return edge;
         }
         const auto onScreen = [&](const lvPoint &point) {
@@ -1911,7 +1953,8 @@ void EngineDocument::appendRangeRects(ldomXRange &range, bool includeImages, QVe
     range.getSegmentRects(rectangles, includeImages);
     for (int i = 0; i < rectangles.length(); ++i) {
         const auto &r = rectangles[i];
-        lvPoint top(r.left, r.top), bottom(r.right, r.bottom);
+        lvPoint top(r.left, r.top);
+        lvPoint bottom(r.right, lineBottomOnPage(*engine_, r.top, r.bottom));
         if (!engine_->docToWindowPoint(top) || !engine_->docToWindowPoint(bottom, true))
             continue;
         const auto clipped = QRect(qMin(top.x, bottom.x), qMin(top.y, bottom.y),
@@ -2184,9 +2227,9 @@ QVector<SearchHit> EngineDocument::searchDetailsLoaded(QVector<SearchHit> hits, 
         ldomXRange prefix(before, start), suffix(end, after);
         hit = { hit.start,
                 hit.end,
-                contextText(qstring(prefix.getRangeText())),
+                contextText(prefix, true),
                 qstring(match.getRangeText()).simplified(),
-                contextText(qstring(suffix.getRangeText())),
+                contextText(suffix, false),
                 engine_->getBookmarkPage(start) };
     }
     return hits;
@@ -2334,6 +2377,7 @@ const QChar searchSegmentBreak(0x1);
 QString chapterSearchKey(const QByteArray &xhtml)
 {
     QXmlStreamReader xml(xhtml);
+    useXhtmlEntities(xml);
     QString key, run;
     bool marksJoinRuns = false;
     const auto finish = [&] {
@@ -2356,6 +2400,8 @@ QString chapterSearchKey(const QByteArray &xhtml)
     };
     while (!xml.atEnd()) {
         const auto token = xml.readNext();
+        if (token == QXmlStreamReader::EntityReference)
+            return QStringLiteral("");
         if (token == QXmlStreamReader::Characters)
             run += xml.text().toString();
         else if (token == QXmlStreamReader::StartElement || token == QXmlStreamReader::EndElement)
@@ -2532,22 +2578,28 @@ SearchBatch EngineDocument::searchText(const QString &query, SearchCursor cursor
             ++cursor.item;
             cursor.firstItem = cursor.lastItem = -1;
             cursor.block = cursor.offset = cursor.slice = 0;
+            cursor.layoutStart = cursor.lastHit = -1;
+            cursor.lastHitEnd.clear();
             continue;
         }
         if (document->slices()
-            && (cursor.slice < document->sliceFirst_ || cursor.slice >= document->sliceEnd_)) {
+            && (cursor.slice < document->sliceFirst_ || cursor.slice >= document->sliceEnd_
+                || (cursor.layoutStart >= 0 && cursor.layoutStart != document->sliceFirst_))) {
+            // The details of a hit can leave another slice in this document.
+            const SliceStart start{ cursor.layoutStart, cursor.layoutTop };
+            const int place = qMax(cursor.slice, cursor.lastHit);
             bool shown = false;
 #ifdef KOBLAZE_CANCEL_CHECK
             try {
                 const StopCheck check(current);
                 document->sliceInterrupt_ = [&check] { return check.requested(); };
-                shown = document->showSliceAt(cursor.slice);
+                shown = document->showSliceFrom(start, place);
             } catch (const KoblazeRenderCancelled &) {
                 shown = false;
             }
             document->sliceInterrupt_ = nullptr;
 #else
-            shown = document->showSliceAt(cursor.slice);
+            shown = document->showSliceFrom(start, place);
 #endif
             if (!shown) {
                 // Stopped for other work: the document may hold half a
@@ -2556,6 +2608,17 @@ SearchBatch EngineDocument::searchText(const QString &query, SearchCursor cursor
                     lookupUnit_ = {};
                 break;
             }
+        }
+        if (document->slices()) {
+            // The slice can still start at another place than before. Search it
+            // from its start, and leave out the hits already found.
+            if (cursor.layoutStart >= 0 && cursor.layoutStart != document->sliceFirst_) {
+                cursor.block = cursor.offset = 0;
+                cursor.previousStart.clear();
+                cursor.previousEnd.clear();
+            }
+            cursor.layoutStart = document->sliceFirst_;
+            cursor.layoutTop = document->sliceTop_;
         }
         // The items of that document from this one on, before the next
         // that the search reaches in another document.
@@ -2578,14 +2641,26 @@ SearchBatch EngineDocument::searchText(const QString &query, SearchCursor cursor
             const int item = spineItemIndex(hit.start);
             if (item < cursor.item || item > last)
                 continue;
-            // A part also lays out some text of the next part, which that
-            // part finds again.
             if (document->slices()) {
                 const int before = document->textBefore(hit.start);
-                if (before < document->sliceFirst_
-                    || (before >= document->sliceEnd_
-                        && document->sliceEnd_ < document->spineItemText()))
+                // A growing slice still contains the text already searched.
+                if (before < qMax(cursor.slice, document->sliceFirst_) || before < cursor.lastHit)
                     continue;
+                // Folding can give two matches the same start, as for "ss"
+                // in Großstadt. Compare the ends only for such ties.
+                if (before == cursor.lastHit
+                    && document->textBefore(hit.end) <= document->textBefore(cursor.lastHitEnd))
+                    continue;
+                // A part also lays out some text of the next part. Its hits are
+                // for that part: when the search goes on after them, a longer
+                // layout of this part would lose them.
+                if (before >= document->sliceEnd_
+                    && document->sliceEnd_ < document->spineItemText()) {
+                    batch.done = true;
+                    break;
+                }
+                cursor.lastHit = before;
+                cursor.lastHitEnd = hit.end;
             }
             // Deferred rows get their page and chapter in searchDetails().
             if (details)
@@ -2601,6 +2676,10 @@ SearchBatch EngineDocument::searchText(const QString &query, SearchCursor cursor
         if (batch.done && document->slices() && document->sliceEnd_ < document->spineItemText()) {
             // The next part of the same spine item.
             cursor.slice = document->sliceEnd_;
+            if (document->sliceCut_) {
+                cursor.layoutStart = document->sliceEnd_;
+                cursor.layoutTop = document->sliceEndTop_;
+            }
             cursor.previousStart.clear();
             cursor.previousEnd.clear();
             cursor.block = cursor.offset = 0;
@@ -2610,6 +2689,8 @@ SearchBatch EngineDocument::searchText(const QString &query, SearchCursor cursor
             cursor.item = last + 1;
             cursor.firstItem = cursor.lastItem = -1;
             cursor.block = cursor.offset = cursor.slice = 0;
+            cursor.layoutStart = cursor.lastHit = -1;
+            cursor.lastHitEnd.clear();
         } else if (budget.elapsed() >= 8) {
             break;
         }
@@ -2721,10 +2802,9 @@ SearchBatch EngineDocument::searchPage(const QString &query, int number)
                 break;
         ldomXRange prefix(before, match.getStart()), suffix(match.getEnd(), after);
         result.hits.append({ qstring(match.getStart().toString()),
-                             qstring(match.getEnd().toString()),
-                             contextText(qstring(prefix.getRangeText())),
-                             qstring(match.getRangeText()).simplified(),
-                             contextText(qstring(suffix.getRangeText())), page });
+                             qstring(match.getEnd().toString()), contextText(prefix, true),
+                             qstring(match.getRangeText()).simplified(), contextText(suffix, false),
+                             page });
     }
     return result;
 }

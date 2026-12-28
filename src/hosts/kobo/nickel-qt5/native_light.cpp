@@ -2,6 +2,7 @@
 #include "hosts/kobo/common/native_symbol.h"
 #include "hosts/kobo/common/publication_source.h"
 #include "hosts/kobo/common/native_light.h"
+#include "hosts/kobo/common/reading_cpus.h"
 #include "support/diagnostics.h"
 #include <QApplication>
 #include <QMetaType>
@@ -53,12 +54,13 @@ struct Api
     // timer, and a 104-byte BrightnessEventFilter. Qt5 exposes no metatype
     // size check for these classes.
     static constexpr size_t lightBytes = 32, gestureBytes = 104;
-    bool archiveAvailable = native::publicationSource().available();
+    bool initializedOnGuiThread = native::onPublicationThread();
 
     bool gestureValid() const
     {
-        return archiveAvailable && device && supports && constructLight && brightness && maximum
-                && setBrightness && cancelBrightnessChanging && constructGesture && finishGesture;
+        return initializedOnGuiThread && device && supports && constructLight && brightness
+                && maximum && setBrightness && cancelBrightnessChanging && constructGesture
+                && finishGesture;
     }
 
     bool valid() const { return gestureValid(); }
@@ -83,6 +85,8 @@ struct Api
             symbol<decltype(constructSettings)>("_ZN8SettingsC2ERK6Deviceb");
     void (*destroySettings)(void *) = symbol<decltype(destroySettings)>("_ZN8SettingsD2Ev");
     void **powerVtable = symbol<void **>("_ZTV13PowerSettings");
+    bool (*stylusEnabled)(void *) =
+            symbol<decltype(stylusEnabled)>("_ZN13PowerSettings13stylusEnabledEv");
     bool (*showCover)(void *) = symbol<decltype(showCover)>("_ZN13PowerSettings12getShowCoverEv");
     bool (*fullScreenCover)(void *) =
             symbol<decltype(fullScreenCover)>("_ZN13PowerSettings25getFullscreenCoverStretchEv");
@@ -148,6 +152,18 @@ bool stored(const QString &key, const QVariant &expected)
 }
 
 } // namespace
+
+int nickel::ReadingCpus::requestedCores()
+{
+    // ReadingController::setVolume checks this preference for each book.
+    // Nickel decides how many of the requested cores the device can supply.
+    const auto &native = api();
+    if (!native.device || !native.constructSettings || !native.destroySettings
+        || !native.powerVtable || !native.stylusEnabled)
+        return 1;
+    PowerSettings settings;
+    return native.stylusEnabled(settings.get()) ? 3 : 1;
+}
 
 sleep::NativePreview nativeSleepPreview()
 {

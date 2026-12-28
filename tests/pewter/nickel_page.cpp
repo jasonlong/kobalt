@@ -1,3 +1,4 @@
+#include "hosts/kobo/common/home_navigation.h"
 #include "hosts/kobo/common/nickel_controller.h"
 #include "hosts/kobo/common/nickel_page.h"
 #include <QApplication>
@@ -46,6 +47,7 @@ public:
 
     QStackedWidget *pages = nullptr;
     QList<AbstractController *> controllers;
+    bool clearing = false;
 
 private:
     void remove(AbstractController *controller, bool top);
@@ -66,7 +68,7 @@ QWidget *loadedView(AbstractController *controller)
     {
         static QWidget *viewOf(AbstractController *controller)
         {
-            return static_cast<Access *>(controller)->view;
+            return controller->*(&Access::view);
         }
     };
 
@@ -121,7 +123,9 @@ void MainWindowController::remove(AbstractController *controller, bool top)
 {
     if (top)
         controller->viewWillDisappear();
-    controller->viewWillBeDestroyed();
+    // A pop of the top controller does not announce that its view goes.
+    if (!top || clearing)
+        controller->viewWillBeDestroyed();
     controllers.removeOne(controller);
     QWidget *view = loadedView(controller);
     view->setVisible(false);
@@ -153,8 +157,10 @@ void MainWindowController::uncoverTop()
 void MainWindowController::clear()
 {
     calls << QStringLiteral("clear");
+    clearing = true;
     while (!controllers.isEmpty())
         remove(controllers.last(), true);
+    clearing = false;
 }
 
 using kobalt::nickel::NickelPage;
@@ -213,8 +219,7 @@ void pushAndPop()
           "the content leaves the page, hidden, and stays Kobalt's");
     check(!page.content(), "a popped page has no content");
     check(recorder.events
-                  == QStringList(
-                          { "appearing", "disappearing", "appearing", "disappearing", "leaving" }),
+                  == QStringList({ "appearing", "disappearing", "appearing", "disappearing" }),
           "Kobalt hears each step in Nickel's order");
     check(calls.count("pop") == 1, "a second pop does nothing");
 }
@@ -277,6 +282,207 @@ void ownerGoneFirst()
     check(MainWindowController::sharedInstance()->controllers.isEmpty(), "no controller is left");
 }
 
+// A hidden page stays out of history and can only open in its original stack.
+void prepareBeforeOpen()
+{
+    auto *nickel = MainWindowController::sharedInstance();
+    auto *home = nickel->currentView();
+    const int count = nickel->pages->count();
+    QPointer<QWidget> unused;
+    {
+        NickelPage page;
+        unused = page.prepare();
+        check(unused && unused->isHidden() && unused->parentWidget() == nickel->pages,
+              "the hidden page has its final parent");
+        check(page.prepare() == unused && nickel->pages->count() == count
+                      && nickel->currentView() == home && !page.shown(),
+              "preparing twice leaves the history unchanged");
+    }
+    check(!unused, "discarding a pending page releases it");
+
+    NickelPage page;
+    QPointer<QWidget> prepared = page.prepare();
+    QPointer<QWidget> child = new QWidget(prepared);
+    child->hide();
+    check(page.open({}) == prepared && page.shown(), "the prepared page is pushed");
+    check(page.place(child) && child->isHidden(), "the prebuilt reader stays hidden");
+    nickel->clear();
+    deliverDeletes();
+    check(!prepared && child && !child->parentWidget(), "the reader survives a clear");
+    delete child.data();
+
+    NickelPage stale;
+    QPointer<QWidget> old = stale.prepare();
+    QStackedWidget replacement;
+    replacement.addWidget(new QWidget(&replacement));
+    auto *original = nickel->pages;
+    nickel->pages = &replacement;
+    check(stale.open({}) && !old, "a different stack discards the old page");
+    stale.pop();
+    deliverDeletes();
+    nickel->pages = original;
+}
+
+// Nickel owns the stack page. Popping it must leave the parked reader alone.
+void reuseOnNextPage()
+{
+    NickelPage first, next;
+    QPointer<QWidget> old = first.prepare();
+    QPointer<QWidget> reader = new QWidget(old);
+    check(first.open({}) == old && first.place(reader), "open the first book");
+    auto *pending = next.prepare();
+    check(pending && pending != old, "reserve the next page while the first is current");
+    reader->hide();
+    reader->setParent(pending);
+    first.pop();
+    deliverDeletes();
+    check(!old && reader && reader->parentWidget() == pending, "the reader stays parked");
+    check(next.open({}) == pending && next.place(reader), "use the same reader again");
+    next.pop();
+    deliverDeletes();
+    check(reader && !reader->parentWidget(), "an ordinary pop still releases the reader");
+    delete reader.data();
+}
+
+// A popped page can stay alive with the reader in it, for the next book.
+void keepPoppedPage()
+{
+    auto *nickel = MainWindowController::sharedInstance();
+    auto *home = nickel->currentView();
+    const int count = nickel->pages->count();
+    auto page = std::make_unique<NickelPage>();
+    check(!page->canRetire() && !page->retire(), "a page that is not open cannot be kept");
+    QPointer<QWidget> host = page->open({});
+    QPointer<QWidget> reader = new QWidget(host);
+    check(page->place(reader), "place the reader");
+    for (int book = 0; book < 3; ++book) {
+        reader->show();
+        check(page->canRetire(), "an open page with a reader can be kept");
+        auto next = page->retire();
+        deliverDeletes();
+        check(next && !page->shown() && nickel->currentView() == home
+                      && nickel->pages->count() == count,
+              "the kept page leaves Nickel's stack");
+        check(host && host->isHidden() && reader && reader->isHidden()
+                      && reader->parentWidget() == host,
+              "the reader keeps its parent");
+        page = std::move(next);
+        check(page->open({}) == host && page->place(reader), "the next book uses the same page");
+    }
+    nickel->clear();
+    deliverDeletes();
+    check(!host, "a clear deletes the reused page");
+    check(reader && !reader->parentWidget(), "the reader survives the clear");
+    delete reader.data();
+
+    // Nickel's request cannot delete a page that was kept before.
+    host = page->open({});
+    reader = new QWidget(host);
+    check(page->place(reader), "place the reader again");
+    page = page->retire();
+    check(page->open({}) == host, "open the kept page");
+    page->pop();
+    deliverDeletes();
+    check(!host && !reader, "a pop deletes the reused page with a reader left in it");
+}
+
+// Switching books keeps the same stack page through the save and open.
+void switchInPlace()
+{
+    auto *nickel = MainWindowController::sharedInstance();
+    for (const QString action :
+         { "reuse", "rebuild", "cancel", "cancelToLibrary", "discard", "clear" }) {
+        NickelPage page;
+        QPointer<QWidget> host = page.open({});
+        QPointer<QWidget> reader = new QWidget(host);
+        check(page.place(reader), "place the first reader");
+        reader->show();
+        check(page.holdForSwitch() && !page.content() && page.heldPage() == host,
+              "the old page stays on the stack without a live book");
+        check(nickel->currentView() == host && host->findChild<QWidget *>("recentBookFrame"),
+              "the previous frame covers the switch");
+        const bool opening = action == "reuse" || action == "rebuild";
+        if (opening) {
+            if (action == "rebuild") {
+                // Changing the interface size can prevent widget reuse.
+                delete reader.data();
+                reader = new QWidget(host);
+            }
+            check(page.place(reader), "bind the next reader");
+            reader->show();
+            page.reveal();
+            check(!page.heldPage() && page.content() == reader && nickel->currentView() == host
+                          && !host->findChild<QWidget *>("recentBookFrame"),
+                  "reveal the next book without leaving the reader page");
+            page.pop();
+        } else if (action == "cancel") {
+            auto next = page.parkHeldReader();
+            check(next && reader && reader->isHidden() && reader->parentWidget() == next->prepare(),
+                  "cancel keeps the hidden reader on the next page");
+            check(!page.parkHeldReader(), "the hidden reader can only move once");
+            page.pop();
+            deliverDeletes();
+            check(!host && reader && next->open({}) == reader->parentWidget()
+                          && next->place(reader),
+                  "the next book can reuse the reader after cancelling");
+            next->pop();
+        } else if (action == "cancelToLibrary") {
+            check(page.place(reader) && reader->isHidden(), "prepare the next reader");
+            delete reader.data();
+            deliverDeletes();
+            check(page.heldPage() == host && nickel->currentView() == host
+                          && host->findChild<QWidget *>("recentBookFrame"),
+                  "late cancellation keeps the previous frame while the reader drains");
+            QWidget shelf;
+            check(page.showLibrary(&shelf) && nickel->currentView() == host && !page.heldPage(),
+                  "the Library replaces the cancelled reader on the same page");
+            page.pop();
+        } else if (action == "discard") {
+            page.pop();
+        } else {
+            nickel->clear();
+        }
+        deliverDeletes();
+        check(!host && bool(reader) == (opening || action == "cancel"),
+              "only the rebound reader survives a pop or stack clear");
+        delete reader.data();
+    }
+}
+
+// The shelf can close for authorization and reopen without exposing the tab.
+void libraryRoundTrip()
+{
+    calls.clear();
+    auto *nickel = MainWindowController::sharedInstance();
+    auto *tab = nickel->currentView();
+    NickelPage page;
+    QPointer<QWidget> host = page.prepare();
+    QPointer<QWidget> reader = new QWidget(host);
+    reader->hide();
+    auto shelf = std::make_unique<QWidget>();
+    check(page.open({}) == host && page.showLibrary(shelf.get()), "show the first shelf");
+    check(reader->isHidden() && page.content() == shelf.get(), "the prepared reader stays hidden");
+    check(page.holdForSwitch(), "hold the shelf during authorization");
+    shelf.reset();
+    deliverDeletes();
+    check(page.heldPage() == host && nickel->currentView() == host && page.place(reader),
+          "the prepared reader takes the shelf's page after its session is gone");
+    reader->show();
+    page.reveal();
+    check(page.holdForSwitch(), "keep the reading frame during the close");
+    shelf = std::make_unique<QWidget>();
+    check(page.showLibrary(shelf.get()) && page.content() == shelf.get() && !page.heldPage()
+                  && reader->isHidden() && reader->parentWidget() == host,
+          "the new shelf replaces the frame and keeps the reader parked");
+    check(nickel->currentView() == host && calls.count("push(0)") == 1 && !calls.contains("pop"),
+          "Nickel never returns to the tab during the round trip");
+    page.pop();
+    deliverDeletes();
+    check(!host && !reader && !shelf->parentWidget() && nickel->currentView() == tab,
+          "only Exit returns to the tab and deletes the parked reader");
+    calls.clear();
+}
+
 // Content that is built inside an opened page never changes its parent.
 void openAndPlace()
 {
@@ -324,8 +530,7 @@ void openAndPlace()
     check(view && !view->parentWidget() && view->isHidden(),
           "placed content leaves the page, hidden, and stays Kobalt's");
     check(recorder.events
-                  == QStringList(
-                          { "appearing", "disappearing", "appearing", "disappearing", "leaving" }),
+                  == QStringList({ "appearing", "disappearing", "appearing", "disappearing" }),
           "an opened page reports Nickel's steps in order");
     delete view.data();
 
@@ -402,6 +607,34 @@ void ownerGoneAtExit()
     stack->pages = nullptr;
 }
 
+void homeAfterReaderClose()
+{
+    kobalt::nickel::HomeNavigation home;
+    const auto goHome = [] { MainWindowController::sharedInstance()->clear(); };
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_Home, Qt::NoModifier);
+    QKeyEvent release(QEvent::KeyRelease, Qt::Key_Home, Qt::NoModifier);
+    QKeyEvent repeat(QEvent::KeyPress, Qt::Key_Home, Qt::NoModifier, {}, true);
+    calls.clear();
+    check(home.request(press, goHome), "Home starts a reader close");
+    check(!home.request(press, goHome), "another Home press shares the close");
+    home.cancel();
+    check(!home.request(release, goHome) && !home.request(repeat, goHome),
+          "releasing or holding Home does not restart a cancelled exit");
+    home.finish(false);
+    check(calls.isEmpty(), "after Keep reading, a menu exit preserves the previous page");
+
+    check(home.request(press, goHome), "a new Home press starts another close");
+    check(calls.isEmpty(), "Home waits for the book to close");
+    home.finish(false);
+    home.finish(false);
+    check(calls.count("clear") == 1, "the saved close clears Nickel's stack once");
+    check(home.request(press, goHome), "Home can close another book");
+    home.finish(true);
+    home.finish(false);
+    check(calls.count("clear") == 1, "a blocked handoff cannot go Home later");
+    calls.clear();
+}
+
 void runChecks(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -409,6 +642,12 @@ void runChecks(int argc, char **argv)
     pages.addWidget(new QWidget(&pages));
     MainWindowController::sharedInstance()->pages = &pages;
     check(NickelPage::available(), "the controller functions resolve");
+    prepareBeforeOpen();
+    reuseOnNextPage();
+    keepPoppedPage();
+    switchInPlace();
+    libraryRoundTrip();
+    homeAfterReaderClose();
     pushAndPop();
     clearedByNickel();
     ownerGoneWhileLeaving();

@@ -1,4 +1,5 @@
 #include "check.h"
+#include "epub_fixture.h"
 #include "reader_inputs.h"
 #include "engine_fixtures.h"
 #include "engine/blaze/adapter/engine_document.h"
@@ -7,6 +8,87 @@
 #include <QGuiApplication>
 
 namespace {
+void checkSiblingStyles()
+{
+    const auto render = [](const QByteArray &rule, const QByteArray &second) {
+        auto chapter = kobalt::test::publisherHtml("<section><p>First line</p><p" + second
+                                                   + ">Second line</p>"
+                                                     "<p>Third line</p></section>");
+        chapter.replace("</head>", "<style>" + rule + "</style></head>");
+        const auto files = kobalt::test::epub({ { "c.xhtml", chapter } }, { "Sibling styles" });
+        kobalt::EngineDocument model(kobalt::test::readerFonts());
+        QString error;
+        require(model.openResources(kobalt::test::memoryResources(files),
+                                    kobalt::test::resourceSizes(files), QSize(700, 1000), {},
+                                    &error),
+                qPrintable(error));
+        return model.image(0);
+    };
+    const auto reference = render(".second{font-size:180%}", " class='second'");
+    require(!reference.isNull() && reference != render("", ""), "Missing change in paragraph size");
+    require(render("section>p:nth-child(2){font-size:180%}", "") == reference,
+            "A structural selector reused a sibling style");
+    require(render("p+p{font-size:180%}p+p+p{font-size:100%}", "") == reference,
+            "An adjacent selector reused a sibling style");
+}
+
+void checkSpanStyles()
+{
+    const auto render = [](const QByteArray &rule, const QByteArray &extra) {
+        auto chapter = kobalt::test::publisherHtml("<p><span id='one'>First </span><span id='two'"
+                                                   + extra + ">Second</span></p>");
+        chapter.replace("</head>", "<style>" + rule + "</style></head>");
+        const auto files = kobalt::test::epub({ { "c.xhtml", chapter } }, { "Span styles" });
+        kobalt::EngineDocument model(kobalt::test::readerFonts());
+        QString error;
+        require(model.openResources(kobalt::test::memoryResources(files),
+                                    kobalt::test::resourceSizes(files), QSize(700, 1000), {},
+                                    &error),
+                qPrintable(error));
+        return model.image(0);
+    };
+    const auto reference = render("", " style='font-size:180%'");
+    require(!reference.isNull() && reference != render("", ""), "Missing change in span size");
+    for (const QByteArray selector :
+         { "#two", "span#two", "span[id$=two]", "span+span", "span:nth-child(2)" })
+        require(render(selector + "{font-size:180%}", "") == reference,
+                "The second span reused the first span's style");
+    QByteArray indexed;
+    for (int i = 0; i < 128; ++i)
+        indexed += "#unrelated" + QByteArray::number(i) + "{color:red}";
+    require(render(indexed + "#two{font-size:180%}", "") == reference,
+            "An indexed ID selector failed to style the second span");
+}
+
+void checkParagraphChildren()
+{
+    auto image = [](bool separate) {
+        QByteArray body =
+                "<p><span>First</span> <span>line</span></p><p><span>Second</span></p><p></p>"
+                "<p>Third <em>word</em></p><p><span>Last</span></p>";
+        if (separate) {
+            int index = 0;
+            for (int i = 0; (i = body.indexOf("<p>", i)) >= 0; ++i)
+                body.insert(i + 2, " data-order='" + QByteArray::number(++index) + "'");
+        }
+        auto chapter = kobalt::test::publisherHtml(body);
+        chapter.replace("</head>",
+                        "<style>p{font-size:115%}p>span{font-style:italic}"
+                        "p em{font-size:160%}</style></head>");
+        const auto files = kobalt::test::epub({ { "c.xhtml", chapter } }, { "Inline styles" });
+        kobalt::EngineDocument model(kobalt::test::readerFonts());
+        QString error;
+        require(model.openResources(kobalt::test::memoryResources(files),
+                                    kobalt::test::resourceSizes(files), QSize(700, 1000), {},
+                                    &error),
+                qPrintable(error));
+        return model.image(0);
+    };
+    const auto expected = image(true);
+    require(!expected.isNull() && image(false) == expected,
+            "A shared paragraph style changed the rendering of inline children");
+}
+
 void checkLegacyFontSize()
 {
     ldomDocument document;
@@ -65,6 +147,34 @@ void checkCornerRadiusDeclarations()
     }
 }
 
+// The document keeps a parsed style sheet while its text stays the same. A page
+// or screen size in a condition, or an added sheet, needs a new parse.
+void checkRepeatedStyleSheets()
+{
+    struct Document : ldomDocument
+    {
+        lUInt32 styles(const char *css, bool replace = true)
+        {
+            setStyleSheet(css, replace);
+            return _ua_stylesheet.getHash();
+        }
+    } document;
+
+    const char *plain = "p { color: red }";
+    const auto first = document.styles(plain);
+    require(document.styles(plain) == first, "The same style sheet gave other rules");
+    require(document.styles("em { color: blue }", false) != first, "An added sheet had no effect");
+    require(document.styles(plain) == first, "A repeated style sheet kept rules added after it");
+
+    const char *sized = "p { color: red } @media (max-device-width: 700px) { p { color: blue } }";
+    document.setScreenSize(600, 800);
+    const auto narrow = document.styles(sized);
+    document.setScreenSize(9000, 12000);
+    require(document.styles(sized) != narrow, "A condition kept the result for the old screen");
+    document.setScreenSize(600, 800);
+    require(document.styles(sized) == narrow, "A condition missed a return to the first screen");
+}
+
 void checkClassSelectorIndex()
 {
     ldomDocument document;
@@ -95,6 +205,16 @@ void checkClassSelectorIndex()
     LVCssClassIndex::Cursor cursor(index, classes, 2);
     require(cursor.next() == &first && cursor.next() == universal && !cursor.next(),
             "Class index visited an irrelevant selector or visited a selector twice");
+
+    const char *idRule = "#lead {";
+    LVCssSelector byId;
+    require(byId.parse(idRule, &document), "Cannot parse an ID selector");
+    index.rebuild(&byId);
+    LVCssClassIndex::Cursor unrelated(index, classes, 2);
+    require(index.hasIds() && !unrelated.next(), "ID-only sheet visited an unrelated selector");
+    const lUInt32 lead = lString32(U"lead").getHash();
+    LVCssClassIndex::Cursor matching(index, &lead, 1);
+    require(matching.next() == &byId && !matching.next(), "ID selector missing from index");
 
     LVStyleSheet scan(&document);
     auto &indexed = *document.getStyleSheet();
@@ -149,6 +269,33 @@ void checkClassSelectorIndex()
     compare(scan, indexed, node, 0x778899);
     scan.clear();
     indexed.clear();
+    // An imported ID has a document prefix. Both a clone and a generated
+    // pseudo-element must still match the original ID. Aa and BB collide.
+    node->setAttributeValue(0, attr_id, U"_doc_fragment_7_ lead");
+    const char *ids = "#lead {color:#456} #lead::before {color:#123} .item {color:#999}"
+                      "#Aa {color:#789} #BB {color:#000}";
+    require(scan.parse(ids) && indexed.parse(ids), "Cannot parse ID rules");
+    compare(scan, indexed, node, 0x445566);
+    compare(scan, indexed, clone, 0x445566);
+    compare(scan, indexed, pseudo, 0x112233);
+    LVStyleSheet idCopy(indexed);
+    compare(scan, idCopy, node, 0x445566);
+    node->setAttributeValue(0, attr_class, U"item");
+    node->setAttributeValue(0, attr_id, U"Aa");
+    compare(scan, indexed, node, 0x778899);
+    auto *child = node->insertChildElement(document.getElementNameIndex("span"));
+    scan.push();
+    indexed.push();
+    LVStyleSheet descendants(&document);
+    require(descendants.parse("#Aa > * {color:#135}"), "Cannot parse ancestor ID rule");
+    scan.merge(descendants);
+    indexed.merge(descendants);
+    compare(scan, indexed, child, 0x113355);
+    require(scan.pop() && indexed.pop(), "Cannot restore ID rules");
+    compare(scan, indexed, node, 0x778899);
+    node->setAttributeValue(0, attr_class, U"item Aa accent accent ");
+    scan.clear();
+    indexed.clear();
     const char *equal = ".item {-cr-hint:no-presentational;color:#123}"
                         "p {-cr-hint:no-presentational;color:#456}"
                         ".accent {-cr-hint:no-presentational;color:#789}";
@@ -161,6 +308,9 @@ void checkClassSelectorIndex()
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    checkSiblingStyles();
+    checkSpanStyles();
+    checkParagraphChildren();
     checkCornerRadiusDeclarations();
     checkLargeLengths();
     auto chapter = kobalt::test::publisherHtml(
@@ -199,6 +349,7 @@ int main(int argc, char **argv)
         require(model.openResources(resources, sizes, QSize(550, 800), {}, &error),
                 qPrintable(error));
         if (indexed) {
+            checkRepeatedStyleSheets();
             checkClassSelectorIndex();
             checkLegacyFontSize();
             require(model.pages() == pages.size(), "Class index changed the publisher page count");

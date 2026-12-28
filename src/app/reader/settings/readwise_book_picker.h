@@ -1,7 +1,7 @@
 #pragma once
 #include "platform/api/keyboard_controller.h"
 #include "sync/readwise.h"
-#include "ui/dialogs/modals.h"
+#include "ui/dialogs/choice_modal.h"
 #include <QObject>
 #include <QPointer>
 

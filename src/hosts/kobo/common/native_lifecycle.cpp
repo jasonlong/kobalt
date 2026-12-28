@@ -1,6 +1,6 @@
 #include "uninstall_marker.h"
 #include "support/qt_compat.h"
-#include "hosts/kobo/common/native_symbol.h"
+#include "native_symbol.h"
 #include "native_lifecycle.h"
 #include "screensaver_compatibility.h"
 #include "reader_environment.h"
@@ -112,6 +112,7 @@ void StockStorageHandoff::begin(State next)
         ++stockGeneration;
         if (next != State::Shutdown) {
             mainthread::AllowBlocking allow("host checkpoint");
+            storage::blockPreviewWork(true);
             nickel::ReaderEnvironment::finishStockStorageWork();
             storage::finishSleepSnapshotWork();
         }
@@ -134,6 +135,7 @@ void StockStorageHandoff::cancel()
 {
     if (state == State::Preparing) {
         state = State::Available;
+        storage::blockPreviewWork(false);
         sessionStorageAvailable.store(true);
     }
 }
@@ -148,6 +150,7 @@ void StockStorageHandoff::processingDone()
 {
     if (state == State::Remounting) {
         state = State::Available;
+        storage::blockPreviewWork(false);
         sessionStorageAvailable.store(true);
     }
 }
@@ -155,6 +158,12 @@ void StockStorageHandoff::processingDone()
 bool NativeLifecycle::stockStorageBlocked()
 {
     return stockHandoff().blocked();
+}
+
+bool NativeLifecycle::onboardSettingsAvailable()
+{
+    return active && !active->storageBlocked() && !active->shuttingDown() && !active->removalPending
+            && nativeSessionSaveAllowed();
 }
 
 quint64 NativeLifecycle::stockStorageGeneration()
@@ -290,6 +299,11 @@ bool NativeLifecycle::eventFilter(QObject *object, QEvent *event)
 {
     if (event->type() == QEvent::Show && object->inherits("AbstractPowerView"))
         queueSleepViewCheck();
+    // PIN and USB views vary by firmware. Recheck after the hide stack
+    // unwinds, even when Nickel sends no second resume signal.
+    if (event->type() == QEvent::Hide && wakeChecks && wakeRetry.isActive()
+        && wakeRetry.interval() != 0)
+        wakeRetry.start(0);
     return false;
 }
 
@@ -454,18 +468,46 @@ void NativeLifecycle::aboutToSleep()
         beginSleep("signal");
 }
 
+void NativeLifecycle::powerEvent(const char *event, QJsonObject fields)
+{
+    if (batterySnapshot)
+        batterySnapshot(fields);
+    if (batteryWriteStats)
+        batteryWriteStats(fields);
+    diagnostic(event, fields);
+}
+
+void NativeLifecycle::recordRadioState(const char *phase)
+{
+    if (radioSnapshot) {
+        QJsonObject radios;
+        radios["phase"] = QString::fromLatin1(phase);
+        radioSnapshot(radios);
+        diagnostic("sleep-radio-state", radios);
+    }
+}
+
 void NativeLifecycle::beginSleep(const char *source)
 {
+    const bool starting = !measuringSleep;
+    if (starting) {
+        sleepStart = SleepEvidence::snapshot();
+        measuringSleep = true;
+    }
     wakeRetry.stop();
+    wakeChecks = 0;
     asleep = true;
     sleepHandoffPending = true;
     engineActivity().pause(!draining && !storageBlocked());
-    diagnostic("sleep-start", { { "source", QString::fromLatin1(source) } });
+    powerEvent("sleep-start", qt::object({ { "source", QString::fromLatin1(source) } }));
     savingBeforeSleep = true;
     if (sleep) {
         sleep();
     }
     savingBeforeSleep = false;
+    // The reader starts its final upload in the sleep callback.
+    if (starting)
+        recordRadioState("sleep");
     // Older NickelHook users can replace our showSleepView hook without
     // chaining it. Check once after Nickel and the add-on finish their stack.
     // A later power-view Show event schedules another check, without polling.
@@ -506,15 +548,33 @@ void NativeLifecycle::finishWake()
     if (suspended()) {
         // Sleep, PIN and USB views can outlast their native transition signal.
         // Retry only while awake; another sleep signal cancels the timer.
-        wakeRetry.start(25);
+        wakeRetry.start(++wakeChecks <= 10 ? 25 : 250);
         return;
     }
+    if (wakeChecks) {
+        diagnostic("wake-retries", { { "checks", wakeChecks } }, false);
+        wakeChecks = 0;
+    }
     asleep = false;
+    if (auto restart = std::exchange(packageRestart, {})) {
+        restart();
+        if (removalPending)
+            return;
+    }
     if (storageBlocked()) {
         return;
     }
     engineActivity().pause(false);
-    diagnostic("sleep-end");
+    // USB cancellation also resumes the reader, even without a sleep signal.
+    if (measuringSleep) {
+        const auto end = SleepEvidence::snapshot();
+        powerEvent("sleep-end", {});
+        recordRadioState("wake");
+        diagnostic("sleep-summary", end.since(sleepStart));
+        measuringSleep = false;
+    } else {
+        powerEvent("reader-resumed", {});
+    }
     if (wake) {
         wake();
     }
@@ -562,10 +622,10 @@ const char *NativeLifecycle::standbyBlocker()
         return "engine";
     const bool opening = active->openingWorkPending && active->openingWorkPending();
     if (opening || active->draining) {
-        // A failed save can retain its opening reader until unlock. It has
-        // no work to run in standby, but every other drain must finish.
-        if (!opening || !active->draining || !active->asleep || active->storageBlocked()
-            || active->removalPending || !active->openingSaveParked || !active->openingSaveParked()
+        // A cancelled opening or a revoked reader can wait for Retry until unlock.
+        // Every other drain must finish before standby.
+        if (!active->draining || !active->asleep || active->storageBlocked()
+            || active->removalPending || !active->readerSaveParked || !active->readerSaveParked()
             || !deviceSleeping())
             return opening ? "book-opening" : "storage-drain";
     }
@@ -580,6 +640,8 @@ bool NativeLifecycle::canSuspend(bool nickelAllows)
 {
     // Nickel decides first. Preparing Kobalt for standby can queue a save.
     const char *reason = nickelAllows ? standbyBlocker() : "nickel";
+    if (reason)
+        recordStandbyRefusal(!nickelAllows);
     static const char *previous = nullptr;
     static quint64 attempts = 0;
     if (!diagnosticsActive()) {
@@ -631,9 +693,9 @@ bool NativeLifecycle::interceptShutdown(QObject *manager, Shutdown mode)
     active->pendingGadget.clear();
     active->pendingWorkflow.clear();
     engineActivity().pause(false);
-    diagnostic("shutdown-save-start",
-               qt::object({ { "reboot", mode == Shutdown::Reboot },
-                            { "battery_low", mode == Shutdown::BatteryLow } }));
+    active->powerEvent("shutdown-save-start",
+                       qt::object({ { "reboot", mode == Shutdown::Reboot },
+                                    { "battery_low", mode == Shutdown::BatteryLow } }));
     QPointer<QObject> guard(manager);
     const auto lifecycle = active;
     const auto request = active->generation;
@@ -643,11 +705,11 @@ bool NativeLifecycle::interceptShutdown(QObject *manager, Shutdown mode)
     deadline->setTimerType(Qt::PreciseTimer);
     // Callback copies share one handoff. Consume it before calling Nickel,
     // whose shutdown path can reenter this hook while the manager still lives.
-    const auto handedOff = std::make_shared<bool>(false);
+    const auto handedOff = std::make_shared<std::atomic_bool>(false);
     const auto handOff = [guard, lifecycle, mode, handedOff, request,
                           timer = QPointer<QTimer>(deadline)](bool late) {
         if (!guard || !lifecycle || lifecycle != active || request != lifecycle->generation
-            || std::exchange(*handedOff, true))
+            || handedOff->exchange(true))
             return;
         if (timer)
             timer->deleteLater();
@@ -658,7 +720,10 @@ bool NativeLifecycle::interceptShutdown(QObject *manager, Shutdown mode)
             diagnostic("shutdown-save-deadline", {}, DiagnosticSeverity::Warning);
             storage::blockProfile();
         } else {
-            diagnostic("shutdown-save-complete");
+            QJsonObject fields;
+            if (lifecycle->batteryWriteStats)
+                lifecycle->batteryWriteStats(fields);
+            diagnostic("shutdown-save-complete", fields);
         }
         // The event log is written on its own thread. Let it finish the last
         // events, briefly, before Nickel freezes its threads.
@@ -670,15 +735,17 @@ bool NativeLifecycle::interceptShutdown(QObject *manager, Shutdown mode)
     };
     QObject::connect(deadline, &QTimer::timeout, deadline, [handOff] { handOff(true); });
     deadline->start(shutdownSaveMilliseconds);
-    active->prepareShutdown(mode, [handOff, handedOff] {
-        storage::afterSleepSnapshotWork([handOff, handedOff] {
+    active->prepareShutdown(mode, [handOff, handedOff, save = active->saveBatteryHistory] {
+        storage::afterSleepSnapshotWork([handOff, handedOff, save] {
             if (*handedOff)
                 return;
             // Every reader write has ended. Close the profile on the writer,
             // after any other waiting write, so Nickel finds no open file. The
             // main thread does not wait: the deadline still applies.
             sessionStorageAvailable.store(false);
-            storage::closeProfileLater([handOff] {
+            storage::closeProfileLater([handOff, handedOff, save] {
+                if (save && !*handedOff)
+                    save(*handedOff);
                 // The lifecycle can be destroyed while the writer finishes.
                 // Check its guard in handOff on the GUI thread.
                 qt::invoke(
@@ -711,6 +778,10 @@ bool NativeLifecycle::interceptUsbWorkflow(QObject *manager)
         stockHandoff().begin(StockStorageHandoff::State::Preparing);
         return false;
     }
+    // Nickel can take a new connection while it still imports after the last one.
+    // Storage is still released, so its own workflow can run at once.
+    if (active->exported && active->remounting && !active->poweringOff)
+        return false;
     if (active->storageBlocked() || active->poweringOff || active->removalPending
         || active->pendingWorkflow) {
         return true;
@@ -726,6 +797,7 @@ bool NativeLifecycle::interceptUsbWorkflow(QObject *manager)
     // The reader saves for a bounded time first. The handoff closes and
     // blocks the profile once its running writes have ended.
     storage::blockSleepSnapshotWork(true);
+    storage::blockPreviewWork(true);
     active->storageReady = false;
     engineActivity().pause(false);
     diagnostic("usb-release-start");
@@ -771,6 +843,7 @@ void NativeLifecycle::beginUsb()
     // The reader saves for a bounded time first. The handoff closes and
     // blocks the profile once its running writes have ended.
     storage::blockSleepSnapshotWork(true);
+    storage::blockPreviewWork(true);
     active->storageReady = false;
     engineActivity().pause(false);
     diagnostic("usb-release-start");
@@ -792,6 +865,11 @@ bool NativeLifecycle::interceptUsb(QObject *manager)
 {
     if (!active || !active->prepareUsb || stockStorageBlocked()) {
         stockHandoff().begin(StockStorageHandoff::State::Exported);
+        return false;
+    }
+    if (active->exported && active->remounting && !active->poweringOff) {
+        // The end of the first import must not reopen the profile now.
+        active->remounting = false;
         return false;
     }
     if (active->exported || active->poweringOff)
@@ -841,15 +919,20 @@ void NativeLifecycle::disconnected()
     // while waiting for the gadget, so restore that lifecycle state too.
     const bool preparing = active->usbPending;
     const bool released = active->storageReady;
-    storage::reopenProfile();
+    if (!active->packageChanged)
+        storage::reopenProfile();
     storage::blockSleepSnapshotWork(false);
+    storage::blockPreviewWork(false);
     sessionStorageAvailable.store(true);
-    ++active->generation;
+    // Without a USB request there is no late answer to refuse. A cable that is
+    // only unplugged must not refuse the restart after an update.
+    if (preparing || released)
+        ++active->generation;
     active->usbPending = false;
     active->pendingGadget.clear();
     active->storageReady = false;
     active->pendingWorkflow.clear();
-    if (released && active->storageRestored)
+    if (released && !active->packageChanged && active->storageRestored)
         active->storageRestored();
     if (preparing && active->usbCancelled)
         active->usbCancelled();
@@ -871,6 +954,28 @@ bool NativeLifecycle::scanLibrary(std::function<void()> done)
     return true;
 }
 
+static bool importMatches(bool active)
+{
+    static const auto instance =
+            symbol<const void *(*)()>("_ZN15N3FSSyncManager14sharedInstanceEv");
+    static const auto syncing = symbol<bool (*)(const void *)>("_ZNK13FSSyncManager9isSyncingEv");
+    if (!instance || !syncing)
+        return false;
+    const auto *manager = instance();
+    return manager && syncing(manager) == active;
+}
+
+bool NativeLifecycle::importIdle()
+{
+    return importMatches(false);
+}
+
+bool NativeLifecycle::shouldWaitForImport(qint64 elapsedSinceStartupMs)
+{
+    // Nickel may never end an import.
+    return elapsedSinceStartupMs < 5 * 60 * 1000 && importMatches(true);
+}
+
 void NativeLifecycle::processingDone()
 {
     auto completed = std::move(scanDone);
@@ -884,14 +989,16 @@ void NativeLifecycle::processingDone()
     ++generation;
     usbPending = exported = storageReady = false;
     pendingGadget.clear();
-    storage::reopenProfile();
+    if (!packageChanged)
+        storage::reopenProfile();
     storage::blockSleepSnapshotWork(false);
+    storage::blockPreviewWork(false);
     sessionStorageAvailable.store(true);
     pauseDiagnostics(false);
     diagnostic("usb-storage-ready");
     if (restartAfterRemoval())
         return;
-    if (storageRestored)
+    if (!packageChanged && storageRestored)
         storageRestored();
     if (nativeSleeping()) {
         engineActivity().pause(true);
@@ -912,8 +1019,52 @@ bool NativeLifecycle::restartAfterRemoval()
     return usbRemoval.finish(!missing) && requestRestart(strings::get("native_ui.removing_kobalt"));
 }
 
+void NativeLifecycle::holdChangedPackage()
+{
+    packageChanged = true;
+    storage::blockProfile();
+}
+
+bool NativeLifecycle::permitCurrent(PackagePermit permit) const
+{
+    // An active reader handles USB itself. A full export and remount can leave
+    // the stock storage generation unchanged while advancing the active one.
+    return permit.stock && permit.stock == stockStorageGeneration() && permit.active == generation;
+}
+
+bool NativeLifecycle::canRestartPackage(PackagePermit permit) const
+{
+    return permitCurrent(permit) && !blocked() && !draining;
+}
+
+void NativeLifecycle::whenPackageCanRestart(PackagePermit permit, std::function<void(bool)> ready)
+{
+    const bool onlyAsleep = asleep && !storageBlocked() && !poweringOff && !removalPending;
+    if (onlyAsleep && permitCurrent(permit)) {
+        packageRestart = [this, permit, ready] { whenPackageCanRestart(permit, ready); };
+        return;
+    }
+    ready(canRestartPackage(permit));
+}
+
 #ifdef KOBALT_PACKAGE_READER
-void NativeLifecycle::restartForPackageUpdate(bool progressWindowVisible)
+// An install has already shown its progress window and rechecked storage on
+// the worker. Never retry a stale request after USB has taken ownership.
+bool NativeLifecycle::restartInstalledPackage(PackagePermit permit)
+{
+    if (!canRestartPackage(permit) || !nativeReboot
+        || !QFile::exists(QStringLiteral("/usr/local/Kobo/imageformats/libkobalt.so")))
+        return false;
+    const auto manager = symbol<QObject *(*)()>("_ZN22N3PowerWorkflowManager14sharedInstanceEv");
+    auto *power = manager ? manager() : nullptr;
+    if (!power)
+        return false;
+    removalPending = true;
+    kobalt_reboot(power);
+    return true;
+}
+
+void NativeLifecycle::restartForPackageUpdate()
 {
     // A reader trial can fail before it creates a coordinator. Let the core
     // finish its startup safeguard before rebooting into the restored core.
@@ -921,7 +1072,7 @@ void NativeLifecycle::restartForPackageUpdate(bool progressWindowVisible)
     if (retry)
         return;
     retry = new QTimer(qApp);
-    const auto restart = [progressWindowVisible] {
+    const auto restart = [] {
         if (stockStorageBlocked() || (active && active->storageBlocked())
             || !QFile::exists(QStringLiteral("/usr/local/Kobo/imageformats/libkobalt.so")))
             return;
@@ -931,9 +1082,7 @@ void NativeLifecycle::restartForPackageUpdate(bool progressWindowVisible)
         if (!power || !nativeReboot)
             return;
         if (active) {
-            if (active->requestRestart(progressWindowVisible
-                                               ? QString()
-                                               : strings::get("about.installing_update")))
+            if (active->requestRestart(strings::get("about.installing_update")))
                 retry->stop();
         } else {
             retry->stop();

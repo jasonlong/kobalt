@@ -33,6 +33,28 @@ else
     build_tests=OFF
     load_build_config "$root" KOBALT_UPDATE_API_URL ON
 fi
+qt=${target%%-*}
+variant=default
+suffix=-diagnostic
+case "$target" in
+    *-eval) variant=eval; suffix=-eval ;;
+    *-diagnostic) variant=diagnostic ;;
+    *) if [[ $diagnostics == OFF ]]; then variant=release; suffix=; fi ;;
+esac
+archive=Kobalt-nickel-$qt$suffix.zip
+source "$launcher/cmake/kobuild.sh"
+if [[ $root == "$launcher" ]] && use_kobuild kobo; then
+    if [[ $mode == --check ]]; then
+        if [[ $diagnostics == ON && $target != *-eval ]] &&
+            { [[ -n ${KOBUILD_ARM_RUNNER:-}${KOBUILD_ARM_KERNEL:-} ]] || command -v qemu-arm >/dev/null; }; then
+            build_kobuild "${target%%-*}" --check
+            exit 0
+        fi
+    else
+        build_kobuild "$target" "$variant" "$archive"
+        exit 0
+    fi
+fi
 image=$(sh "$scripts/sdk-image.sh" "${target%%-*}")
 engine=${CONTAINER_ENGINE:-docker}
 sdk_id=$("$engine" image inspect "$image" --format '{{.Id}}')
@@ -56,8 +78,16 @@ export KOBALT_BUILD_NUMBER
 read -r commit modified KOBALT_RESOLVED_VERSION <<< "$info"
 export KOBALT_RESOLVED_VERSION
 mkdir -p "$root/build"
+# Older comparison checkouts predate the generated table.
+if [[ "$root" == "$launcher" || -f "$root/tools/fonts/generate.cpp" ]]; then
+    prepare_font_metadata
+fi
 own_build_container "$root/build/kobo-run.XXXXXX"
 record begin
+# Ninja cannot detect a newer ZIP copied from the native evaluation build.
+if [[ $mode == package && $target == *-eval && -f $root/build/kobo-$target/.native-package ]]; then
+    rm -f "$root/build/kobo-$target/$archive" "$root/build/kobo-$target/.native-package"
+fi
 # Leave CPUs for the rest of the machine: half of the host's, at least two and
 # at most what the engine has.
 if [[ -z "$cpus" ]]; then
@@ -66,7 +96,7 @@ if [[ -z "$cpus" ]]; then
     engine_cpus=$("$engine" info --format '{{.NCPU}}' 2> /dev/null || true)
     [[ ! "$engine_cpus" =~ ^[1-9][0-9]*$ || "$engine_cpus" -ge "$cpus" ]] || cpus=$engine_cpus
 fi
-"$engine" run --init --cpus "$cpus" --cidfile "$container_run_dir/container.cid" --pull=never --user "$(id -u):$(id -g)" -e KOBALT_BUILD_NUMBER -e HOME=/tmp -e KOBALT_RESOLVED_VERSION -e KOBALT_UPDATE_TEST_SERVER -e KOBALT_UPDATE_API_URL \
+"$engine" run "${build_options[@]}" --init --cpus "$cpus" --cidfile "$container_run_dir/container.cid" --user "$(id -u):$(id -g)" -e KOBALT_BUILD_NUMBER -e HOME=/tmp -e KOBALT_RESOLVED_VERSION -e KOBALT_UPDATE_TEST_SERVER -e KOBALT_UPDATE_API_URL \
     -e KOBALT_CONTAINER_BUILD_ORIGIN -e KOBALT_BUILD_TESTS="$build_tests" \
     --volume "$root:/work" \
     --volume "$cache:/dependency-cache" \
@@ -88,23 +118,12 @@ fi
             ctest --test-dir "/work/build/kobo-$1" --output-on-failure
             echo "Adapter tests: $((SECONDS - started)) seconds"
         else
-            cmake --build --preset "$1" --parallel "$2"
-            cmake --build --preset "$1" --target check-package
+            cmake --build --preset "$1" --target check-package --parallel "$2"
             echo "Build and package: $((SECONDS - started)) seconds"
         fi
     ' kobalt-build "$target" "$jobs" "$commit" "$modified" "$sdk_id" "$diagnostics" "$mode"
 record record
 if [[ "$mode" == package ]]; then
-    qt=${target%%-*}
-    suffix=
-    [[ "$diagnostics" == OFF ]] || suffix=-diagnostic
-    [[ "$target" != *-eval ]] || suffix=-eval
-    variant=default
-    case "$target" in
-        *-eval) variant=eval ;;
-        *-diagnostic) variant=diagnostic ;;
-        *) [[ "$diagnostics" == ON ]] || variant=release ;;
-    esac
-    cmake -P "$scripts/export-package.cmake" "$root" "$root/build/kobo-$target/Kobalt-nickel-$qt$suffix.zip" \
+    cmake -P "$scripts/export-package.cmake" "$root" "$root/build/kobo-$target/$archive" \
         "kobo-$qt" "$KOBALT_BUILD_NUMBER" "$variant" "$commit" "$modified"
 fi

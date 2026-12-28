@@ -54,9 +54,10 @@ void PagedText::setPlainText(const QString &text)
     update();
 }
 
-void PagedText::setTextFont(const QFont &font)
+void PagedText::setTextFont(const QFont &font, int steps)
 {
     cancelWordHold();
+    weight = steps;
     document.setFont(font);
     stale = true;
     update();
@@ -108,6 +109,28 @@ int PagedText::pages() const
 {
     ensureLayout();
     return document.pages();
+}
+
+int PagedText::contentHeight() const
+{
+    ensureLayout();
+    return document.height() + margins.top() + margins.bottom();
+}
+
+int PagedText::balanceVerticalMargins()
+{
+    const int height = contentHeight();
+    const auto ink = document.inkBounds(palette(), weight);
+    if (ink.isEmpty())
+        return height;
+    // Drop a spare pixel rather than leave one side wider or exceed the card's cap.
+    const int gap = (height - ink.height()) / 2;
+    const int top = gap - ink.top();
+    const int bottom = gap - (document.height() - ink.bottom() - 1);
+    if (top < 0 || bottom < 0)
+        return height;
+    setMargins({ margins.left(), top, margins.right(), bottom });
+    return ink.height() + 2 * gap;
 }
 
 void PagedText::setPage(int number)
@@ -301,7 +324,7 @@ void PagedText::paintEvent(QPaintEvent *)
     const int start = current * layoutSize.height();
     painter.translate(margins.left(), margins.top() - start);
     const QRectF clip(0, start, layoutSize.width(), layoutSize.height());
-    document.draw(painter, clip, palette());
+    document.draw(painter, clip, palette(), weight);
     const auto selection = wordSelection();
     if (selection.first < selection.second) {
         painter.setClipRect(clip.adjusted(-margins.left(), 0, margins.right(), 0));

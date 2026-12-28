@@ -4,7 +4,7 @@
 
 `kosync.json` holds the optional sync account, apart from book data and caches. Standard KOSync uses schema 1. Basic accounts use schema 2. Direct Readwise uses schema 3.
 
-- It holds the server URL (HTTP or HTTPS), the username, a reusable authentication key, a persistent device ID and the automatic-sync preference.
+- It holds the server URL (HTTP or HTTPS), the username, a reusable authentication key, a persistent device ID and the sync mode.
 - For standard KOSync, the key is the MD5 derived from the password. For Calibre-Web Basic authentication, the key is the Base64-encoded username and password after a `Basic ` prefix. Base64 is reversible. Where supported, use a revocable app password. Basic credentials require an HTTPS URL.
 - Successful Basic sign-in upgrades the account to schema 2 and keeps its device ID and settings. Signing out removes the credential and writes schema 1 again. An older Kobalt build moves a schema 2 account into profile backups.
 - Readwise stores the personal access token with a `Token ` prefix and permits it only for `https://readwise.io`. It is a reusable plaintext credential. Older builds move schema 3 into backups; reading data stays separate.
@@ -15,13 +15,21 @@
 
 Optional fields survive supported account edits.
 
+A detected CrossPoint Sync account uses `server_system` equal to `crosspoint`. A missing `crosspoint_sync_v2` means Kobalt has yet to offer annotation sync. Showing the prompt stores `false`. Only confirmation sets it to `true`. Turning annotation sync off stores `false` so the prompt does not repeat. Ignore the old Mac prototype option and remove it on the next account write. Signing out or changing accounts clears the choice. See [annotation storage](annotations.md).
+
 | Field | Values | Default | Notes |
 | --- | --- | --- | --- |
-| `server_system` | Text | none | The product identified when signing in or opening Sync settings with a saved account. Unknown values use the generic KOSync label. |
+| `setup_pending` | Boolean | absent | The reader saved credentials but has not received confirmation. It writes `automatic` as false so Android jobs also stay paused. Confirmation or sign-out removes the setup fields. |
+| `setup_annotations` | Boolean | `true` | Proposed annotation choice during setup. This does not grant consent. |
+| `setup_automatic` | Boolean | absent | The proposed automatic mode while setup is pending. Otherwise the two manual modes use `manual_smart_sync`. |
+| `server_type` | `crosspoint`, `kosync` | absent | A manual choice skips detection. Standard KOSync clears the annotation choice. Auto-detect removes this field. |
+| `crosspoint_fallback` | Boolean | absent | A failed manual CrossPoint exchange switched the account to standard KOSync. Remove this flag when the reader dismisses the warning. |
+| `server_system` | Text | none | The product selected manually or identified at sign-in, after progress sync or when opening Sync settings with a saved account. Unknown values use the generic KOSync label. |
 | `last_sync` | UTC ISO 8601 | none | See [Last sync time](#last-sync-time). |
 | `device_name` | text, at most 128 UTF-16 code units, no control characters | platform name | Renaming keeps the device ID and `last_sync`. |
 | `match_method` | `binary`, `filename` | `binary` | An unsupported value blocks writes. A change clears `last_sync` and keeps the account and device ID. |
-| `send_metadata` | Boolean | `false` | Adds the file name, title and authors to progress uploads. |
+| `send_metadata` | Boolean | `false` | Adds the file name, title and authors to progress uploads. During setup an absent field follows the detected server. CrossPoint selects it by default. An explicit choice takes precedence. |
+| `manual_smart_sync` | Boolean | `false` | With `automatic` off, a manual sync keeps the furthest position and asks if the order is unknown. Missing or invalid values select Fully manual. |
 | `manual_explanation` | Boolean | `true` | Set to false after the user confirms the toolbar explanation. |
 | `sync_interval_minutes` | `0`, `1`, `5`, `15`, `30`, `60`, `-1` | `15` | How often an open book syncs a changed position. `0` is every page. `-1` is never. |
 | `wake_wifi` | Boolean | `false` | Lets periodic syncs turn on Wi-Fi. |
@@ -51,6 +59,7 @@ The profile writer selects eligible completed sessions and writes delivery state
 
 Android keeps these in private SharedPreferences. They change no book, settings or database version. Android removes them when the app is uninstalled.
 
+- Individual imports use a content hash in `books/`. Reopening the same book reuses its private path across `.epub` and `.epub3` names or across `.md` and `.markdown` names. This keeps progress and annotations. Folder books use a URI hash in `library-cache/`. New copies retain the lower-case file extension so the reader can select the right format. Opening a folder book replaces the previous cached copy.
 - `book-filenames` keeps the source file name of imported and cached books. KOSync `filename` matching uses it instead of the internal hashed name. Books imported before this existed must be imported again. A missing name turns off filename matching for that book only.
 - `screen-brightness` holds an integer `level` from 0 to 100. Missing, invalid or negative values follow the system. Completed gestures, slider changes and Follow system are written on a separate worker. Cancelled gestures are not saved. It controls normal Android brightness, not the BOOX frontlight.
 - `screen-warmth` holds an integer `level` from 0 to 100 for the Android reader tint. Missing or invalid values use 0. Completed gestures and slider changes save on the same worker as brightness.
@@ -68,6 +77,7 @@ Android keeps these in private SharedPreferences. They change no book, settings 
 ### Android deferred KOSync
 
 - WorkManager keeps a small pause snapshot in its private database: the document digest, local position and percentage, optional metadata, the device name, the last remote position and time seen, the last uploaded position, and the account identity and policy.
+- If the snapshot is too large, Android omits the optional filename, title and authors together. It rejects the job if the remaining progress and comparison data still exceed the limit.
 - The snapshot holds a SHA-256 of the account key, never the key itself.
 - The worker reads the private `kosync.json` and stops when the credentials or policy changed. A changed `last_sync` alone is allowed.
 - Returning to the app cancels pending work through a generation number in private SharedPreferences.

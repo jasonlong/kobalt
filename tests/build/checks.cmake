@@ -1,7 +1,12 @@
+add_test(NAME build.nativeParity COMMAND "${CMAKE_COMMAND}"
+    "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/native-parity-test"
+    -P "${KOBALT_ROOT}/tests/build/test-native-parity.cmake")
+set_tests_properties(build.nativeParity PROPERTIES LABELS "fast;build" TIMEOUT 30)
 add_test(NAME build.validationRecord COMMAND "${CMAKE_COMMAND}"
     "-DTEST_TMP_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
     -P "${KOBALT_ROOT}/tests/build/test-validation-record.cmake")
-set_tests_properties(build.validationRecord PROPERTIES LABELS "fast;build" TIMEOUT 60)
+set_tests_properties(build.validationRecord PROPERTIES LABELS "fast;build" TIMEOUT 60
+    ENVIRONMENT "KOBALT_TEST_CAPTURE_DIR=${CMAKE_CURRENT_BINARY_DIR}/validation-captures")
 add_test(NAME build.cachePolicy COMMAND "${CMAKE_COMMAND}"
     "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/cache-policy-test"
     "-DPOLICY_FILE=${KOBALT_ROOT}/cmake/cache-policy.cmake"
@@ -30,6 +35,15 @@ add_test(NAME build.loadLock COMMAND "${CMAKE_COMMAND}"
     "-DLOAD_LOCK=${KOBALT_ROOT}/cmake/load-lock.cmake"
     -P "${KOBALT_ROOT}/tests/build/test-load-lock.cmake")
 set_tests_properties(build.loadLock PROPERTIES LABELS "fast;build" TIMEOUT 30)
+add_test(NAME build.deviceValidation COMMAND "${CMAKE_COMMAND}"
+    -P "${KOBALT_ROOT}/tests/build/device_validation.cmake")
+set_tests_properties(build.deviceValidation PROPERTIES LABELS "fast;build" TIMEOUT 30)
+add_test(NAME build.androidEvaluation COMMAND "${CMAKE_COMMAND}"
+    -P "${KOBALT_ROOT}/tests/build/android_evaluation.cmake")
+set_tests_properties(build.androidEvaluation PROPERTIES LABELS "fast;build;android;evaluation" TIMEOUT 30)
+add_test(NAME build.evaluationContent COMMAND "${CMAKE_COMMAND}"
+    -P "${KOBALT_ROOT}/tests/build/evaluation_content.cmake")
+set_tests_properties(build.evaluationContent PROPERTIES LABELS "fast;build" TIMEOUT 30)
 add_test(NAME build.cleanup COMMAND "${CMAKE_COMMAND}"
     "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/cleanup-test"
     "-DCLEANUP=${KOBALT_ROOT}/cmake/cleanup.cmake"

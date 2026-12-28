@@ -1,3 +1,4 @@
+#include "app/reader/settings/text_preset_section.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -10,7 +11,7 @@ void DesktopTests::settingsRestorePresets()
     QVERIFY(fixture.prepared);
     auto shipped = textpresets::examples();
     auto changed = shipped[0];
-    changed.halfPoints = 30;
+    changed.quarterPoints = 60;
     auto mine = shipped[1];
     mine.id = "preset-mine";
     mine.name = "Mine";
@@ -101,7 +102,25 @@ void DesktopTests::settingsStylingSamples()
         });
     };
 
-    // The first opening lays the sample out on the engine thread.
+    // Closing Settings cancels the queued sample. Its reply must release
+    // the reader without filling the cache for the next opening.
+    // A settings sheet can cover the page before its first paint. Let the
+    // opening and its neighbour renders finish before holding the engine.
+    auto *reader = fixture.window.readerWindow();
+    QTRY_VERIFY_WITH_TIMEOUT(!reader->automation().busy(), 10000);
+    QVERIFY(openStyling());
+    QTRY_VERIFY_WITH_TIMEOUT(!reader->automation().busy(), 10000);
+    {
+        const auto gate = holdEngine();
+        const auto unblock = qScopeGuard([gate] { gate->release.release(); });
+        QTRY_VERIFY(gate->entered.load());
+        QVERIFY(fixture.press("settingsWordSpacing"));
+        QVERIFY(!ready());
+        QVERIFY(closeStyling());
+        QVERIFY(reader->automation().busy());
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(!reader->automation().busy(), 10000);
+
     QVERIFY(openStyling());
     QVERIFY(fixture.press("settingsWordSpacing"));
     QVERIFY(!ready());
@@ -182,10 +201,13 @@ void DesktopTests::settingsQuickTextPreset()
     QCOMPARE(fixture.state().contains("book_fraction"), mode != 0);
     QTemporaryDir logs;
     const auto gate = std::make_shared<EngineGate>();
-    auto ready = std::make_shared<std::atomic_bool>(false);
+    const auto counted = std::make_shared<EngineGate>();
+    auto holdCount = std::make_shared<std::atomic_bool>(false);
+    const auto prepared = std::make_shared<std::atomic_int>(0);
     const auto quiet = renderingMode::buildQuietMilliseconds();
     const auto cleanup = qScopeGuard([&] {
         gate->release.release();
+        counted->release.release();
         if (duringCount) {
             setDiagnosticObserver({});
             pauseDiagnostics(true);
@@ -198,18 +220,27 @@ void DesktopTests::settingsQuickTextPreset()
         pauseDiagnostics(false);
         auto *worker = engineWorkerForIdle()->thread();
         auto *gui = QThread::currentThread();
-        setDiagnosticObserver([gate, ready, worker, gui](const QJsonObject &event) {
-            if (event.value("event") == "full-document-ready")
-                ready->store(true);
+        setDiagnosticObserver([gate, counted, holdCount, prepared, worker,
+                               gui](const QJsonObject &event) {
+            if (event.value("event") == "full-document-ready" && holdCount->exchange(false)) {
+                counted->entered = true;
+                counted->release.acquire();
+            }
+            if (event.value("event") == "engine-work-end"
+                && event.value("work") == "Whole-book turn" && event.value("completed").toBool())
+                ++*prepared;
             if (event.value("event") == "operation-start"
                 && event.value("operation") == "engine-open" && QThread::currentThread() != worker
                 && QThread::currentThread() != gui && !gate->entered.exchange(true))
                 gate->release.acquire();
         });
-        renderingMode::setBuildQuietMilliseconds(500);
-        for (int i = 0; i < 3; ++i)
+        renderingMode::setBuildQuietMilliseconds(60000);
+        for (int i = 0; i < 2; ++i)
             QVERIFY(fixture.turnPage(1));
+        renderingMode::setBuildQuietMilliseconds(0);
+        QVERIFY(fixture.turnPage(1));
         QTRY_VERIFY_WITH_TIMEOUT(gate->entered.load(), 10000);
+        renderingMode::setBuildQuietMilliseconds(60000);
     }
     QCOMPARE(fixture.state().value("font_face").toString(), QString("Libron"));
     QVERIFY(fixture.press("readingPage"));
@@ -242,13 +273,21 @@ void DesktopTests::settingsQuickTextPreset()
     if (duringCount) {
         // The old layout cannot be adopted over the chosen font. Wait for
         // the new count and turn onto the completed whole-book layout.
-        ready->store(false);
+        QVERIFY(fixture.turnPage(1));
+        prepared->store(0);
+        *holdCount = true;
         renderingMode::setBuildQuietMilliseconds(0);
-        for (int i = 0; i < 2; ++i)
+        QVERIFY(fixture.turnPage(1));
+        QTRY_VERIFY_WITH_TIMEOUT(counted->entered.load(), 15000);
+        QVERIFY(fixture.state().contains("book_fraction"));
+        QCOMPARE(fixture.state().value("font_face").toString(), face);
+        QCOMPARE(prepared->load(), 0);
+        counted->release.release();
+        // A turn before the worker prepares the page can cancel the switch.
+        for (int i = 0; i < 3 && fixture.state().contains("book_fraction"); ++i) {
+            QTRY_VERIFY_WITH_TIMEOUT(prepared->load() > i, 10000);
             QVERIFY(fixture.turnPage(1));
-        QTRY_VERIFY_WITH_TIMEOUT(ready->load(), 15000);
-        for (int i = 0; i < 3 && fixture.state().contains("book_fraction"); ++i)
-            QVERIFY(fixture.turnPage(1));
+        }
         QVERIFY(!fixture.state().contains("book_fraction"));
         QCOMPARE(fixture.state().value("font_face").toString(), face);
     }

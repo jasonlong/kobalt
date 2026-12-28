@@ -330,7 +330,9 @@ void chapterOpeningBeforeContentsTarget()
         files["b.xhtml"] =
                 "<html xmlns='http://www.w3.org/1999/xhtml'><head>"
                 "<style>p,h2{margin:0;text-indent:0}.new{page-break-before:always}</style>"
-                "</head><body><h2 id='old'>Short chapter</h2><p>Old chapter text.</p>"
+                "</head><body><h2 id='old'>Short chapter</h2>"
+                // The line break leaves white space below the last line of the chapter.
+                "<p>Old chapter text.<br/>\n</p>"
                 + earlier + (shared ? "<h2>" : "<h2 class='new'>")
                 + "<span>Next</span> chapter</h2>\n"
                   "<p id='next'>Opening paragraph.</p>"
@@ -340,16 +342,29 @@ void chapterOpeningBeforeContentsTarget()
             explicitLinks["nav.xhtml"].replace("<span>Part Two</span>",
                                                "<a href='b.xhtml#part'>Part Two</a>");
             explicitLinks["b.xhtml"].replace("<span>Next</span>", "<span id='part'>Next</span>");
+            explicitLinks["nav.xhtml"].replace(
+                    "Next chapter</a></li>",
+                    "Next chapter</a><ol><li><a href='b.xhtml#one'>I</a></li></ol></li>");
+            explicitLinks["b.xhtml"].replace("Opening paragraph.</p>",
+                                             "Opening paragraph.</p><p id='one'>I</p>");
             kobalt::EngineDocument reader(kobalt::test::readerFonts());
             openResources(reader, explicitLinks, { { "columns", 1 } }, { 800, 1000 });
             const auto chapters = reader.chapters();
-            require(chapters.size() == 3 && chapters[1].position != chapters[2].position,
+            require(chapters.size() == 4 && chapters[1].position != chapters[2].position
+                            && chapters[3].depth == 2,
                     "Both the heading and opening paragraph need explicit destinations");
-            for (const int index : { 1, 2 }) {
+            for (const int index : { 1, 2, 3 }) {
                 require(reader.goToChapter(index, chapters[index].position)
                                 && reader.chapterSelection(chapters).current == index,
                         "A heading's explicit destination must stay distinct from the paragraph");
             }
+            require(reader.goToChapter(1, chapters[1].position), "Cannot open the group heading");
+            const auto group = reader.chapterProgress();
+            require(group.title == "Part Two" && group.page == 1 && group.pages == 2,
+                    "A heading sharing its opening page with a child must count that chapter");
+            require(reader.turnInWindow(1) && reader.chapterProgress().page == 2
+                            && reader.chapterProgress().pages == group.pages,
+                    "Turning past the group heading changed the chapter count");
         }
         for (const bool chapterMode : { false, true }) {
             kobalt::EngineDocument reader(kobalt::test::readerFonts());
@@ -452,6 +467,136 @@ void partialLineBeforeChapterOpening()
     require(progress.title == "Short chapter",
             qPrintable(QString("Expected the previous chapter on the shared page, got '%1'")
                                .arg(progress.title)));
+}
+
+// A position from the platform or a link can name only the file of a chapter,
+// while its contents entry points to an element inside that file. The chapter
+// must be the one that a page turn to the same page finds.
+void chapterAtFileStart(bool chapterMode, bool rtl, bool vertical)
+{
+    QImage illustration(32, 32, QImage::Format_RGB32);
+    illustration.fill(Qt::black);
+    QByteArray image;
+    QBuffer imageBuffer(&image);
+    require(imageBuffer.open(QIODevice::WriteOnly) && illustration.save(&imageBuffer, "PNG"),
+            "Cannot create the file start fixture");
+
+    struct Opening
+    {
+        const char *name;
+        QByteArray body;
+        const char *title;
+    };
+
+    const QVector<Opening> openings{
+        { "wrapper", "<div id='next'><h2>Heading</h2></div>", "Next chapter" },
+        { "heading", "<h2 id='next'>Heading</h2>", "Next chapter" },
+        { "empty elements", "<p> </p><p><a id='mark'></a></p><h2 id='next'>Heading</h2>",
+          "Next chapter" },
+        { "hidden text", "<p style='display:none'>Hidden.</p><h2 id='next'>Heading</h2>",
+          "Next chapter" },
+        { "picture in the chapter", "<div id='next'><img src='old.png'/><h2>Heading</h2></div>",
+          "Next chapter" },
+        { "earlier text", "<p>Old chapter tail.</p><h2 id='next'>Heading</h2>", "Short chapter" },
+        { "earlier picture", "<p><img src='old.png'/></p><h2 id='next'>Heading</h2>",
+          "Short chapter" },
+        { "earlier empty page",
+          "<div style='width:40px;height:40px;border:4px solid black;page-break-after:always'>"
+          "</div><h2 id='next'>Heading</h2>",
+          "Short chapter" },
+    };
+    const auto openBook = [&](kobalt::EngineDocument &reader,
+                              const QMap<QString, QByteArray> &files) {
+        openResources(reader, files, { { "columns", 1 } }, { 800, 1000 });
+        if (!chapterMode)
+            return;
+        reader.setChapterSlices(25);
+        require(reader.showSpineItems(1, 1), "Cannot open the file start window");
+    };
+    const auto bookWith = [&](const QByteArray &body) {
+        auto files = chapterBook(2, rtl);
+        files["book.opf"].replace(
+                "</manifest>",
+                "<item id='image' href='old.png' media-type='image/png'/></manifest>");
+        files["old.png"] = image;
+        files["toc.ncx"].replace("src='b.xhtml'", "src='b.xhtml#next'");
+        files["b.xhtml"].replace("<body>", "<body>" + body);
+        if (vertical)
+            for (const auto *name : { "a.xhtml", "b.xhtml" })
+                files[name].replace("<style>", "<style>body{writing-mode:vertical-rl}");
+        return files;
+    };
+    for (const auto &opening : openings) {
+        const auto files = bookWith(opening.body);
+        // An element path with and without an offset names the same place.
+        for (const auto *location : { "/body/DocFragment[2].0", "/body/DocFragment[2]" }) {
+            const auto fail = [&](const char *what) {
+                return QString("%1 at %2, chapter mode %3, vertical %4: %5")
+                        .arg(opening.name, location)
+                        .arg(chapterMode)
+                        .arg(vertical)
+                        .arg(what);
+            };
+            kobalt::EngineDocument reader(kobalt::test::readerFonts());
+            openBook(reader, files);
+            require(reader.goTo(location), qPrintable(fail("cannot open the file start")));
+            const auto position = reader.position();
+            const auto chapters = reader.chapters();
+            require(chapters.size() == 2, qPrintable(fail("missing contents")));
+            const auto progress = reader.chapterProgress();
+            const auto selection = reader.chapterSelection(chapters);
+            auto copied = chapters;
+            copied.detach();
+            const auto scanned = reader.chapterSelection(copied);
+            require(progress.title == opening.title,
+                    qPrintable(fail(qPrintable("the header shows " + progress.title))));
+            require(reader.chapterTitle(position) == opening.title,
+                    qPrintable(fail("a label names another chapter")));
+            require(scanned.current == selection.current && scanned.next == selection.next
+                            && scanned.page == selection.page && scanned.pages == selection.pages,
+                    qPrintable(fail("copied contents select another chapter")));
+            require(reader.position() == position,
+                    qPrintable(fail("reading the chapter moved the position")));
+            // A page turn puts the position at the first content of the page.
+            require(reader.go(reader.page()), qPrintable(fail("cannot go to the page")));
+            const auto turned = reader.chapterProgress();
+            require(turned.title == progress.title && turned.page == progress.page
+                            && turned.pages == progress.pages
+                            && reader.chapterSelection(chapters).current == selection.current,
+                    qPrintable(fail(qPrintable("a page turn shows " + turned.title))));
+        }
+    }
+
+    // Selecting an entry keeps that entry, also when a nested one follows
+    // without text between them. The file start belongs to the nested one.
+    auto files = bookWith("<div id='group'><h2 id='next'>Heading</h2></div>");
+    files["toc.ncx"].replace("src='a.xhtml'", "src='b.xhtml#group'");
+    kobalt::EngineDocument reader(kobalt::test::readerFonts());
+    openBook(reader, files);
+    const auto chapters = reader.chapters();
+    require(chapters.size() == 2 && chapters[0].position != chapters[1].position,
+            "The nested entries need their own positions");
+    for (const int index : { 0, 1 })
+        require(reader.goToChapter(index, chapters[index].position)
+                        && reader.chapterSelection(chapters).current == index,
+                "Selecting an entry marked the entry after it");
+    require(reader.goTo("/body/DocFragment[2]") && reader.chapterSelection(chapters).current == 1,
+            "The file start must select the last entry before its first text");
+
+    // Text before the first entry is front matter. Without such text, the
+    // start of the file belongs to the entry.
+    for (const bool earlier : { false, true }) {
+        auto front = bookWith((earlier ? QByteArray("<p>Preface.</p>") : QByteArray())
+                              + "<h2 id='next'>Heading</h2>");
+        front["toc.ncx"].replace("src='a.xhtml'", "src='b.xhtml#next'");
+        kobalt::EngineDocument opened(kobalt::test::readerFonts());
+        openBook(opened, front);
+        require(opened.goTo("/body/DocFragment[2]"), "Cannot open the front matter fixture");
+        require(opened.chapterProgress().title
+                        == (earlier ? kobalt::strings::get("reader.front_matter")
+                                    : QString("Next chapter")),
+                "Only text before the first entry is front matter");
+    }
 }
 
 void chapterEstimateAtSpineStart()
@@ -574,6 +719,11 @@ int main(int argc, char **argv)
     nonLinearColumns();
     chapterProgress();
     chapterOpeningBeforeContentsTarget();
+    for (bool chapterMode : { false, true }) {
+        chapterAtFileStart(chapterMode, false, false);
+        chapterAtFileStart(chapterMode, true, false);
+        chapterAtFileStart(chapterMode, true, true);
+    }
     chapterEstimateAtSpineStart();
     for (bool rtl : { false, true })
         for (bool twoColumns : { false, true })
@@ -766,7 +916,8 @@ int main(int argc, char **argv)
                                     kobalt::appearance::Patch({ { "column_spacing", -1 } }))
                                     && !model.applyAppearance(kobalt::appearance::Patch(
                                             { { "column_spacing",
-                                                kobalt::maximumMarginPixels() + 1 } })),
+                                                kobalt::maximumLegacyColumnSpacingPixels()
+                                                        + 1 } })),
                             "Invalid column spacing was accepted");
                 }
     for (bool rtl : { false, true }) {
@@ -789,6 +940,27 @@ int main(int argc, char **argv)
         for (const auto &rect : cramped.rangeRects(hit.start, hit.end))
             require(rect.left() >= 80 && rect.right() < 240,
                     "Tight viewport let column text escape outer margins");
+    // Both columns share the height left by the strips. With 40 px type at
+    // 100%, three estimated lines need 144 px of the remaining 420 px.
+    {
+        const QByteArray body = "<p>" + QByteArray("Amber birch cedar. ").repeated(100) + "</p>";
+        kobalt::EngineDocument phone(kobalt::test::readerFonts()),
+                fitted(kobalt::test::readerFonts());
+        open(phone, body, {},
+             { { "two_columns_landscape", true },
+               { "top_margin_pixels", 180 },
+               { "bottom_margin_pixels", 180 } },
+             { 720, 1300 });
+        const auto portrait = phone.image(0);
+        phone.resize({ 1480, 420 });
+        open(fitted, body, {},
+             { { "columns", 2 }, { "top_margin_pixels", 138 }, { "bottom_margin_pixels", 138 } },
+             { 1480, 420 });
+        require(phone.image(0) == fitted.image(0) && phone.pages() == fitted.pages(),
+                "Landscape columns did not fit the margins to the remaining text height");
+        phone.resize({ 720, 1300 });
+        require(phone.image(0) == portrait, "Portrait did not restore both vertical margins");
+    }
     const QByteArray sample = "<h2>Two columns</h2><p>"
             + QByteArray(
                       "A reader keeps the chapter ready. Changing the size of the words should preserve the passage. We can turn the page, visit another chapter, and return to the same place. ")

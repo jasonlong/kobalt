@@ -1,8 +1,9 @@
 # Copies an evaluation package onto a Kobo connected over USB.
 #   cmake -DPACKAGE=build/kobo-qt5-eval/Kobalt-nickel-qt5-eval.zip -DDEVICE=/Volumes/KOBOeReader
 #       -P cmake/kobo/install-eval.cmake
-# Optional: -DSCENARIO_FILTER=kosync. runs only matching scenarios
-# (check. selects the device checks, on a scratch profile), and
+# Without options, Kobalt runs the timed scenarios and then the device checks,
+# on a scratch profile. Optional: -DSCENARIO_FILTER=kosync. runs only matching
+# scenarios (check. selects the device checks, also on a scratch profile), and
 # -DREPEAT_SCALE=0.2 runs one repetition in five (at least one each).
 # -DCHAPTER_VARIANTS=ON runs every scenario twice, with the book opened as a
 # whole and in chapter mode.
@@ -15,6 +16,9 @@ endif()
 if(NOT EXISTS "${DEVICE}/.kobo")
     message(FATAL_ERROR "${DEVICE} is not the storage of a Kobo")
 endif()
+if(EXISTS "${DEVICE}/.kobo/KoboRoot.tgz" OR EXISTS "${DEVICE}/.kobo/Kobo.tgz")
+    message(FATAL_ERROR "The Kobo already has a pending update. Eject it, let it restart, and try again.")
+endif()
 if(DEFINED SCENARIO_FILTER AND NOT SCENARIO_FILTER MATCHES "^[a-z0-9.-]+$")
     message(FATAL_ERROR "SCENARIO_FILTER must be a scenario identifier or prefix")
 endif()
@@ -22,7 +26,9 @@ endif()
 if(DEFINED REPEAT_SCALE AND (NOT REPEAT_SCALE MATCHES "^[0-9]+(\\.[0-9]+)?$" OR NOT REPEAT_SCALE MATCHES "[1-9]"))
     message(FATAL_ERROR "REPEAT_SCALE must be a positive number, such as 0.2 for one repetition in five")
 endif()
-file(ARCHIVE_EXTRACT INPUT "${PACKAGE}" DESTINATION "${DEVICE}")
+include("${CMAKE_CURRENT_LIST_DIR}/../install-evaluation.cmake")
+kobalt_kobo_kit("${DEVICE}" kit)
+kobalt_install_evaluation("${DEVICE}" "${PACKAGE}" "${kit}")
 set(scenarios "${DEVICE}/.adds/kobalt/scenarios/scenarios.json")
 if(DEFINED SCENARIO_FILTER)
     file(READ "${scenarios}" scenario_json)
@@ -40,20 +46,17 @@ if(CHAPTER_VARIANTS)
     file(WRITE "${scenarios}" "${scenario_json}\n")
 endif()
 # Results from an earlier run must not pass for this one.
-file(REMOVE "${DEVICE}/.adds/kobalt/diagnostics/scenarios.jsonl")
-# Device checks change settings, bookmarks and highlights. While the filter
-# selects them, Kobalt reads and writes this scratch profile instead of the
+file(REMOVE "${DEVICE}/.adds/kobalt/diagnostics/scenarios.jsonl"
+    "${DEVICE}/.adds/kobalt/diagnostics/scenarios-running.jsonl")
+# Device checks change settings, bookmarks and highlights. When the run has
+# them, Kobalt reads and writes this scratch profile instead of the
 # reader's own, so each run starts from an empty one.
 set(check_profile "${DEVICE}/.adds/kobalt/scenarios/profile")
 file(REMOVE_RECURSE "${check_profile}")
-if(DEFINED SCENARIO_FILTER AND SCENARIO_FILTER MATCHES "^check\\.")
-    file(MAKE_DIRECTORY "${check_profile}")
+file(MAKE_DIRECTORY "${check_profile}")
+if(CMAKE_CURRENT_LIST_FILE STREQUAL CMAKE_SCRIPT_MODE_FILE)
+    message(STATUS "Installed ${PACKAGE}. Eject the Kobo and let it restart. Then open "
+        "\"Kobalt Benchmark\" in Kobalt and leave it alone. The scenarios start two seconds after "
+        "the book opens and end with a notice. "
+        "Collect the results with cmake/kobo/collect-eval.cmake.")
 endif()
-file(GLOB dictionaries "${DEVICE}/.kobo/dict/dicthtml*.zip")
-if(NOT dictionaries)
-    message(WARNING "No dictionary is installed on the Kobo. The dictionary scenarios will be skipped.")
-endif()
-message(STATUS "Installed ${PACKAGE}. Eject the Kobo and let it restart. Then open "
-    "\"Kobalt Benchmark\" in Kobalt and leave it alone. The scenarios start two seconds after "
-    "the book opens and end with a scenario-run-end event in .adds/kobalt/diagnostics/events.jsonl. "
-    "Collect the results with cmake/kobo/collect-eval.cmake.")

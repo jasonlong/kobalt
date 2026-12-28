@@ -1,6 +1,7 @@
 #include "reading/reading_activity.h"
 #include "storage/activity_records.h"
 #include "storage/reading_history.h"
+#include "storage/reader_storage.h"
 #include "storage/profile_database.h"
 #include <QCoreApplication>
 #include <QDateTime>
@@ -254,6 +255,14 @@ void shortSessions()
     ActivityRecords records;
     records.sessions = { session("a", today, 8, 10), session("b", today, 9, 1) };
     const auto summary = activity::summarize(records, today);
+    require(summary.averageSession == 10 * minute, "Short openings changed the average");
+    auto mixed = records;
+    mixed.hidden.insert("a");
+    mixed.sessions.append(session("b", today, 10, 4));
+    mixed.sessions.append(session("a", today.addDays(1), 8, 24));
+    require(activity::summarize(mixed, today).averageSession == 7 * minute,
+            "The average must include hidden sessions and exclude future ones");
+    require(activity::summarize({}, today).averageSession == 0, "Empty session average");
     require(summary.todayMilliseconds == 11 * minute, "A short session lost its time");
     require(summary.sessions == 1 && summary.todaySessions == 1 && summary.todayBooks == 1,
             "A short session counted as a session");
@@ -370,6 +379,44 @@ void overviewObservationDates()
     checkOverview(directory, day);
 }
 
+void replacedBookProgress()
+{
+    QTemporaryDir root;
+    const QString identity = "file:///books/replaced.epub";
+    const auto recordSession = [&](char edition) {
+        auto now = at(today, 9);
+        ReadingHistory history(root.path(), identity, QByteArray(64, edition), {}, "Book", "Author",
+                               [&] { return now; });
+        history.start(0, "start");
+        now += 10 * minute;
+        history.stop(10 * minute, "end");
+        require(history.save(), "Save a session for this edition");
+    };
+    recordSession('a');
+    QJsonObject state{ { "book", identity },
+                       { "fingerprint", QString(64, 'b') },
+                       { "percent", 40 } };
+    require(storage::writeBookState({ root.path() }, identity, state), "Save replacement progress");
+    ActivityRecords records;
+    require(ActivityRecordStore::read(root.path(), {}, today, &records,
+                                      ActivityRecordStore::Scope::Overview)
+                    && records.sessions.size() == 1
+                    && activity::summarizeOverview(records, today).inProgress == 0,
+            "An old session counted as reading the replacement book");
+
+    recordSession('b');
+    state["percent"] = 100;
+    state["finished_position"] = "end";
+    require(storage::writeBookState({ root.path() }, identity, state)
+                    && ActivityRecordStore::read(root.path(), {}, today, &records),
+            "Read activity after finishing the replacement");
+    const auto old = activity::bookTotal(records, "file-" + QString(64, 'a'), today);
+    const auto current = activity::bookTotal(records, "file-" + QString(64, 'b'), today);
+    require(old.sessions == 1 && old.percent == -1 && !old.finished && current.sessions == 1
+                    && current.percent == 100 && current.finished,
+            "Two editions at the same path shared their progress or finished mark");
+}
+
 void storeReadsProfile()
 {
     QTemporaryDir root;
@@ -458,16 +505,18 @@ void savedWordCounts()
     require(summary.words == 0 && summary.wordsThisWeek == 0, "An empty word list counted a word");
 
     const auto monday = at(weekStart, 0);
-    for (const auto created : { monday - 1, monday, at(today, 10) }) {
+    for (const auto created : { monday - 2, monday - 1, monday, at(today, 10) }) {
+        // One older word stayed untouched this week. The other was looked up again.
+        const auto lookedUp = created == monday - 1 ? at(today, 12) : created;
         sql(directory,
             "INSERT INTO saved_words(book,word_key,word,identity,fingerprint,source_key,title,author,"
             "chapter,context,position,dictionary,definition,created,looked_up,lookups) "
             "VALUES('book',?,'word','','','','','','','','','','',?,?,2)",
-            { QString::number(created), created, at(today, 12) });
+            { QString::number(created), created, lookedUp });
     }
     checkOverview(root.path(), today);
     summary = activity::summarize(load(store), today);
-    require(summary.words == 3 && summary.wordsThisWeek == 2,
+    require(summary.words == 4 && summary.wordsThisWeek == 2,
             "Saved word counts must use creation time from local Monday inclusive");
     const auto captionRecords = load(store, ActivityRecordStore::Scope::Caption);
     require(captionRecords.words == 0 && captionRecords.wordsThisWeek == 0,
@@ -629,6 +678,23 @@ void deleteEdgeCases()
                             .toInt()
                     == 2,
             "The newer hidden list was replaced");
+
+    const auto damaged = QStringLiteral(R"({"books":["a",42]})");
+    sql(directory, "UPDATE profile_state SET format=1,payload=? WHERE name='activity-hidden-books'",
+        { damaged });
+    require(load(store).hidden.isEmpty(), "A damaged list hid a book");
+    store.hide("b", true, [&](bool ok) {
+        hiddenOk = ok;
+        ++hides;
+    });
+    timer.restart();
+    while (hides < 2 && timer.elapsed() < 10000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    require(hides == 2 && !hiddenOk, "A damaged list accepted an edit");
+    require(sql(directory, "SELECT payload FROM profile_state WHERE name='activity-hidden-books'")
+                            .toString()
+                    == damaged,
+            "The damaged hidden list was replaced");
 }
 
 // A beta 8 session and a new opening share the upgrade date. The new
@@ -738,6 +804,74 @@ void captionAcrossWeeks()
     checkCaption(5 * minute + minute / 2, 18);
 }
 
+void captionAcrossYear()
+{
+    QTemporaryDir root;
+    const auto directory = root.path();
+    // Two holes at window boundaries are filled by unsaved and legacy time.
+    // The third gap must stop the streak even with older days in the same read.
+    require(storage::profileTransaction(
+                    directory,
+                    [&](QSqlDatabase &db) {
+                        QSqlQuery query(db);
+                        query.prepare(
+                                "INSERT INTO profile_state VALUES(?,1,0,'{\"milliseconds\":60000,\"book\":\"saved\"}')");
+                        for (int ago = 0; ago < 380; ++ago) {
+                            if (ago == 7 || ago == 147 || ago == 365)
+                                continue;
+                            query.bindValue(0,
+                                            "reading-day:"
+                                                    + today.addDays(-ago).toString(Qt::ISODate)
+                                                    + ":saved");
+                            if (!query.exec())
+                                return false;
+                        }
+                        return true;
+                    }),
+            "Cannot seed a year of daily totals");
+    // A second opening today must count even when the first one was long
+    // enough. An older day can reach the minimum across two openings.
+    sql(directory,
+        "INSERT INTO profile_state VALUES(?,1,0,'{\"milliseconds\":60000,\"book\":\"saved\"}')",
+        { "reading-day:" + today.toString(Qt::ISODate) + ":extra" });
+    const auto splitDay = "reading-day:" + today.addDays(-30).toString(Qt::ISODate);
+    sql(directory, "UPDATE profile_state SET payload='{\"milliseconds\":30000}' WHERE name=?",
+        { splitDay + ":saved" });
+    sql(directory, "INSERT INTO profile_state VALUES(?,1,0,'{\"milliseconds\":30000}')",
+        { splitDay + ":extra" });
+    const auto older = "reading-day:" + today.addDays(-40).toString(Qt::ISODate);
+    sql(directory, "INSERT INTO profile_state VALUES(?,1,0,'{\"milliseconds\":30000}')",
+        { older + ":second" });
+    sql(directory, "INSERT INTO profile_state VALUES(?,1,0,'{\"milliseconds\":60000}')",
+        { splitDay + ":active" });
+    for (int ago : { 0, 147 }) {
+        const auto start = at(today.addDays(-ago), 12);
+        sql(directory,
+            "INSERT INTO reading_sessions VALUES(?,'b','b','','','','',?,?,?,'','','completed')",
+            { QString::number(ago), start, start + minute, minute });
+    }
+    const QMap<QDate, qint64> unsaved{ { today.addDays(-7), minute } };
+    const auto check = [&](int expected) {
+        ActivityRecords full, subset;
+        require(ActivityRecordStore::read(directory, "active", today, &full)
+                        && ActivityRecordStore::read(directory, "active", today, &subset,
+                                                     ActivityRecordStore::Scope::Caption, unsaved),
+                "Cannot read a year of history");
+        const auto all = activity::summarize(full, today, unsaved);
+        const auto caption = activity::summarizeCaption(subset, today, unsaved);
+        require(caption.todayMilliseconds == 3 * minute && caption.current.days == expected
+                        && caption.todayMilliseconds == all.todayMilliseconds
+                        && caption.current.first == all.current.first
+                        && caption.current.last == all.current.last,
+                "Long streak disagrees with Activity");
+    };
+    check(365);
+    // The active opening must not bring a 59,999 ms day over the threshold.
+    sql(directory, "UPDATE profile_state SET payload='{\"milliseconds\":29999}' WHERE name=?",
+        { splitDay + ":extra" });
+    check(30);
+}
+
 void deleteAnonymousOvernight(bool survivorHasHourlyRecords)
 {
     storage::closeProfile();
@@ -787,12 +921,14 @@ int main(int argc, char **argv)
     shortSessions();
     milestones();
     overviewObservationDates();
+    replacedBookProgress();
     storeReadsProfile();
     savedWordCounts();
     hideAndRemove();
     deleteEdgeCases();
     upgradeAndSleep();
     captionAcrossWeeks();
+    captionAcrossYear();
     deleteAnonymousOvernight(true);
     deleteAnonymousOvernight(false);
     storage::closeProfile();

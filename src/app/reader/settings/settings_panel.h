@@ -3,31 +3,38 @@
 #include "platform/api/page_animation_support.h"
 #include "platform/api/page_buttons.h"
 #include "platform/api/reader_host_services.h"
+#include "app/reader/settings/controls/connections_cell.h"
 #include "connections.h"
-#include "controls_page.h"
-#include "ui/controls/buttons.h"
-#include "ui/controls/options.h"
-#include "ui/controls/panels.h"
+#include "app/reader/settings/pages/controls_page.h"
+#include "ui/controls/buttons/tab_button.h"
+#include "ui/controls/buttons/cell_button.h"
+#include "ui/controls/options/described_option.h"
+#include "ui/controls/options/radio_list.h"
+#include "ui/controls/panel.h"
 #include "ui/controls/paging.h"
-#include "ui/controls/rows.h"
-#include "ui/dialogs/modals.h"
-#include "debug_page.h"
-#include "defaults_page.h"
-#include "dictionaries_page.h"
-#include "display_page.h"
+#include "ui/dialogs/modal_overlay.h"
+#include "ui/dialogs/modal_action.h"
+#include "ui/dialogs/modal_content.h"
+#include "ui/dialogs/choice_modal.h"
+#include "app/reader/settings/pages/battery_view.h"
+#include "app/reader/settings/pages/debug_page.h"
+#include "app/reader/settings/pages/defaults_page.h"
+#include "app/reader/settings/pages/dictionaries_page.h"
+#include "app/reader/settings/pages/display_page.h"
 #include "interface_style.h"
-#include "nitpicks_page.h"
-#include "kosync_page.h"
-#include "kosync_schedule_sheet.h"
-#include "normalization_page.h"
-#include "styling_page.h"
-#include "system_page.h"
-#include "theming_page.h"
-#include "zen_page.h"
+#include "app/reader/settings/pages/nitpicks_page.h"
+#include "app/reader/settings/pages/kosync_page.h"
+#include "app/reader/settings/dialogs/kosync_schedule_editor.h"
+#include "app/reader/settings/pages/normalization_page.h"
+#include "app/reader/settings/pages/styling_page.h"
+#include "app/reader/settings/pages/system_page.h"
+#include "app/reader/settings/pages/theming_page.h"
+#include "app/reader/settings/pages/zen_page.h"
 #include "assets/font_catalog.h"
 #include "reading/style_sample.h"
 #include <QHash>
 #include <QStackedWidget>
+#include <QSet>
 #include <QVector>
 #include <QPointer>
 #include <QVariant>
@@ -35,12 +42,16 @@
 #include <memory>
 
 namespace kobalt {
-class AboutPage;
+namespace ui {
+class ModeBanner;
 }
+class AboutPage;
+} // namespace kobalt
 
 namespace kobalt::reader {
-QString fontSectionLabel(FontSection section);
-QString fontChoiceFamily(const QWidget *option);
+class SettingsFontSheet;
+class SettingsSearch;
+class StyleSampleSheet;
 
 // A Settings checkbox row: a square box before the label, with dividers.
 ui::DescribedOption *checklistOption(QWidget *parent, const QString &name, const QString &label,
@@ -63,7 +74,9 @@ enum class SettingsPage {
     Theming,
     Nitpicks,
     // Book normalization, opened from Styling.
-    Normalization
+    Normalization,
+    PowerSavings,
+    Battery
 };
 
 struct SettingsPanelInputs
@@ -72,8 +85,11 @@ struct SettingsPanelInputs
     // built in a holder before it moves there.
     QWidget *window = nullptr;
     KeyboardFactory keyboard;
+    bool library = false;
     PageAnimationSupport animationSupport = PageAnimationSupport::Unavailable;
     bool screenRefreshSupported = false;
+    bool readingTimeoutSupported = false;
+    bool systemGrayscale = false;
     bool strongPageTurnRefreshSupported = false;
     bool lightSupported = false, warmthSupported = false;
     bool screenBrightness = false;
@@ -86,12 +102,12 @@ struct SettingsPanelInputs
     bool downloadableDictionaries = true;
     bool sleepScreenSupported = false;
     bool automaticBookOpeningSupported = false;
-    bool standaloneModeSupported = false;
-    // This start runs in Standalone Mode, so Nickel always opens its own books.
-    bool standaloneModeActive = false;
+    bool showKobaltLibrarySupported = false;
+
     // The host can turn Wi-Fi off when a book opens, or previews a host that can.
     bool wifiPowerSaverSupported = false;
     bool readerStandbySupported = false;
+    QStringList providerIds;
     CheckForUpdate checkForUpdate;
     UpdateChannelPreference updateChannel;
     std::function<void(StylingPage &)> bindStyling;
@@ -101,6 +117,7 @@ struct SettingsPanelInputs
     DefaultsPage::Actions defaults;
     std::function<void(DictionariesPage &)> bindDictionaries;
     std::function<void(DebugPage &)> bindDebug;
+    std::function<void(BatteryView &)> bindBattery;
     std::function<void(DisplayPage &)> bindDisplay;
     std::function<void(SystemPage &)> bindSystem;
     std::function<void(ThemingPage &)> bindTheming;
@@ -121,19 +138,35 @@ public:
 
     void clearDeferredKosyncBinding() { inputs.bindKosync = {}; }
 
+    struct DraftSnapshot
+    {
+        SystemPage::Draft system;
+        ControlsPage::Draft controls;
+        StylingPage::Draft styling;
+        NitpicksPage::Draft nitpicks;
+    };
+
+    DraftSnapshot detachForRebuild();
+    void disconnectReaderCallbacks();
+    SettingsPage currentPage() const;
+    void selectPage(SettingsPage page);
+    void forEachBuiltPage(const std::function<void(SettingsPage)> &visit) const;
+    void onPageChanged(QObject *context, std::function<void()> changed);
+    bool takeFirstFit();
+    void showMessage(const QString &text);
+    void clearMessage();
+
+    bool hasBook() const { return !inputs.library; }
+
     bool pageIsBuilt(SettingsPage page) const;
     // Repeated requests for the same section reuse its controls and bindings.
     void ensurePage(SettingsPage page);
-    void dismissRestore();
-    void dismissStandbyConfirmation();
-    void dismissAutomaticOpeningConfirmation();
-    void dismissStandaloneModeConfirmation();
+    void dismissConfirmations();
+    void goBack();
     // Receives a confirmed choice for Open books automatically in Kobalt.
     // Turning it off asks first; turning it on applies at once.
     std::function<void(bool)> automaticOpeningChosen;
-    // Receives a confirmed Standalone Mode choice. Both directions ask first,
-    // because saving it restarts the device.
-    std::function<void(bool)> standaloneModeChosen;
+    std::function<void(bool)> showKobaltLibraryChosen;
     // Prepares newly built sections and widgets outside them, such as dialogs.
     std::function<void(QWidget *)> widgetCreated;
     // With `interfaceFonts`, a family too large for the interface shows
@@ -146,15 +179,17 @@ public:
     // sheetShown().
     void presentSheet();
     void showTextWeights(bool headerFooter, int current, const QFont &sampleFont,
-                         std::function<void(int)> chosen);
+                         std::function<void(int)> chosen, int dictionaryWeight = 0);
     void showDictionaryFontSizes(int current, const QString &family, bool customFont,
-                                 std::function<void(int)> chosen);
+                                 std::function<void(int)> chosen, int weight = 0);
     void showDictionaryAlignments(const QString &current,
                                   std::function<void(const QString &)> chosen);
     void showWebSearchProviders(const QString &current,
                                 std::function<void(const QString &)> chosen);
     void showMenuReadingTime(const QString &current, std::function<void(const QString &)> chosen);
     static QString menuReadingTimeLabel(const QString &mode);
+    void showPagination(const QString &current, std::function<void(const QString &)> chosen);
+    static QString paginationLabel(const QString &mode);
     void showTimeRemainingFormats(const QString &current,
                                   std::function<void(const QString &)> chosen);
     static QString timeRemainingFormatLabel(const QString &format);
@@ -164,6 +199,7 @@ public:
     static QString percentageFormatLabel(const QString &format);
     void showRenderingModes(const QString &current, std::function<void(const QString &)> chosen);
     void showUpdateSettings();
+    void showReadingTimeout(int current, std::function<void(int)> chosen);
     void showColumns(bool landscape, bool alignChapters, int spacing,
                      std::function<void(bool, bool, int)> chosen);
     static QString columnSpacingLabel(int percent);
@@ -191,6 +227,8 @@ public:
 
     void showNormalization(const QJsonObject &current) { normalizationPage.setDraft(current); }
 
+    void showRuledLines(const StylingPage::RuledLines &choice,
+                        std::function<void(const StylingPage::RuledLines &)> chosen);
     void showPageSpacingChoices(int mode, int scope, std::function<void(int, int)> chosen);
     void showParagraphAdjustments(int spacing, int indent, bool skipOpening,
                                   std::function<void(int, int, bool)> chosen);
@@ -228,8 +266,7 @@ public:
     // the page, such as returning to the section list.
     std::function<void()> refitRequested;
     void showDictionaries(bool visible);
-    // Shows or hides the Debug tab. Hiding it leaves the Debug page.
-    void showDebug(bool visible);
+    void refreshDebugTab();
 
     SystemPage systemPage;
 
@@ -241,12 +278,17 @@ public:
     void detachSystemPage()
     {
         inputs.bindSystem = {};
+        inputs.bindBattery = {};
+        batteryView.detach();
         systemPage.actions = {};
         automaticOpeningChosen = {};
-        standaloneModeChosen = {};
+        showKobaltLibraryChosen = {};
     }
 
-    void showDebugDetails(bool debugMode) { debugPage.show(debugMode); }
+    void showDebugDetails()
+    {
+        debugPage.show(settingsTabButtons[int(SettingsPage::Debug)]->isEnabled());
+    }
 
     void detachDebug()
     {
@@ -284,7 +326,6 @@ public:
     using ThemeChoice = ThemingPage::ThemeChoice;
     void showThemeChoices(ThemeChoice kind, const InterfaceStyle &style,
                           std::function<void(const QString &)> chosen);
-    QStackedWidget *settingsPages = nullptr;
     QVector<ui::TabButton *> settingsTabButtons;
     QJsonObject featurePreferences;
     void showDisabledFeatures();
@@ -308,7 +349,6 @@ public:
     void setZenLightAvailable(bool available);
     void setZenSync(bool ready, bool enabled, const QString &last, const QString &automatic);
     KosyncScheduleEditor kosyncSchedule;
-    QLabel *settingsError = nullptr;
 
 protected:
     void hideEvent(QHideEvent *event) override;
@@ -316,6 +356,16 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    QStackedWidget *settingsPages = nullptr;
+    QLabel *settingsError = nullptr;
+    ui::ModeBanner *libraryHint = nullptr;
+    QSet<const QWidget *> fittedPages;
+    QMetaObject::Connection pageConnection;
+    void dismissRestore();
+    void dismissStandbyConfirmation();
+    void dismissGrayscaleConfirmation();
+    void dismissAutomaticOpeningConfirmation();
+    bool detached = false;
     bool connectionsShown = false;
 
     // One small list per built-in chooser. Its inputs describe the rows
@@ -323,7 +373,7 @@ private:
     struct SavedChoiceSheet
     {
         QPointer<ui::ModalOverlay> overlay;
-        ui::RadioList *list = nullptr;
+        QPointer<ui::RadioList> list;
         QVariantList inputs;
     };
 
@@ -337,19 +387,32 @@ private:
                             const QString &alignment, int secondary,
                             std::function<void(int, int)> pairChosen, bool skipOpening = true,
                             std::function<void(int, int, bool)> paragraphChosen = {});
+    void openStyleSample(StyleSampleSheet *popup);
+    void presentStyleSample();
     QWidget *tabRail = nullptr, *optionsColumn = nullptr;
     enum class PageState { Empty, Building, Ready };
-    std::array<PageState, int(SettingsPage::Normalization) + 1> pageStates{};
+    std::array<PageState, int(SettingsPage::Battery) + 1> pageStates{};
     SettingsPanelInputs inputs;
     std::function<void(SettingsPage)> bindPage;
     void pageReady(SettingsPage page);
     void buildSystem(QWidget *page);
+    void buildPower(QWidget *page);
     NormalizationPage normalizationPage;
     void buildAbout();
     DictionariesPage *dictionaries = nullptr;
     DebugPage debugPage;
+    BatteryView batteryView;
     void showRadioHosts(SimulatedRadios current, DebugPage::RadioChosen chosen);
     bool zen = false;
+    ui::Panel *heading = nullptr;
+    QWidget *sections = nullptr;
+    ui::CellButton *searchButton = nullptr;
+    SettingsSearch *search = nullptr;
+    QPointer<QWidget> searchMark;
+    void openSearch();
+    void indexSearchPage(SettingsPage page);
+    void revealSetting(SettingsPage page, const QString &name);
+    void clearSearchMark();
     QBoxLayout *headingLayout = nullptr;
     QLabel *settingsTitle = nullptr;
     ui::CellButton *backButton = nullptr;
@@ -360,6 +423,9 @@ private:
     // eight sections fit its height.
     bool shortRail = false;
     void styleTabs(bool list);
+    // The rule and insets beside the rail, drawn only while it shows.
+    void styleRailEdge(bool rail);
+    bool railEdge = false;
     QWidget *optionsViewport = nullptr, *optionsClip = nullptr;
     ui::PagerBar *optionsPager = nullptr;
     QVector<QPair<int, int>> optionPages;
@@ -380,8 +446,8 @@ private:
     QPointer<ui::ChoiceModal> restoreDialog, restorePresetsDialog, restoreBookDialog;
 
     QPointer<ui::ChoiceModal> standbyDialog;
+    QPointer<ui::ChoiceModal> grayscaleDialog;
     QPointer<ui::ChoiceModal> automaticOpeningDialog;
-    QPointer<ui::ChoiceModal> standaloneOnDialog, standaloneOffDialog;
     // Builds a confirmation once and keeps it in `dialog`. Cancel and
     // dismissal run `dismiss`, and the primary button runs `confirmed`.
     ui::ChoiceModal *confirmation(QPointer<ui::ChoiceModal> &dialog, const char *name,
@@ -392,17 +458,10 @@ private:
     ui::ChoiceModal *restoreConfirmation(DefaultsPage::Restore which);
     ui::ChoiceModal *standbyConfirmation();
     ui::ChoiceModal *automaticOpeningConfirmation();
-    ui::ChoiceModal *standaloneModeConfirmation(bool on);
     void dialogCreated(ui::ChoiceModal *dialog);
-    QPointer<ui::ModalOverlay> fontSheet;
+    QPointer<SettingsFontSheet> fontSheet;
     void releaseFontChoice();
     QHash<int, StyleSample> stylingSamples;
-    // The open styling sheet, if any, and the option its preview shows.
-    QPointer<QWidget> stylingPreview;
-    std::function<void()> stylingSampleReady;
-    AdvancedText stylingFeature = AdvancedText::WordSpacing;
-    int stylingChoice = 0;
-    void showStylingPreview();
-    void fitStylingCard();
+    QPointer<StyleSampleSheet> stylingSheet;
 };
 } // namespace kobalt::reader

@@ -35,6 +35,9 @@ QString boundedText(QString text, int limit);
 void closeProfile(bool keepClosed = false);
 // Use only while retaining profile ownership across a book switch.
 void closeProfileAfterBook();
+// Drain writes and checkpoint before an immediate switch under the same
+// profile ownership. A false result means the connection is closed.
+bool prepareProfileSwitch();
 // Queues the same close and block on the writer, after the writes already
 // waiting there, without waiting for it. `closed` runs on the writer thread.
 // The caller decides how long to wait, for example at power-off.
@@ -49,6 +52,9 @@ void reopenProfile();
 // database that opens stays open on the writer thread.
 enum class ProfileDatabaseState { Missing, Ready, Incompatible, Corrupt, InUse, Unavailable };
 ProfileDatabaseState inspectProfileDatabase(const QString &directory, QString *error = nullptr);
+// True after an operation met damage in the open database. Prepare the profile
+// again before the next book opens.
+bool profileNeedsCheck();
 // Syncs recent commits and folds them into the main file, for example before
 // sleep.
 void checkpointProfile();

@@ -169,6 +169,18 @@ void ReaderOrientation::start(Qt::ScreenOrientation orientation)
     }
 }
 
+void ReaderOrientation::reconcileShown(Qt::ScreenOrientation shown)
+{
+    if (active && !frozen && rotationOwnership && shown != Qt::PrimaryOrientation && !permits(shown)
+        && permits(currentOrientation)) {
+        // Compare the target with the actual screen so a visible reader can
+        // lay out a quarter turn before it replaces the page.
+        const auto target = currentOrientation;
+        currentOrientation = shown;
+        requestTurn(target);
+    }
+}
+
 void ReaderOrientation::stop(bool keepForSleep)
 {
     if (keepForSleep) {
@@ -308,7 +320,13 @@ void ReaderOrientation::setBlocked(bool value)
 bool ReaderOrientation::filter(QOrientationReading *reading)
 {
     if (sleeping || frozen) {
-        return nativeRotationAllowed && nativeRotationAllowed();
+        if (!nativeRotationAllowed || !nativeRotationAllowed())
+            return false;
+        // Keep the reader's held angle, but hand back the latest PIN angle
+        // if the reader closes before the next sensor sample.
+        latestReading = reading->orientation();
+        latestTimestamp = reading->timestamp();
+        return true;
     }
     if (!active) {
         return true;

@@ -1,8 +1,10 @@
 #pragma once
-#include "ui/controls/buttons.h"
-#include "ui/controls/text.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/buttons/cell_button.h"
+#include "ui/controls/labels/interface_label.h"
+#include "ui/controls/labels/whole_line_label.h"
 #include "ui/controls/paging.h"
-#include "ui/controls/panels.h"
+#include "ui/controls/panel.h"
 #include "model/chapter.h"
 #include "reading/search_results.h"
 #include "engine/types.h"
@@ -10,7 +12,7 @@
 #include <QElapsedTimer>
 #include <QLineEdit>
 #include <QTimer>
-#include "ui/dialogs/modals.h"
+#include "ui/dialogs/modal_overlay.h"
 
 namespace kobalt {
 class SearchPanel : public ui::Panel
@@ -31,7 +33,10 @@ public:
 
     // `originalPage` is the zero-based page that Return to original position opens.
     void setOrigin(bool returnAvailable, int originalPage, const QString &printedPage);
-    // A supplied lookup query replaces the field and runs the normal search.
+
+    bool fitsQuery(const QString &text) const { return text.size() <= query->maxLength(); }
+
+    // A lookup that fits runs immediately. Longer passages open for editing.
     void open(const QString &initialQuery = {}, bool resume = false);
     // Excerpts are book text, so they use the family the book is displayed in.
     void setExcerptFont(const QString &family);
@@ -42,6 +47,8 @@ public:
     void detach();
     // Discard the query, excerpts and editor before returning the panel to the host.
     void releaseBook();
+
+    QAbstractButton *activatedButton() const { return activated.data(); }
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -84,9 +91,18 @@ private:
     int visibleFirst = -1, visibleCount = 0;
     quint64 detailsEpoch = 0;
     void clearDetails();
-    QVector<QPushButton *> buttons;
-    QVector<ui::WholeLineLabel *> labels;
-    QVector<QLabel *> metadata;
+
+    struct ResultRow
+    {
+        QPushButton *button;
+        QLabel *metadata;
+        ui::WholeLineLabel *label;
+        QString renderedStart;
+        QSize renderedSize;
+    };
+
+    QVector<ResultRow> resultRows;
+    QPointer<QAbstractButton> activated;
     int resultPage = 0, pageSize = 1, resultPageCount = 1;
     int firstResult = 0;
     QString restoreStart;
@@ -97,8 +113,6 @@ private:
     QElapsedTimer firstMatchTimer;
     QString pendingStatus;
     int rowHeight = 0, measuredWidth = 0;
-    QVector<QString> renderedStarts;
-    QVector<QSize> renderedSizes;
     QFont excerptFont() const;
     QString locationLabel(int page, const QString &printed) const;
     QString caption(const SearchHit &hit, const QString &label) const;

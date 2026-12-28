@@ -8,8 +8,14 @@
 namespace blaze {
 
 int resolveEffectiveWritingMode(ldomNode *enode);
+int chapterWritingMode(ldomNode *chapter);
+int mainWritingMode(ldomNode *enode);
 int resolveEffectiveDrawWritingMode(ldomNode *enode, LVDrawBuf &drawbuf);
 bool shouldDebugForkVerticalBoxNode(ldomNode *enode);
+// The width that a page leaves to an image in vertical text. A cell of a table
+// takes its own borders and padding from it, because its row stays on one page.
+int verticalImageRoom(ldomNode *image);
+
 bool shouldStartForkVerticalImageLineOnFreshPage(bool is_vertical, LFormattedTextRef txform,
                                                  const formatted_line_t *line);
 bool isForkVerticalSingleImageLine(bool is_vertical, LFormattedTextRef txform,

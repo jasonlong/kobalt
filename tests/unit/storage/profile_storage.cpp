@@ -1,4 +1,7 @@
+#include <QElapsedTimer>
+#include "open_descriptor.h"
 #include "storage/reader_storage.h"
+#include "storage/profile_connection.h"
 #include "storage/profile_database.h"
 #include "storage/record_writer.h"
 #include "storage/reading_history.h"
@@ -16,13 +19,19 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QLockFile>
 #include <QJsonArray>
 #include <QSqlQuery>
 #include <QSqlDatabase>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QVariant>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utime.h>
+#include <atomic>
+#include <thread>
 
 using namespace kobalt;
 
@@ -62,7 +71,8 @@ void documentCacheMigration()
     require(QFile::link(saved, retired + "/outside"), "Create a cache symlink");
     const auto prepare = [&](const std::function<bool()> &cancelled = [] { return false; }) {
         bool ready = false;
-        storage::runOnWriterThread([&] { ready = storage::prepareDocumentCache(paths, cancelled); });
+        storage::runOnWriterThread(
+                [&] { ready = storage::prepareDocumentCache(paths, cancelled); });
         return ready;
     };
     int checks = 0;
@@ -71,7 +81,8 @@ void documentCacheMigration()
     require(prepare(), "Resume document cache migration");
     require(QFile::link(saved, retired) && prepare() && !QFileInfo(retired).isSymLink(),
             "Retire a legacy cache symlink without following it");
-    require(!QFileInfo::exists(active) && !QFileInfo::exists(retired) && bytes(saved) == "saved-data",
+    require(!QFileInfo::exists(active) && !QFileInfo::exists(retired)
+                    && bytes(saved) == "saved-data",
             "Both cache trees must retire without touching the linked file");
     require(QDir().mkpath(active), "Recreate the active cache directory");
     write(active + "/new.cr3", "current-cache");
@@ -79,12 +90,42 @@ void documentCacheMigration()
             "Restart must preserve initialized cache");
     require(QDir().mkpath(retired), "Recreate the beta 9 cache after a downgrade");
     write(retired + "/old.cr3", "beta9-downgrade");
-    require(prepare() && !QFileInfo::exists(retired) && bytes(active + "/new.cr3") == "current-cache",
+    require(prepare() && !QFileInfo::exists(retired)
+                    && bytes(active + "/new.cr3") == "current-cache",
             "Upgrade after a downgrade must only retire its obsolete cache");
     require(QDir(active).removeRecursively() && QFile::link(root.path(), active),
             "Replace the initialized cache with a symlink");
     require(!prepare() && bytes(saved) == "saved-data",
             "Do not use a symlink as an initialized cache directory");
+}
+
+// A read during a save must find the old or the new file, never a missing one.
+void readWhileSaving()
+{
+#ifdef Q_OS_LINUX
+    // The build folder can be a Mac folder that a container shares. A file there
+    // can be missing for a moment while another thread replaces it.
+    QTemporaryDir directory("/dev/shm/kobalt-XXXXXX");
+#else
+    QTemporaryDir directory;
+#endif
+    require(directory.isValid(), "Create the folder for repeated saves");
+    const auto path = directory.filePath("saved.json");
+    require(storage::writeJson(path, { { "schema", 1 } }), "Write the first file");
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> saved{ true };
+    std::thread writer([&] {
+        while (!stop)
+            if (!storage::writeJson(path, { { "schema", 1 } }))
+                saved = false;
+    });
+    bool found = true;
+    for (int i = 0; i < 3000 && found; ++i)
+        found = storage::readJsonFile(path).status == storage::ReadStatus::Ok;
+    stop = true;
+    writer.join();
+    require(saved, "A save failed while another thread read the file");
+    require(found, "A read during a save did not find the file");
 }
 
 // Stands in for a change made while Kobalt was closed: the profile closes
@@ -121,6 +162,47 @@ QVariant rawValue(const QString &directory, const QString &sql)
     return result;
 }
 
+// A direct switch keeps the writer but still makes the previous book durable.
+void profileBookSwitch()
+{
+    QTemporaryDir root;
+    require(root.isValid(), "Temporary profile for book switches");
+    const storage::Paths paths{ root.path() };
+    const auto connection = [&] {
+        QString name;
+        require(storage::profileTransaction(paths.directory,
+                                            [&](QSqlDatabase &db) {
+                                                name = db.connectionName();
+                                                return true;
+                                            }),
+                "Read the writer connection name");
+        return name;
+    };
+    const auto first = connection();
+    storage::RecordWriter writer;
+    const QJsonObject book{ { "schema", 1 }, { "book", "switch" }, { "position", "saved" } };
+    writer.post(
+            [&] {
+                storage::RoutineWrites routine;
+                return storage::writeBookState(paths, "switch", book);
+            },
+            {});
+    require(storage::prepareProfileSwitch() && !storage::profileHasUnsyncedWrites()
+                    && connection() == first
+                    && storage::readBookState(paths, "switch").object == book,
+            "A switch drains and syncs queued writes on the same connection");
+    storage::closeProfileAfterBook();
+    require(connection() != first, "Ordinary close releases the connection");
+    require(storage::prepareProfileSwitch(), "Keep the profile for a second book");
+    storage::closeProfile(true);
+    require(!QFileInfo::exists(paths.database() + "-wal") && !storage::prepareProfileSwitch(),
+            "USB closes a retained profile and keeps it closed");
+    storage::reopenProfile();
+    require(storage::readBookState(paths, "switch").object == book,
+            "USB handoff retains the saved position");
+    storage::closeProfile();
+}
+
 void profileIntegrityChecks(const QString &logs)
 {
     QTemporaryDir root;
@@ -140,7 +222,16 @@ void profileIntegrityChecks(const QString &logs)
     storage::closeProfileAfterBook();
     require(open() && scans == 1, "Ordinary book switch must reuse the integrity check");
     storage::closeProfileAfterBook();
+#ifdef O_PATH
+    const int pin = test::openDescriptor(paths.database());
+    const int flags = ::fcntl(pin, F_GETFL);
+    require(flags >= 0 && (flags & O_PATH), "Keep only a path handle between books");
+    require(test::closeOnExec(pin), "Do not pass the profile pin to a child process");
+#endif
     storage::closeProfile(true);
+#ifdef O_PATH
+    require(::fcntl(pin, F_GETFD) == -1, "USB releases the profile inode before export");
+#endif
     storage::reopenProfile();
     require(open() && scans == 2, "USB handoff while closed must invalidate the check");
     storage::closeProfileAfterBook();
@@ -162,7 +253,7 @@ void profileIntegrityChecks(const QString &logs)
     require(open() && scans == 5, "A clean close after migration can reuse the new check");
     require(!storage::profileTransaction(paths.directory, [](QSqlDatabase &) { return false; }),
             "Fail a profile operation");
-    storage::closeProfileAfterBook();
+    require(!storage::prepareProfileSwitch(), "A failed operation prevents connection reuse");
     require(open() && scans == 6, "A failed operation must invalidate the saved check");
     storage::closeProfileAfterBook();
     storage::closeProfile();
@@ -183,11 +274,426 @@ void profileIntegrityChecks(const QString &logs)
         QSqlDatabase::removeDatabase(host);
     }
     storage::reopenProfile();
-    require(storage::inspectProfileDatabase(paths.directory) == storage::ProfileDatabaseState::Corrupt
-                    && scans == 8, "Detect invalid references after USB export");
+    require(storage::inspectProfileDatabase(paths.directory)
+                            == storage::ProfileDatabaseState::Corrupt
+                    && scans == 8,
+            "Detect invalid references after USB export");
     storage::closeProfile();
     setDiagnosticObserver({});
     setDiagnosticFileWrites(writes);
+}
+
+// A transient read error must not trigger a reset.
+void profileReadError(const QString &logs, int failures)
+{
+    QTemporaryDir root;
+    require(root.isValid(), "Temporary profile for a read error");
+    const storage::Paths paths{ root.path() };
+    require(storage::writeBookState(paths, "kept", { { "book", "kept" } }), "Write a profile");
+    storage::closeProfile();
+    const auto original = bytes(paths.database());
+    int broken = 0, attempts = 0;
+    const bool writes = setDiagnosticFileWrites(false);
+    initializeDiagnostics(logs, false);
+    setDiagnosticObserver([&](const QJsonObject &event) {
+        if (event.value("event").toString() != QStringLiteral("profile-integrity-check"))
+            return;
+        if (++attempts > failures)
+            return;
+        // SQLite reads through its own descriptor. Make every read from it fail.
+        struct stat file, open;
+        const auto name = QFile::encodeName(paths.database());
+        require(::stat(name.constData(), &file) == 0, "Find the open profile");
+        const int unreadable = ::open(name.constData(), O_WRONLY);
+        for (int descriptor = 3; descriptor < 256; ++descriptor)
+            if (descriptor != unreadable && ::fstat(descriptor, &open) == 0
+                && open.st_dev == file.st_dev && open.st_ino == file.st_ino
+                && ::dup2(unreadable, descriptor) == descriptor)
+                ++broken;
+        ::close(unreadable);
+    });
+    storage::ProfileRecovery result;
+    QElapsedTimer retry;
+    retry.start();
+    const bool prepared = storage::prepareProfile(paths, &result);
+    setDiagnosticObserver({});
+    setDiagnosticFileWrites(writes);
+    storage::closeProfile();
+    require(broken > 0, "Break the profile's descriptor");
+    const int reads = std::min(failures + 1, 3);
+    require(prepared && attempts >= reads && retry.elapsed() >= (reads - 1) * 200 - 5
+                    && !result.failed(),
+            "Retry the failed reads twice at 200 ms intervals");
+    if (failures == 3) {
+        require(result.database && result.needsNotice()
+                        && bytes(root.filePath("backups/kobalt.sqlite.corrupted.bak")) == original,
+                "Back up the unreadable file before opening an empty database");
+        return;
+    }
+    require(attempts == reads && !result.database && !QFileInfo::exists(root.path() + "/backups"),
+            "A read error was taken for a damaged database");
+    result = {};
+    require(storage::prepareProfile(paths, &result) && !result.recovered()
+                    && storage::readBookState(paths, "kept").object.value("book") == "kept",
+            "The profile did not open after the read error");
+    storage::closeProfile();
+}
+
+// Overwrites the first page of a table or an index.
+void breakPage(const QString &path, const QString &name)
+{
+    int page = 0, size = 0;
+    const auto connection = QStringLiteral("break-page");
+    {
+        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
+        db.setDatabaseName(path);
+        require(db.open(), "Open the database to damage");
+        QSqlQuery query(db);
+        require(query.exec("SELECT rootpage FROM sqlite_master WHERE name='" + name + "'")
+                        && query.next(),
+                "Find the page to damage");
+        page = query.value(0).toInt();
+        require(query.exec("PRAGMA page_size") && query.next(), "Read the page size");
+        size = query.value(0).toInt();
+    }
+    QSqlDatabase::removeDatabase(connection);
+    QFile file(path);
+    require(file.open(QIODevice::ReadWrite) && file.seek(qint64(page - 1) * size)
+                    && file.write(QByteArray(size, 'x')) == size,
+            "Damage the page");
+}
+
+void damagedDatabase()
+{
+    using Problem = storage::ProfileRecovery::Problem;
+    QTemporaryDir master;
+    const storage::Paths filled{ master.path() };
+    for (int i = 0; i < 300; ++i) {
+        const auto book = QStringLiteral("book-%1").arg(i);
+        require(storage::writeBookState(filled, book, { { "book", book }, { "page", i } }),
+                "Write a book record");
+    }
+    // Every reader adds this partial index, which cannot count a whole table.
+    require(ReadingHistory::openProfile(master.path()) != nullptr, "Open the reading history");
+    storage::closeProfile();
+    const auto fill = [&filled](const storage::Paths &paths) {
+        require(QFile::copy(filled.database(), paths.database()), "Copy the filled database");
+    };
+    const auto complete = [](const storage::Paths &paths) {
+        for (int i = 0; i < 300; ++i) {
+            const auto read = storage::readBookState(paths, QStringLiteral("book-%1").arg(i));
+            if (read.status != storage::ReadStatus::Ok || read.object.value("page").toInt() != i)
+                return false;
+        }
+        return true;
+    };
+    const auto backup = [](const storage::Paths &paths) {
+        return paths.directory + "/backups/kobalt.sqlite.corrupted.bak";
+    };
+    // The database itself and the folder for its journal must both be writable.
+    for (const bool readOnlyFile : { false, true }) {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        fill(paths);
+        const auto original = bytes(paths.database());
+        const auto target = readOnlyFile ? paths.database() : root.path();
+        const auto permissions = QFile::permissions(target);
+        require(QFile::setPermissions(target,
+                                      readOnlyFile
+                                              ? QFileDevice::ReadOwner
+                                              : QFileDevice::ReadOwner | QFileDevice::ExeOwner),
+                "Block database or journal writes");
+        storage::ProfileRecovery result;
+        const bool prepared = storage::prepareProfile(paths, &result);
+        require(QFile::setPermissions(target, permissions), "Restore profile permissions");
+        require(!prepared && result.problem == Problem::Write && result.backups.isEmpty()
+                        && !storage::profileDisabled(paths.directory)
+                        && bytes(paths.database()) == original && !QFileInfo::exists(backup(paths)),
+                "A blocked write triggered recovery of a healthy database");
+        require(storage::prepareProfile(paths, &result) && !result.needsNotice() && complete(paths),
+                "The profile could not reopen after writes resumed");
+        storage::closeProfile();
+    }
+    for (const auto *name : { "sqlite_autoindex_book_state_1", "book_state" }) {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        fill(paths);
+        breakPage(paths.database(), name);
+        const auto damaged = bytes(paths.database());
+        storage::ProfileRecovery result;
+        require(storage::prepareProfile(paths, &result) && result.database && result.needsNotice()
+                        && bytes(backup(paths)) == damaged && !complete(paths)
+                        && storage::writeBookState(paths, "fresh", { { "book", "fresh" } }),
+                "A damaged table or index must be backed up before starting fresh");
+        storage::closeProfile();
+        require(storage::prepareProfile(paths, &result) && !result.needsNotice()
+                        && storage::readBookState(paths, "fresh").status == storage::ReadStatus::Ok,
+                "The next opening reset a healthy profile");
+        storage::closeProfile();
+    }
+    for (const bool current : { false, true }) {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        fill(paths);
+        const auto pending = paths.database() + ".repaired";
+        require(QFile::copy(paths.database(), pending), "Plant an older complete copy");
+        const auto saved = bytes(pending);
+        if (current) {
+            require(storage::writeBookState(paths, "new", { { "book", "new" } }),
+                    "Write newer data");
+            storage::closeProfile();
+        } else {
+            require(QFile::remove(paths.database()), "Simulate an interrupted old repair");
+            require(!storage::writeBookState(paths, "early", { { "book", "early" } }),
+                    "A write skipped the pending copy");
+        }
+        storage::ProfileRecovery result;
+        require(storage::prepareProfile(paths, &result) && result.database != current
+                        && !QFileInfo::exists(pending)
+                        && bytes(root.filePath("backups/kobalt.sqlite.repaired.bak")) == saved
+                        && (storage::readBookState(paths, "new").status == storage::ReadStatus::Ok)
+                                == current
+                        && complete(paths) == current,
+                "An unfinished repair replaced the current profile or was installed");
+        storage::closeProfile();
+    }
+    {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        const auto folder = root.filePath("backups");
+        fill(paths);
+        breakPage(paths.database(), "book_state");
+        const auto damaged = bytes(paths.database());
+        require(QDir().mkpath(folder)
+                        && QFile::setPermissions(folder,
+                                                 QFileDevice::WriteOwner | QFileDevice::ExeOwner),
+                "Prevent opening the backup directory for sync");
+        storage::ProfileRecovery result;
+        const bool prepared = storage::prepareProfile(paths, &result);
+        QFile::setPermissions(
+                folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        require(!prepared && result.problem == Problem::Backup
+                        && storage::profileDisabled(paths.directory)
+                        && bytes(paths.database()) == damaged && !QFileInfo::exists(backup(paths)),
+                "A directory that cannot be synced allowed a fresh database");
+    }
+    {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        QLockFile lock(root.filePath(".kobalt-db-init.lock"));
+        require(lock.tryLock(), "Prevent a fresh database after backup");
+        const QByteArray damaged(4096, 'x');
+        write(paths.database(), damaged);
+        storage::ProfileRecovery result;
+        require(!storage::prepareProfile(paths, &result) && result.problem == Problem::FreshDatabase
+                        && !result.database && bytes(backup(paths)) == damaged
+                        && !storage::profileDisabled(root.path()),
+                "Failure after backup was reported as a failed backup or a fresh database");
+    }
+    for (bool interrupted : { false, true }) {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        const QByteArray damaged(4096, 'x');
+        write(paths.database(), damaged);
+        write(paths.database() + "-wal", "log");
+        if (interrupted)
+            write(storage::profile::backupMarker(root.path()), "{}");
+        else
+            write(root.filePath("backups"), "not a directory");
+        storage::ProfileRecovery result;
+        require(!storage::prepareProfile(paths, &result) && result.problem == Problem::Backup
+                        && storage::profileDisabled(paths.directory)
+                        && bytes(paths.database()) == damaged
+                        && bytes(paths.database() + "-wal") == "log",
+                "A failed backup did not disable the profile or lost a sidecar");
+        storage::reopenProfile();
+        require(!storage::prepareProfile(paths, &result)
+                        && !storage::writeBookState(paths, "early", { { "book", "early" } }),
+                "A disabled profile reopened after USB");
+    }
+    enum class Interrupted { BeforeMove, DatabaseMoved, HiddenWal, LinkedSource };
+    for (const auto state : { Interrupted::BeforeMove, Interrupted::DatabaseMoved,
+                              Interrupted::HiddenWal, Interrupted::LinkedSource }) {
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        const QByteArray damaged(4096, 'x');
+        write(paths.database(), damaged);
+        write(paths.database() + "-wal", "log");
+        const auto file = QFileInfo(paths.database()).fileName();
+        const auto name = QDir(root.path()).relativeFilePath(backup(paths));
+        const auto marker = storage::profile::backupMarker(root.path());
+        require(QDir(root.path()).mkpath("backups")
+                        && storage::writeJson(marker, { { "file", file }, { "backup", name } }),
+                "Write the marker of an interrupted backup");
+        const auto folder = root.filePath("backups");
+        const auto permissions = QFile::permissions(folder);
+        if (state == Interrupted::DatabaseMoved)
+            require(QFile::rename(paths.database(), backup(paths)), "Move only the database");
+        if (state == Interrupted::HiddenWal) {
+            // Rollback restored the database, but the log is still in backups.
+            require(QFile::rename(paths.database() + "-wal", backup(paths) + "-wal")
+                            && QFile::setPermissions(folder, QFileDevice::ReadOwner),
+                    "Prevent lookups in the backup directory");
+        }
+        if (state == Interrupted::LinkedSource) {
+            const auto target = root.filePath("other.sqlite");
+            require(QFile::rename(paths.database(), target)
+                            && QFile::link(target, paths.database()),
+                    "Replace the original database with a link");
+        }
+        storage::ProfileRecovery result;
+        const bool prepared = storage::prepareProfile(paths, &result);
+        if (state == Interrupted::HiddenWal)
+            require(QFile::setPermissions(folder, permissions), "Restore backup directory access");
+        if (state == Interrupted::BeforeMove) {
+            require(prepared && result.database && !QFileInfo::exists(marker)
+                            && bytes(backup(paths)) == damaged,
+                    "A backup that moved nothing kept the profile disabled");
+        } else {
+            const auto database =
+                    state == Interrupted::DatabaseMoved ? backup(paths) : paths.database();
+            const auto wal = state == Interrupted::HiddenWal ? backup(paths) : paths.database();
+            require(!prepared && result.problem == Problem::Backup && QFileInfo::exists(marker)
+                            && storage::profileDisabled(paths.directory)
+                            && bytes(database) == damaged && bytes(wal + "-wal") == "log",
+                    "Recovery cleared an interrupted backup without verifying the files");
+        }
+        storage::closeProfile();
+    }
+    {
+        // Damage that shows while a book is open is checked at the next opening.
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        fill(paths);
+        require(storage::prepareProfile(paths) && !storage::profileNeedsCheck(), "Open a profile");
+        require(!storage::profileTransaction(root.path(),
+                                             [](QSqlDatabase &) -> bool {
+                                                 throw storage::profile::Failure{ QStringLiteral(
+                                                         "invalid-database") };
+                                             })
+                        && storage::profileNeedsCheck(),
+                "Damage during reading was forgotten");
+        require(storage::prepareProfile(paths) && !storage::profileNeedsCheck() && complete(paths),
+                "A healthy file stayed suspect");
+        storage::closeProfile();
+    }
+    {
+        // Without a writable storage, starting fresh cannot help.
+        QTemporaryDir root;
+        const storage::Paths paths{ root.path() };
+        fill(paths);
+        breakPage(paths.database(), "book_state");
+        const auto folder = QFile::permissions(root.path());
+        QFile::setPermissions(root.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        storage::ProfileRecovery result;
+        const bool prepared = storage::prepareProfile(paths, &result);
+        QFile::setPermissions(root.path(), folder);
+        require(!prepared && result.problem == Problem::Backup,
+                "Storage that cannot be written was taken for damaged data");
+        storage::closeProfile();
+    }
+}
+
+// A file at a new path starts with the record of the copy that was read last.
+void movedBook()
+{
+    QTemporaryDir root;
+    require(root.isValid(), "Temporary profile for moved books");
+    const storage::Paths paths{ root.path() };
+    const QByteArray content(64, 'a'), other(64, 'b');
+    const auto record = [&](const QString &identity, const QByteArray &fingerprint,
+                            const QString &position) {
+        require(storage::writeBookState(paths, identity,
+                                        { { "schema", 1 },
+                                          { "book", identity },
+                                          { "fingerprint", QString::fromLatin1(fingerprint) },
+                                          { "position", position },
+                                          { "dictionary_id", "words" },
+                                          { "hide_book_on_sleep_screen", true } }),
+                "Write a book record");
+    };
+    const auto session = [&](const QString &identity, qint64 observed) {
+        require(storage::profileTransaction(
+                        root.path(),
+                        [&](QSqlDatabase &db) {
+                            QSqlQuery query(db);
+                            query.prepare("INSERT INTO reading_sessions VALUES(?,?,?,?,'','','',"
+                                          "0,?,1,'','','completed')");
+                            query.addBindValue(identity);
+                            query.addBindValue("file-" + QString::fromLatin1(content));
+                            query.addBindValue(identity);
+                            query.addBindValue(QString::fromLatin1(content));
+                            query.addBindValue(observed);
+                            return query.exec();
+                        }),
+                "Write a reading session");
+    };
+    record("file:///old.epub", content, "old");
+    record("file:///other.epub", other, "other");
+    record("account-id", content, "account");
+    auto moved = storage::readOpeningBookState(paths, "file:///moved.epub", content);
+    require(moved.status == storage::ReadStatus::Ok
+                    && moved.object.value("book") == "file:///moved.epub"
+                    && moved.object.value("position") == "old"
+                    && moved.object.value("dictionary_id") == "words"
+                    && moved.object.value("hide_book_on_sleep_screen").toBool(),
+            "A moved book did not keep its record");
+    record("file:///moved.epub", content, "later");
+    require(storage::readBookState(paths, "file:///old.epub").object.value("position") == "old",
+            "Two copies share one record");
+    require(storage::readOpeningBookState(paths, "file:///third.epub", content)
+                            .object.value("position")
+                    == "later",
+            "A copy without reading history did not start from the newest record");
+    session("file:///moved.epub", 10);
+    session("file:///old.epub", 20);
+    require(storage::readOpeningBookState(paths, "file:///fourth.epub", content)
+                            .object.value("position")
+                    == "old",
+            "A copy did not start from the one that was read last");
+    // Reset book leaves a short record, which has to stay.
+    require(storage::writeBookState(paths, "file:///old.epub", { { "book", "file:///old.epub" } }),
+            "Reset a book");
+    require(!storage::readOpeningBookState(paths, "file:///old.epub", content)
+                     .object.contains("position"),
+            "A reset book took the place of another copy");
+    require(storage::readOpeningBookState(paths, "new-account-id", content).status
+                            == storage::ReadStatus::Missing
+                    && storage::readOpeningBookState(paths, "file:///new.epub", QByteArray(64, 'c'))
+                                    .status
+                            == storage::ReadStatus::Missing,
+            "Another book took a record that is not its own");
+    // The longer identity leaves less space for optional page estimates.
+    const QByteArray large(64, 'd');
+    const QString shortName = "file:///a.epub";
+    QJsonObject full{ { "schema", 1 },
+                      { "book", shortName },
+                      { "fingerprint", QString::fromLatin1(large) },
+                      { "position", "kept" },
+                      { "page_estimate", QJsonObject{ { "read", "" } } } };
+    const int used = QJsonDocument(full).toJson(QJsonDocument::Compact).size();
+    full["page_estimate"] = QJsonObject{ { "read", QString(storage::maxJsonBytes - used, 'x') } };
+    require(storage::writeBookState(paths, shortName, full), "Write a full book record");
+    const auto copy = storage::readOpeningBookState(paths, "file:///another/folder/a.epub", large);
+    require(copy.status == storage::ReadStatus::Ok && copy.object.value("position") == "kept"
+                    && !copy.object.value("page_estimate").toObject().contains("read")
+                    && storage::readBookState(paths, shortName).object == full,
+            "A longer path lost the reading position or changed the original book");
+    full.remove("page_estimate");
+    const QByteArray essential(64, 'e');
+    full["fingerprint"] = QString::fromLatin1(essential);
+    full["position"] = "";
+    full["position"] = QString(
+            storage::maxJsonBytes - QJsonDocument(full).toJson(QJsonDocument::Compact).size(), 'x');
+    require(storage::writeBookState(paths, shortName, full), "Write a full record without hints");
+    const QString destination = "file:///new/folder/a.epub";
+    require(storage::readOpeningBookState(paths, destination, essential).status
+                            == storage::ReadStatus::DatabaseError
+                    && storage::readBookState(paths, destination).status
+                            == storage::ReadStatus::Missing
+                    && storage::readBookState(paths, shortName).object == full,
+            "A failed copy looked like a new book or changed the original record");
+    storage::closeProfile();
 }
 
 } // namespace
@@ -218,7 +724,14 @@ int main(int argc, char **argv)
                 "First database use after USB disconnect failed");
         storage::closeProfile();
     }
+    readWhileSaving();
+    profileBookSwitch();
     profileIntegrityChecks(root.path());
+    profileReadError(root.path(), 1);
+    profileReadError(root.path(), 2);
+    profileReadError(root.path(), 3);
+    movedBook();
+    damagedDatabase();
     {
         QTemporaryDir batchRoot;
         const storage::Paths batch{ batchRoot.path() };
@@ -357,6 +870,36 @@ int main(int argc, char **argv)
                     && storage::readBookState(paths, identity).object == edited,
             "A stale position snapshot restored a cleared dictionary choice");
     {
+        // Either snapshot can be full when a dictionary choice and a checkpoint overlap.
+        auto full = edited;
+        full.remove("dictionary_id");
+        full["page_estimate"] =
+                QJsonObject{ { "version", 1 },
+                             { "read", QJsonArray{ QJsonArray{ 0, 15, 20, 34, 41, 52 } } } };
+        full["extra"] = "";
+        const auto room =
+                storage::maxJsonBytes - QJsonDocument(full).toJson(QJsonDocument::Compact).size();
+        full["extra"] = QString(room, 'x');
+        auto expected = selected;
+        expected["extra"] = full.value("extra");
+        expected["page_estimate"] = QJsonObject{ { "version", 1 } };
+        require(storage::writeBookState(paths, identity, full),
+                "Fill a book record with an estimate");
+        require(storage::writeBookDictionaryChoice(paths, identity, choice)
+                        && storage::readBookState(paths, identity).object == expected,
+                "A full stored estimate blocked a dictionary change");
+        full["position"] = "/body/p[52]";
+        expected["position"] = full.value("position");
+        require(storage::writeReadingActivity(paths, identity, full, {}, {})
+                        && storage::readBookState(paths, identity).object == expected,
+                "A full activity snapshot lost the new position or dictionary choice");
+        full["dictionary_id"] = "another";
+        expected["dictionary_id"] = "another";
+        require(storage::writeBookDictionaryChoice(paths, identity, full)
+                        && storage::readBookState(paths, identity).object == expected,
+                "A full reader snapshot blocked a dictionary change");
+    }
+    {
         // A native unread reset is the exception: the reader's record
         // replaces the stored one, so the choice comes from the reader's record.
         const ReadingProgress reading{ identity, "native-position", 1000, 1, true };
@@ -450,6 +993,30 @@ int main(int argc, char **argv)
             "Settings cleanup lost intent");
     require(storage::readJson(paths.preferences()) == clean.object,
             "Clean settings were not persisted");
+    // Only the final compact UTF-8 bytes decide if a settings file fits.
+    {
+        const auto path = paths.directory + "/bounded-preferences.json";
+        auto object = clean.object;
+        const auto fill = [&] {
+            object["padding"] = QString::fromUtf8("é");
+            const auto used = QJsonDocument(object).toJson(QJsonDocument::Compact).size();
+            object["padding"] =
+                    object["padding"].toString() + QString(storage::maxSettingsBytes - used, 'x');
+            return QJsonDocument(object).toJson(QJsonDocument::Compact);
+        };
+        const auto exact = fill();
+        require(exact.size() == storage::maxSettingsBytes && storage::writePreferences(path, object)
+                        && storage::readPreferencesOnly(path).object == object,
+                "A full compact settings file must survive reload");
+        object["padding"] = object["padding"].toString() + 'x';
+        require(!storage::writePreferences(path, object) && bytes(path) == exact,
+                "An oversized preference edit replaced the old settings");
+        object = {};
+        const auto legacy = fill();
+        write(path, legacy);
+        require(storage::readPreferences(path).status == ReadStatus::Ok && bytes(path) == legacy,
+                "A growing settings migration replaced a readable legacy file");
+    }
     const auto known = qt::object({ { "old", true }, { "choice", 1 } });
     auto withNewField = known;
     withNewField["future"] = 7;
@@ -464,18 +1031,20 @@ int main(int argc, char **argv)
     require(storage::readJson(paths.preferences()).value("private_optional").toObject()
                     == qt::object({ { "choice", 2 }, { "future", 7 } }),
             "Editing an older settings snapshot lost a new field or restored a removed one");
-    // Until beta 7 the Wi-Fi power saver setting is never saved, and reading
-    // the settings removes a saved one.
-    require(storage::writePreferences(paths.preferences(),
-                                      qt::object({ { "turn_off_wifi_on_open", true } }))
-                    && !storage::readJson(paths.preferences()).contains("turn_off_wifi_on_open"),
-            "Wi-Fi power saver setting was saved");
+    for (bool enabled : { false, true }) {
+        require(storage::writePreferences(paths.preferences(),
+                                          qt::object({ { "turn_off_wifi_on_open", enabled } }))
+                        && storage::readPreferences(paths.preferences())
+                                        .object.value("turn_off_wifi_on_open")
+                                == QJsonValue(enabled),
+                "Wi-Fi power saver choice did not survive a reload");
+    }
     require(storage::writeJson(paths.preferences(),
-                               qt::object({ { "schema", 1 }, { "turn_off_wifi_on_open", true } })),
+                               qt::object({ { "schema", 1 }, { "turn_off_wifi_on_open", 1 } })),
             "Wi-Fi power saver fixture");
     require(!storage::readPreferences(paths.preferences()).object.contains("turn_off_wifi_on_open")
                     && !storage::readJson(paths.preferences()).contains("turn_off_wifi_on_open"),
-            "Saved Wi-Fi power saver setting was not removed");
+            "Invalid Wi-Fi power saver setting was not removed");
     // Rendering: a file from an older build has no choice and opens as Fast.
     // A saved choice survives the round trip with the other preferences.
     require(storage::writeJson(paths.preferences(),
@@ -501,11 +1070,15 @@ int main(int argc, char **argv)
                 "Rendering choice did not round-trip with the other preferences");
     }
     require(storage::writeJson(paths.preferences(),
-                               qt::object({ { "schema", 1 }, { "rendering_mode", "chapter" } })),
+                               qt::object({ { "schema", 1 },
+                                            { "rendering_mode", "chapter" },
+                                            { "hybrid_pagination", "unknown" } })),
             "Invalid rendering fixture");
-    require(!storage::readPreferences(paths.preferences())
-                     .object.contains(renderingMode::preferenceKey),
-            "Invalid Rendering value was kept");
+    const auto invalid = storage::readPreferences(paths.preferences()).object;
+    require(!invalid.contains(renderingMode::paginationKey)
+                    && renderingMode::pagination(invalid) == renderingMode::Pagination::Default,
+            "Invalid page counting choice must fall back to Default");
+    require(!invalid.contains(renderingMode::preferenceKey), "Invalid Rendering value was kept");
     write(paths.preferences(), "{\"schema\":99,\"new_option\":true}");
     const auto settingsBytes = bytes(paths.preferences());
     require(storage::readPreferences(paths.preferences()).status == ReadStatus::Unsupported
@@ -576,6 +1149,22 @@ int main(int argc, char **argv)
                             == 39
                     && storage::prepareProfile(oldPaths),
             "Beta 3 bookmark or settings lost on retry");
+    // One old file that cannot be imported stays where it is. The other books still open.
+    const auto damaged = oldPaths.annotations() + "/interrupted";
+    require(QDir().mkpath(damaged), "Interrupted folder fixture");
+    storage::ProfileRecovery partial;
+    require(storage::prepareProfile(oldPaths, &partial),
+            "One damaged old file blocked the profile");
+    require(!partial.failed() && !partial.recovered() && partial.skipped.size() == 1
+                    && partial.skipped.first().endsWith("interrupted") && QDir(damaged).exists()
+                    && storage::readBookState(oldPaths, "native-beta3").object.value("position")
+                            == mark.position,
+            "A damaged old file was lost, not reported, or changed a healthy book");
+    storage::ProfileRecovery again;
+    require(partial.importFailed && storage::prepareProfile(oldPaths, &again)
+                    && again.skipped.size() == 1 && !again.importFailed,
+            "The notice about a damaged old file is missing or returns at each start");
+    require(QDir(damaged).removeRecursively(), "Remove the interrupted folder");
     QTemporaryDir editions;
     const storage::Paths editionPaths{ editions.path() };
     const QString editedIdentity = "file:///books/changed.epub";
@@ -635,7 +1224,7 @@ int main(int argc, char **argv)
         const auto databaseBytes = bytes(recover.database());
         storage::ProfileRecovery result;
         require(storage::prepareProfile(recover, &result) && result.settings && result.syncAccount
-                        && result.database && !result.storageFailed && result.backups.size() == 3,
+                        && result.database && !result.failed() && result.backups.size() == 3,
                 "Unusable saved data was not moved aside");
         require(bytes(backups + "reader-settings.json.corrupted.bak") == settingsBytes
                         && bytes(backups + "kosync.json.bak") == accountBytes
@@ -666,20 +1255,22 @@ int main(int argc, char **argv)
         require(storage::prepareProfile(recover, &result) && !result.recovered()
                         && bytes(recover.syncAccount()) == readwiseAccount,
                 "Readwise account must survive profile preparation");
-        // A second failure keeps the first backup. SQLite drops the log of a
-        // file that is not a database when it opens it, so only the main file
-        // reaches the backup; no stale log stays beside the new database.
+        // A second failure keeps the first backup and preserves the log.
         storage::closeProfile();
         write(recover.preferences(), "[]");
         write(recover.database(), QByteArray(4096, 'x'));
         write(recover.database() + "-wal", "log");
+        write(recover.database() + "-journal", "journal");
+        write(recover.database() + "-shm", "shared");
         result = {};
         require(storage::prepareProfile(recover, &result) && result.settings && result.database
                         && bytes(backups + "reader-settings.json.corrupted.bak") == settingsBytes
                         && bytes(backups + "reader-settings.json.corrupted.2.bak") == "[]",
                 "A second backup replaced the first");
         require(bytes(backups + "kobalt.sqlite.corrupted.bak") == QByteArray(4096, 'x')
-                        && !QFile::exists(recover.database() + "-wal"),
+                        && bytes(backups + "kobalt.sqlite.corrupted.bak-wal") == "log"
+                        && bytes(backups + "kobalt.sqlite.corrupted.bak-journal") == "journal"
+                        && bytes(backups + "kobalt.sqlite.corrupted.bak-shm") == "shared",
                 "A damaged database was not moved aside");
         storage::closeProfile();
         // Settings without a schema are older settings, not damaged ones.
@@ -696,9 +1287,27 @@ int main(int argc, char **argv)
         write(blocked.path() + "/backups", "not a folder");
         write(stuck.preferences(), "{");
         result = {};
-        require(!storage::prepareProfile(stuck, &result) && result.storageFailed && !result.settings
-                        && bytes(stuck.preferences()) == "{",
+        require(!storage::prepareProfile(stuck, &result)
+                        && result.problem == storage::ProfileRecovery::Problem::Storage
+                        && !result.settings && bytes(stuck.preferences()) == "{",
                 "A failed backup was not reported, or moved the original");
+        // A folder that cannot be synced still holds the backup, so its name is reported.
+        QTemporaryDir unsynced;
+        const storage::Paths moved{ unsynced.path() };
+        const auto folder = unsynced.path() + "/backups";
+        write(moved.preferences(), "{");
+        require(QDir().mkpath(folder)
+                        && QFile::setPermissions(folder,
+                                                 QFileDevice::WriteOwner | QFileDevice::ExeOwner),
+                "Make the backup folder unreadable");
+        result = {};
+        const bool prepared = storage::prepareProfile(moved, &result);
+        QFile::setPermissions(
+                folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        storage::closeProfile();
+        require(prepared && result.settings && result.backups.size() == 1
+                        && bytes(unsynced.path() + '/' + result.backups.first()) == "{",
+                "Damaged settings were moved without naming the backup");
         // A file that cannot be read stops preparation without changes.
         QTemporaryDir unreadable;
         const storage::Paths locked{ unreadable.path() };
@@ -706,7 +1315,8 @@ int main(int argc, char **argv)
         require(QFile::setPermissions(locked.preferences(), QFileDevice::WriteOwner),
                 "Make settings unreadable");
         result = {};
-        require(!storage::prepareProfile(locked, &result) && result.storageFailed
+        require(!storage::prepareProfile(locked, &result)
+                        && result.problem == storage::ProfileRecovery::Problem::Storage
                         && !QFileInfo::exists(unreadable.path() + "/backups"),
                 "Unreadable settings were not reported, or were moved");
         QFile::setPermissions(locked.preferences(),
@@ -716,28 +1326,31 @@ int main(int argc, char **argv)
 
 #ifndef KOBALT_TEST_NO_LIBRARY
     QTemporaryDir catalogue;
-    library::Index index;
-    index.addFolder({ "/invented", "Invented books" });
-    library::Book book;
-    book.key = "/invented/river.epub";
-    book.folder = "/invented";
-    book.name = "river.epub";
-    book.title = "The Copper River";
-    book.author = "Robin Example";
-    book.seriesIndex = 2.5;
-    book.opened = 1792849147000;
-    book.percent = 43;
-    book.mark = library::Book::Mark::Finished;
-    index.books.insert(book.key, book);
-    index.settings.sort = library::Sort::Author;
-    index.settings.hideFinished = true;
-    require(index.save(catalogue.path() + "/library.json"), "Legacy catalogue fixture");
+    const QByteArray legacyCatalogue = R"({"schema":1,
+        "folders":[{"key":"/invented","label":"Invented books"}],
+        "books":[{"key":"/invented/river.epub","folder":"/invented","name":"river.epub",
+                  "title":"The Copper River","author":"Robin Example","series_index":2.5,
+                  "opened":1792849147000,"percent":43,"mark":"finished"}],
+        "settings":{"sort":"author","hide_finished":true,"view":"list","cover_size":"small",
+                    "check_at_start":false}})";
+    write(catalogue.filePath("library.json"), legacyCatalogue);
     library::Index imported;
-    require(imported.loadDatabase(catalogue.path())
-                    && imported.books.value(book.key).json() == book.json()
+    require(imported.loadDatabase(catalogue.path()), "Import legacy catalogue");
+    const auto book = imported.books.value("/invented/river.epub");
+    require(book.key == "/invented/river.epub" && book.folder == "/invented"
+                    && book.name == "river.epub" && book.title == "The Copper River"
+                    && book.author == "Robin Example" && book.seriesIndex == 2.5
+                    && book.opened == 1792849147000 && book.percent == 43
+                    && book.mark == library::Book::Mark::Finished && !book.finished && !book.hidden
+                    && book.cover.isEmpty() && book.series.isEmpty() && book.size == 0
+                    && book.modified == 0 && book.added == 0 && book.metadata == 0
                     && imported.settings.sort == library::Sort::Author
-                    && imported.settings.hideFinished
-                    && !QFile::exists(catalogue.path() + "/library.json"),
+                    && imported.settings.hideFinished && !imported.settings.checkAtStart
+                    && imported.settings.coverSize == library::CoverSize::Small
+                    && imported.settings.view == library::View::List
+                    && !QFile::exists(catalogue.path() + "/library.json")
+                    && bytes(catalogue.filePath("migration-backup/library.json"))
+                            == legacyCatalogue,
             "Catalogue import changed books or preferences");
     imported.books[book.key].percent = 81;
     require(imported.saveDatabase(catalogue.path()), "Save catalogue update");

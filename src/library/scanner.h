@@ -9,19 +9,21 @@
 #include <memory>
 
 namespace kobalt::library {
-// A host's access to its folders. Both calls run on the scan thread.
+// A host's access to its folders. Scans and availability checks run on workers.
 class Source
 {
 public:
     virtual ~Source() = default;
-    // Lists the EPUB files below the folder, including subfolders. Returns
-    // false when the folder cannot be read, so its books are kept.
+    // A partial listing can supply readable books. Only a complete listing
+    // returns true and allows the scanner to remove missing books.
     virtual bool list(const Folder &folder, QVector<Entry> &files,
                       const std::atomic<bool> &cancelled) = 0;
 
     // A removable folder can disappear between listing and reading metadata.
     virtual bool available(const QString &) const { return true; }
 
+    // Providers override this for granted documents. It can run during a scan.
+    virtual bool canRead(const Book &book);
     virtual std::unique_ptr<QIODevice> open(const Entry &entry) = 0;
 };
 
@@ -31,10 +33,6 @@ class LocalSource final : public Source
 public:
     struct Options
     {
-        // Absolute hidden folders to walk anyway, with everything inside
-        // them, such as Kobalt's .adds/kobalt/books on Kobo. Other hidden
-        // folders hold application data or deleted files, so they are left out.
-        QStringList kept;
         // Leaves out a file. Runs on the scan thread, so it may read storage.
         std::function<bool(const QString &path)> excluded;
         // An empty mount point must not count as an empty collection.
@@ -52,7 +50,6 @@ public:
 
 private:
     Options options;
-    bool skippedFolder(const QString &directory) const;
 };
 
 bool isBookName(const QString &name);
@@ -67,11 +64,29 @@ public:
     Scanner(std::shared_ptr<Source> source, QString coverDirectory, QObject *parent = nullptr);
     ~Scanner() override;
     // `index` is a snapshot: it only decides which files need reading.
-    void start(const Index &index, QVector<Folder> folders, QStringList singles = {});
+    void start(const Index &index, QVector<Folder> folders, QStringList singles = {},
+               QString preferred = {}, bool useCache = false);
+
+    struct HostBook
+    {
+        Book book;
+        QString coverPath;
+        // Native provider callbacks can only inspect metadata on the UI thread.
+        std::function<bool()> supported;
+        bool allowSystemReader = false;
+    };
+
+    using Catalogue = std::function<QVector<HostBook>(const std::atomic_bool &)>;
+    Catalogue catalogue;
+    // For a fixed local Library, choose its visible folder before reporting
+    // removals or new books. An empty path means the normal root.
+    std::function<void(const QString &, const QVector<HostBook> &)> selected;
     // Stops the worker and delivers completed reads before the owner saves on close.
     void finish();
 
     bool running() const { return worker != nullptr; }
+
+    std::shared_ptr<Source> bookSource() const { return source; }
 
     // A folder was listed. Books under `removed` are gone from it.
     std::function<void(const QString &folder, const QStringList &removed)> listed;

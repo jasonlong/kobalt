@@ -20,47 +20,6 @@ bool textColumn(int column)
     return column <= 6 || column == 15;
 }
 
-bool boolColumn(int column)
-{
-    return column == 14 || column == 16;
-}
-
-QJsonObject options(const Settings &settings)
-{
-    const char *views[] = { "list", "grid", "home" };
-    const char *sorts[] = { "opened", "added", "title", "author", "series" };
-    const char *covers[] = { "small", "medium", "large" };
-    QJsonObject result;
-    result["view"] = QLatin1String(views[int(settings.view)]);
-    result["sort"] = QLatin1String(sorts[int(settings.sort)]);
-    result["cover_size"] = QLatin1String(covers[int(settings.coverSize)]);
-    result["hide_finished"] = settings.hideFinished;
-    result["check_at_start"] = settings.checkAtStart;
-    return result;
-}
-
-Settings parseSettings(const QJsonObject &object)
-{
-    Settings result;
-    const auto view = object.value("view").toString();
-    if (view == "list")
-        result.view = View::List;
-    else if (view == "home")
-        result.view = View::Home;
-    const auto sort = object.value("sort").toString();
-    const QStringList sorts{ "opened", "added", "title", "author", "series" };
-    if (sorts.contains(sort))
-        result.sort = Sort(sorts.indexOf(sort));
-    const auto cover = object.value("cover_size").toString();
-    if (cover == "small")
-        result.coverSize = CoverSize::Small;
-    else if (cover == "large")
-        result.coverSize = CoverSize::Large;
-    result.hideFinished = object.value("hide_finished").toBool(false);
-    result.checkAtStart = object.value("check_at_start").toBool(true);
-    return result;
-}
-
 bool saveFolders(QSqlDatabase &db, const QVector<Folder> &folders)
 {
     QSqlQuery query(db);
@@ -130,18 +89,30 @@ bool saveBooks(QSqlDatabase &db, const QMap<QString, Book> &books, const QList<Q
     if (!query.prepare(statement))
         return false;
     for (const auto &book : books) {
-        const auto object = book.json();
+        // Both the inserted row and its unchanged-row check use fields in the same order.
+        using storage::profileBytes;
+        const QVariant values[]{ profileBytes(book.key),
+                                 profileBytes(book.folder),
+                                 profileBytes(book.name),
+                                 profileBytes(book.title),
+                                 profileBytes(book.author),
+                                 profileBytes(book.cover),
+                                 profileBytes(book.series),
+                                 qMax(0.0, book.seriesIndex),
+                                 double(book.size),
+                                 double(book.modified),
+                                 double(book.added),
+                                 double(book.opened),
+                                 book.metadata,
+                                 book.percent,
+                                 int(book.finished),
+                                 QByteArray(book.storedMark()),
+                                 int(book.hidden) };
+        Q_ASSERT(int(sizeof(values) / sizeof(values[0])) == fields.size());
         int parameter = 0;
         for (int repeat = 0; repeat < 2; ++repeat)
-            for (int i = 0; i < fields.size(); ++i) {
-                const auto value = object.value(fields[i]);
-                if (textColumn(i))
-                    query.bindValue(parameter++, storage::profileBytes(value.toString()));
-                else if (boolColumn(i))
-                    query.bindValue(parameter++, value.toBool() ? 1 : 0);
-                else
-                    query.bindValue(parameter++, value.toDouble());
-            }
+            for (const auto &value : values)
+                query.bindValue(parameter++, value);
         if (!query.exec())
             return false;
     }
@@ -177,10 +148,10 @@ Book Book::fromDatabaseRow(const QSqlQuery &row)
     book.cover = storage::profileText(row.value(5));
     book.series = storage::profileText(row.value(6));
     book.seriesIndex = row.value(7).toDouble();
-    book.size = qint64(row.value(8).toDouble());
-    book.modified = qint64(row.value(9).toDouble());
-    book.added = qint64(row.value(10).toDouble());
-    book.opened = qint64(row.value(11).toDouble());
+    book.size = storedInteger(row.value(8).toDouble());
+    book.modified = storedInteger(row.value(9).toDouble());
+    book.added = storedInteger(row.value(10).toDouble());
+    book.opened = storedInteger(row.value(11).toDouble());
     // Existing catalogues use the JSON integer rules: a fractional or
     // out-of-range value defaults to zero.
     book.metadata = QJsonValue(row.value(12).toDouble()).toInt();
@@ -218,7 +189,7 @@ bool Index::loadDatabase(const QString &directory)
                 return false;
             if (!preferences.object.contains("library")) {
                 const auto before = preferences.object;
-                preferences.object["library"] = options(loaded.settings);
+                preferences.object["library"] = loaded.settings.json();
                 if (!storage::updatePreferences(directory + "/reader-settings.json", before,
                                                 preferences.object))
                     return false;
@@ -273,7 +244,7 @@ bool Index::loadDatabase(const QString &directory)
             if (query.lastError().isValid())
                 return false;
         }
-        loaded.settings = parseSettings(preferences.object.value("library").toObject());
+        loaded.settings = Settings::fromJson(preferences.object.value("library").toObject());
         return true;
     });
     if (!ok)
@@ -293,7 +264,7 @@ bool saveSettings(const QString &directory, const Settings &settings)
         && preferences.status != storage::ReadStatus::Missing)
         return false;
     const auto known = preferences.object.value("library").toObject();
-    const auto next = options(settings);
+    const auto next = settings.json();
     auto updated = known;
     for (auto it = next.begin(); it != next.end(); ++it)
         updated[it.key()] = it.value();
@@ -315,24 +286,28 @@ bool supportedCatalogue(QSqlDatabase &db)
 
 bool Index::saveDatabase(const QString &directory) const
 {
-    return saveSettings(directory, settings)
-            && storage::profileTransaction(directory, [&](QSqlDatabase &db) {
-                   return supportedCatalogue(db) && saveRows(db, *this);
-               });
+    const bool savedSettings = saveSettings(directory, settings);
+    return storage::profileTransaction(
+                   directory,
+                   [&](QSqlDatabase &db) { return supportedCatalogue(db) && saveRows(db, *this); })
+            && savedSettings;
 }
 
 bool CatalogueChanges::saveDatabase(const QString &directory) const
 {
-    if (settingsChanged && !saveSettings(directory, settings))
-        return false;
+    // The books do not depend on the settings file. Save them even if it fails.
+    const bool savedSettings = !settingsChanged || saveSettings(directory, settings);
     if (books.isEmpty() && removedBooks.isEmpty() && !foldersChanged)
-        return true;
-    return storage::profileTransaction(directory, [&](QSqlDatabase &db) {
-        QList<QByteArray> removed;
-        for (const auto &key : removedBooks)
-            removed.append(storage::profileBytes(key));
-        return supportedCatalogue(db) && saveBooks(db, books, removed)
-                && (!foldersChanged || saveFolders(db, folders));
-    });
+        return savedSettings;
+    return storage::profileTransaction(directory,
+                                       [&](QSqlDatabase &db) {
+                                           QList<QByteArray> removed;
+                                           for (const auto &key : removedBooks)
+                                               removed.append(storage::profileBytes(key));
+                                           return supportedCatalogue(db)
+                                                   && saveBooks(db, books, removed)
+                                                   && (!foldersChanged || saveFolders(db, folders));
+                                       })
+            && savedSettings;
 }
 } // namespace kobalt::library

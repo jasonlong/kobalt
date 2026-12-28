@@ -14,6 +14,7 @@
 #include "crsetup.h"
 
 #include <algorithm>
+#include <type_traits>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,6 +35,7 @@
 #include "../include/textlang.h"
 #include "../include/renderutil.h"
 #include "../../extensions/vertical/lvtextfm_fork.h"
+#include "../../extensions/vertical/orthogonal_box.h"
 #endif
 
 #if USE_HARFBUZZ==1
@@ -46,6 +48,22 @@ static inline hb_script_t koblazeUnicodeScript( hb_unicode_funcs_t * funcs, lCha
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ? HB_SCRIPT_LATIN : HB_SCRIPT_COMMON;
     return hb_unicode_script(funcs, c);
 }
+
+// Blaze: the script of a character, or Common if it takes the script of its surroundings.
+static inline lUInt32 getSpecificScript( hb_unicode_funcs_t * funcs, lChar32 c ) {
+    const hb_script_t script = koblazeUnicodeScript(funcs, c);
+    return script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN ? HB_SCRIPT_COMMON : script;
+}
+
+// Blaze: whether text after a first character in script `start` has to be shaped
+// apart from it. Not for kanji and kana: each of them is a glyph of its own, and
+// more segments make Japanese text slower to measure.
+static inline bool needsOwnSegment( lUInt32 start, lUInt32 script ) {
+    const auto japanese = []( lUInt32 s ) {
+        return s == HB_SCRIPT_HAN || s == HB_SCRIPT_HIRAGANA || s == HB_SCRIPT_KATAKANA;
+    };
+    return start != HB_SCRIPT_COMMON && start != script && !(japanese(start) && japanese(script));
+}
 #endif
 
 #if (USE_FRIBIDI==1)
@@ -53,6 +71,73 @@ static inline hb_script_t koblazeUnicodeScript( hb_unicode_funcs_t * funcs, lCha
 #endif
 
 #if USE_LIBUNIBREAK == 1
+#if UNIBREAK_VERSION == 0x0700
+// Blaze: in libunibreak 7.0 the effective class stays alphabetic across
+// spaces. In this context only SP before AL allows a break. Keep both
+// previous input classes for the next general step.
+static bool alphabeticContext(const LineBreakContext *ctx)
+{
+    return ctx->lbcCur == LBP_AL && (ctx->lbcNew == LBP_AL || ctx->lbcNew == LBP_SP)
+            && (!ctx->lbpLang || ctx->lbpLang->start > 'z')
+            && !ctx->fLb8aZwj && !ctx->fLb21aHebrew && !ctx->cLb30aRI && ctx->eLb25 == LB25_NONE;
+}
+
+// For these four ASCII classes libunibreak 7 allows a break before
+// a letter only after a space or an exclamation-class character.
+// No other pair from this set allows a break. Spaces leave the
+// effective class unchanged. Keep both prior classes for the next
+// character that goes through the full state machine.
+struct ProseClasses {
+    lUInt8 value[128] = {};
+
+    constexpr ProseClasses()
+    {
+        for (int c = 'A'; c <= 'Z'; ++c)
+            value[c] = LBP_AL;
+        for (int c = 'a'; c <= 'z'; ++c)
+            value[c] = LBP_AL;
+        value[' '] = LBP_SP;
+        value['.'] = value[','] = value[':'] = value[';'] = LBP_IS;
+        value['!'] = value['?'] = LBP_EX;
+    }
+};
+
+static int processProse(LineBreakContext &ctx, const lChar32 *text, int i, int length, lUInt8 *dst)
+{
+    static constexpr ProseClasses classes;
+    auto last = ctx.lbcLast;
+    auto previous = ctx.lbcNew;
+    auto current = ctx.lbcCur;
+    for (; i < length && text[i] < 128; ++i) {
+        const auto next = static_cast<LineBreakClass>(classes.value[text[i]]);
+        if (next == LBP_Undefined)
+            break;
+        dst[i] = next == LBP_AL && (previous == LBP_SP || previous == LBP_EX)
+                ? LINEBREAK_ALLOWBREAK : LINEBREAK_NOBREAK;
+        last = previous;
+        previous = next;
+        if (next != LBP_SP)
+            current = next;
+    }
+    ctx.lbcLast = last;
+    ctx.lbcNew = previous;
+    ctx.lbcCur = current;
+    return i;
+}
+
+static bool alphabeticOrSpace(lChar32 ch)
+{
+    return ch == ' ' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+static int alphabeticBreak(LineBreakContext *ctx, lChar32 ch)
+{
+    ctx->lbcLast = ctx->lbcNew;
+    ctx->lbcNew = ch == ' ' ? LBP_SP : LBP_AL;
+    return ctx->lbcLast == LBP_SP && ch != ' ' ? LINEBREAK_ALLOWBREAK : LINEBREAK_NOBREAK;
+}
+#endif
+
 // Blaze: one libunibreak step, shared by the break loop and paragraphBreaks().
 // Upstream has this code inline in the loop.
 static int nextLineBreak(LineBreakContext *ctx, TextLangCfg *language, const lChar32 *text,
@@ -64,6 +149,10 @@ static int nextLineBreak(LineBreakContext *ctx, TextLangCfg *language, const lCh
         ch = language->getLBCharSubFunc()(ctx, text, pos, remaining);
     if (cssTweaks)
         ch = language->getCssLbCharSub(lineBreak, wordBreak, ctx, text, pos, remaining, ch);
+#if UNIBREAK_VERSION == 0x0700
+    if ( alphabeticOrSpace(ch) && alphabeticContext(ctx) )
+        return alphabeticBreak(ctx, ch);
+#endif
     return lb_process_next_char(ctx, (utf32_t)ch);
 }
 
@@ -98,9 +187,24 @@ const lUInt8 *ldomDocument::paragraphBreaks(ldomNode *node, const lChar32 *text,
     lb_init_break_context(&ctx, 0x200D, NULL);
     ctx.lbpLang = language->getLBProps();
     const bool cssTweaks = lineBreak > css_lb_auto || wordBreak > css_wb_break_word;
-    for (int i = 0; i < length; ++i)
+    int i = 0;
+#if UNIBREAK_VERSION == 0x0700
+    // Only English (which substitutes dashes) or no language callback
+    // can take this path. Neither changes the ASCII punctuation above.
+    const bool simple = !cssTweaks && language->keepsAsciiLettersAndSpaces();
+#endif
+    while (i < length) {
+#if UNIBREAK_VERSION == 0x0700
+        if (simple && alphabeticContext(&ctx)) {
+            i = processProse(ctx, text, i, length, entry.decisions.data());
+            if (i == length)
+                break;
+        }
+#endif
         entry.decisions[i] = nextLineBreak(&ctx, language, text, i, length - 1 - i,
                                           lineBreak, wordBreak, cssTweaks);
+        ++i;
+    }
     return entry.decisions.data();
 }
 #endif
@@ -135,15 +239,27 @@ const lUInt8 *ldomDocument::paragraphBreaks(ldomNode *node, const lChar32 *text,
 #define FRM_ALLOC_SIZE 16
 #define FLT_ALLOC_SIZE 4
 
+// Blaze: Light formatting usually produces a single word for the entire line.
+struct LineStorage {
+    formatted_line_t line;
+    formatted_word_t first;
+};
+static_assert(std::is_standard_layout<LineStorage>::value, "line must be the first member");
+
+static formatted_word_t * firstWord( formatted_line_t * line )
+{
+    return &reinterpret_cast<LineStorage *>(line)->first;
+}
+
 formatted_line_t * lvtextAllocFormattedLine( )
 {
-    formatted_line_t * pline = (formatted_line_t *)calloc(1, sizeof(*pline));
-    return pline;
+    auto *storage = static_cast<LineStorage *>(calloc(1, sizeof(LineStorage)));
+    return storage ? &storage->line : nullptr;
 }
 
 formatted_line_t * lvtextAllocFormattedLineCopy( formatted_word_t * words, int word_count )
 {
-    formatted_line_t * pline = (formatted_line_t *)calloc(1, sizeof(*pline));
+    formatted_line_t * pline = lvtextAllocFormattedLine();
     lUInt32 size = (word_count + FRM_ALLOC_SIZE-1) / FRM_ALLOC_SIZE * FRM_ALLOC_SIZE;
     pline->words = (formatted_word_t*)malloc( sizeof(formatted_word_t)*(size) );
     memcpy( pline->words, words, word_count * sizeof(formatted_word_t) );
@@ -152,7 +268,7 @@ formatted_line_t * lvtextAllocFormattedLineCopy( formatted_word_t * words, int w
 
 void lvtextFreeFormattedLine( formatted_line_t * pline )
 {
-    if (pline->words)
+    if (pline->words && pline->words != firstWord(pline))
         free( pline->words );
     free(pline);
 }
@@ -160,7 +276,13 @@ void lvtextFreeFormattedLine( formatted_line_t * pline )
 formatted_word_t * lvtextAddFormattedWord( formatted_line_t * pline )
 {
     int size = (pline->word_count + FRM_ALLOC_SIZE-1) / FRM_ALLOC_SIZE * FRM_ALLOC_SIZE;
-    if ( pline->word_count >= size)
+    if ( !pline->words )
+        pline->words = firstWord(pline);
+    else if ( pline->words == firstWord(pline) ) {
+        pline->words = cr_realloc((formatted_word_t *)nullptr, FRM_ALLOC_SIZE);
+        memcpy(pline->words, firstWord(pline), sizeof(formatted_word_t));
+    }
+    else if ( pline->word_count >= size)
     {
         size += FRM_ALLOC_SIZE;
         pline->words = cr_realloc( pline->words, size );
@@ -438,12 +560,15 @@ int getLTextExtraProperty( src_text_fragment_t * srcline, ltext_extra_t extra_pr
     if ( extra_property == LTEXT_EXTRA_CSS_WORD_BREAK ) {
         return style->word_break; // more than 1 possibly interesting value
     }
-    // Blaze: the two extra properties below are new.
+    // Blaze: the three extra properties below are new.
     if ( extra_property == LTEXT_EXTRA_CSS_TEXT_EMPHASIS ) {
         return (int)style->text_emphasis_style; // css_text_emphasis_style_t value
     }
     if ( extra_property == LTEXT_EXTRA_CSS_TEXT_COMBINE_UPRIGHT ) {
         return (int)style->text_combine_upright; // css_text_combine_upright_t value
+    }
+    if ( extra_property == LTEXT_EXTRA_CSS_TEXT_ORIENTATION ) {
+        return (int)style->text_orientation; // css_text_orientation_t value
     }
     return 0;
 }
@@ -488,6 +613,29 @@ void LFormattedText::AddSourceObject(
     //   width) and can better apply values in %
 }
 
+// Blaze: use the same leading for oversized text lines and table breaks.
+// Objects need their full line box, even when the surrounding text is small.
+bool lvtextLineFontBounds( const formatted_text_fragment_t * buffer,
+                           const formatted_line_t * line, int & top, int & bottom )
+{
+    top = line->height;
+    bottom = 0;
+    for ( int i=0; i<line->word_count; ++i ) {
+        const formatted_word_t * word = &line->words[i];
+        if ( word->flags & (LTEXT_WORD_IS_IMAGE | LTEXT_WORD_IS_INLINE_BOX) )
+            return false;
+        if ( word->flags & LTEXT_WORD_IS_PAD )
+            continue;
+        LVFont * font = (LVFont *)buffer->srctext[word->src_text_index].t.font;
+        if ( !font )
+            return false;
+        int y = line->baseline + word->y - font->getBaseline();
+        top = std::min(top, y);
+        bottom = std::max(bottom, y + font->getHeight());
+    }
+    return top < bottom;
+}
+
 class LVFormatter {
 public:
     //LVArray<lUInt16>  widths_buf;
@@ -518,6 +666,7 @@ public:
     kerning_mode_t m_kerning_mode;
     bool m_allow_strut_confining;
     bool m_has_multiple_scripts;
+    bool m_simple_paragraph;
     int  m_usable_left_overflow;
     int  m_usable_right_overflow;
     bool m_hanging_punctuation;
@@ -727,66 +876,35 @@ public:
     // Returns available width (for text or a new float) available at y
     // and between y and y+h
     // Also set offset_x to the x where this width is available
+    // Blaze: The line tests both endpoints. A float starts at its top and ends
+    // just before its bottom. It contributes the same edges at every row.
+    static bool crossesLine(const embedded_float_t * flt, int start_y, int h) {
+        return !flt->to_position && h >= 0 && (int)flt->height > 0
+                && flt->y <= (lInt64)start_y + h && (lInt64)flt->y + (int)flt->height > start_y;
+    }
+
     int getAvailableWidthAtY(int start_y, int h, int & offset_x) {
-        int line_extent = getLineExtent();
-        if (m_pbuffer->floatcount == 0) { // common short path when no float
-            int fl_left_max_x = 0;
-            int fl_right_min_x = line_extent;
-            if ( m_initial_letter_exclusion.active ) {
-                int y = start_y;
-                while ( y <= start_y + h ) {
-                    if ( y >= m_initial_letter_exclusion.start_y && y < m_initial_letter_exclusion.end_y ) {
-                        if ( m_initial_letter_exclusion.is_right ) {
-                            if ( m_initial_letter_exclusion.x < fl_right_min_x )
-                                fl_right_min_x = m_initial_letter_exclusion.x;
-                        }
-                        else {
-                            int right = m_initial_letter_exclusion.x + m_initial_letter_exclusion.width;
-                            if ( right > fl_left_max_x )
-                                fl_left_max_x = right;
-                        }
-                    }
-                    y += 1;
-                }
-            }
-            offset_x = fl_left_max_x;
-            return fl_right_min_x - fl_left_max_x;
+        int left = 0;
+        int right = getLineExtent();
+        for (int i = 0; i < m_pbuffer->floatcount; ++i) {
+            const embedded_float_t * flt = m_pbuffer->floats[i];
+            if (!crossesLine(flt, start_y, h))
+                continue;
+            if (flt->is_right)
+                right = std::min(right, (int)flt->x);
+            else
+                left = std::max(left, flt->x + flt->width);
         }
-        int fl_left_max_x = 0;
-        int fl_right_min_x = line_extent;
-        // We need to scan line by line from start_y to start_y+h to be sure
-        int y = start_y;
-        while (y <= start_y + h) {
-            for (int i=0; i<m_pbuffer->floatcount; i++) {
-                embedded_float_t * flt = m_pbuffer->floats[i];
-                if (flt->to_position) // ignore not yet positioned floats
-                    continue;
-                if (flt->y <= y && flt->y + (int)flt->height > y) { // this float is spanning this y
-                    if (flt->is_right) {
-                        if (flt->x < fl_right_min_x)
-                            fl_right_min_x = flt->x;
-                    }
-                    else {
-                        if (flt->x + flt->width > fl_left_max_x)
-                            fl_left_max_x = flt->x + flt->width;
-                    }
-                }
-            }
-            if ( m_initial_letter_exclusion.active && y >= m_initial_letter_exclusion.start_y && y < m_initial_letter_exclusion.end_y ) {
-                if ( m_initial_letter_exclusion.is_right ) {
-                    if ( m_initial_letter_exclusion.x < fl_right_min_x )
-                        fl_right_min_x = m_initial_letter_exclusion.x;
-                }
-                else {
-                    int right = m_initial_letter_exclusion.x + m_initial_letter_exclusion.width;
-                    if ( right > fl_left_max_x )
-                        fl_left_max_x = right;
-                }
-            }
-            y += 1;
+        const auto & initial = m_initial_letter_exclusion;
+        if (initial.active && h >= 0 && initial.start_y < initial.end_y
+                && initial.start_y <= (lInt64)start_y + h && initial.end_y > start_y) {
+            if (initial.is_right)
+                right = std::min(right, initial.x);
+            else
+                left = std::max(left, initial.x + initial.width);
         }
-        offset_x = fl_left_max_x;
-        return fl_right_min_x - fl_left_max_x;
+        offset_x = left;
+        return right - left;
     }
     // Returns next y after start_y where required_width is available
     // Also set offset_x to the x where that width is available
@@ -893,7 +1011,7 @@ public:
         height = fmt.getHeight();
         int margin_width = width;
         if ( css_wm_is_vertical(m_pbuffer->writing_mode) ) {
-            int inline_extent = getVerticalImageInlineExtent(this, node, width);
+            int inline_extent = getVerticalBoxInlineExtent(this, node, width);
             if ( inline_extent > width )
                 width = inline_extent;
         }
@@ -1137,32 +1255,20 @@ public:
             int line_extent = getLineExtent();
             int fl_right_min_x = line_extent;
             int fl_right_min_x_overflow = line_extent + m_usable_right_overflow;
-            // We need to scan pixel line by pixel line along the strut height to be sure
-            int y = m_line_advance;
-            int end_y = y + m_pbuffer->strut_height;
-            while (y <= end_y) {
-                for (int i=0; i<m_pbuffer->floatcount; i++) {
-                    embedded_float_t * flt = m_pbuffer->floats[i];
-                    if (flt->to_position) // ignore not yet positioned floats
-                        continue;
-                    if (flt->y <= y && flt->y + (int)flt->height > y) { // this float is spanning this y
-                        if (flt->is_right) {
-                            if (flt->x < fl_right_min_x)
-                                fl_right_min_x = flt->x;
-                            if (flt->x + flt->inward_margin < fl_right_min_x_overflow)
-                                fl_right_min_x_overflow = flt->x + flt->inward_margin;
-                                // (inward_margin is the left margin of a right float)
-                        }
-                        else {
-                            if (flt->x + flt->width > fl_left_max_x)
-                                fl_left_max_x = flt->x + flt->width;
-                            if (flt->x + flt->width - flt->inward_margin > fl_left_max_x_overflow)
-                                fl_left_max_x_overflow = flt->x + flt->width - flt->inward_margin;
-                                // (inward_margin is the right margin of a left float)
-                        }
-                    }
+            // Blaze: Check the strut against each positioned float.
+            for (int i = 0; i < m_pbuffer->floatcount; ++i) {
+                const embedded_float_t * flt = m_pbuffer->floats[i];
+                if (!crossesLine(flt, m_line_advance, m_pbuffer->strut_height))
+                    continue;
+                if (flt->is_right) {
+                    fl_right_min_x = std::min(fl_right_min_x, (int)flt->x);
+                    fl_right_min_x_overflow = std::min(fl_right_min_x_overflow, flt->x + flt->inward_margin);
                 }
-                y += 1;
+                else {
+                    int edge = flt->x + flt->width;
+                    fl_left_max_x = std::max(fl_left_max_x, edge);
+                    fl_left_max_x_overflow = std::max(fl_left_max_x_overflow, edge - flt->inward_margin);
+                }
             }
             usable_left_overflow  = fl_left_max_x - fl_left_max_x_overflow;
             usable_right_overflow = fl_right_min_x_overflow - fl_right_min_x;
@@ -1298,10 +1404,68 @@ public:
         #endif
     }
 
+#if USE_LIBUNIBREAK == 1
+    // Blaze: a single Latin fragment with isolated spaces needs no per-character
+    // bidi, CJK or control flags. Leave all break decisions to libunibreak.
+    bool copySimpleParagraph( src_text_fragment_t * src, int len, const lUInt8 * breaks )
+    {
+        if ( len < 16 || (src->flags & (LTEXT_FLAG_NOWRAP | LTEXT_FLAG_PREFORMATTED | LTEXT_LOCKED_SPACING)) )
+            return false;
+        // The first visible character must establish has_non_space.
+        if ( m_text[m_text[0] == ' ' ? 1 : 0] == UNICODE_NO_BREAK_SPACE )
+            return false;
+        // Test all ranges without short-circuiting so the compiler
+        // can check several characters at a time.
+        unsigned special = 0;
+        for ( int j = 0; j < len; ++j ) {
+            lChar32 c = m_text[j];
+            special |= !(((c >= ' ') & (c <= '~')) | ((c >= 0xA0) & (c <= 0x24F))
+                         | ((c >= 0x2010) & (c <= 0x201D)));
+        }
+        for ( int j = 1; j < len; ++j )
+            special |= (m_text[j-1] == ' ') & (m_text[j] == ' ');
+        if ( special )
+            return false;
+
+        auto **sources = m_srcs;
+        auto *indices = m_charindex;
+        for ( int j = 0; j < len; ++j ) {
+            sources[j] = src;
+            indices[j] = j;
+        }
+        if ( m_text[0] == ' ' )
+            m_flags[0] = LCHAR_IS_COLLAPSED_SPACE;
+        auto *flags = m_flags;
+        for ( int j = 1; j < len; ++j )
+            flags[j-1] |= breaks[j] == LINEBREAK_ALLOWBREAK ? LCHAR_ALLOW_WRAP_AFTER : 0;
+        return true;
+    }
+#endif
+
+    // lvtextAddSourceLine() copies the full declared span for owned
+    // text, even when it contains a zero. Keep the original stop at the
+    // first zero. Borrowed text still uses the original bounded copy.
+    static void copySourceText(lChar32 *out, const src_text_fragment_t *src, int len)
+    {
+        const lChar32 *input = src->t.text + src->t.offset;
+        if ((src->flags & LTEXT_FLAG_OWNTEXT) && len > 0) {
+            unsigned hasZero = 0;
+            for (int j = 0; j < len; ++j)
+                hasZero |= input[j] == 0;
+            if (!hasZero) {
+                memcpy(out, input, len * sizeof(lChar32));
+                out[len] = 0;
+                return;
+            }
+        }
+        lStr_ncpy(out, input, len);
+    }
+
     /// copy text of current paragraph to buffers
     void copyText( int start, int end )
     {
         // We might disable/tweak some kerning-like behaviour depending on this setting
+        m_simple_paragraph = false;
         m_kerning_mode = fontMan->GetKerningMode();
 
         #if (USE_LIBUNIBREAK==1)
@@ -1555,7 +1719,7 @@ public:
                 #endif
 
                 int len = src->t.len - src->t.offset;
-                lStr_ncpy( m_text+pos, src->t.text + src->t.offset, len );
+                copySourceText(m_text + pos, src, len);
                 #if USE_LIBUNIBREAK == 1
                 // Blaze: reuse the line break decisions of this paragraph, see paragraphBreaks().
                 // Only a paragraph with one text fragment can use them. That fragment starts at
@@ -1632,8 +1796,60 @@ public:
                 // processing) or flag (in m_flags for the time of paragraph processing,
                 // in word->flags if needed later for drawing).
 
+#if USE_LIBUNIBREAK == 1
+                // Only a paragraph with one source fragment has a break table.
+                // Vertical text needs the checks below for symbols that stay upright.
+                if ( breaks && !css_wm_is_vertical(m_writing_mode) && copySimpleParagraph(src, len, breaks) ) {
+                    m_simple_paragraph = true;
+                    pos = len;
+                    last_non_space_pos = len - 1 - (m_text[len-1] == ' ');
+                    has_non_space = true;
+                    break;
+                }
+#endif
                 bool preformatted = (src->flags & LTEXT_FLAG_PREFORMATTED);
+#if USE_LIBUNIBREAK == 1 && UNIBREAK_VERSION == 0x0700
+                // Multi-fragment paragraphs have no cached breaks. After the
+                // general loop handles the start of a fragment, consume plain
+                // letters and isolated spaces until a character needs full
+                // processing. Keep the second space for the collapse logic.
+                const bool batch = src->object && !breaks && !css_wm_is_vertical(m_writing_mode)
+                        && len >= 16 && !preformatted && !nowrap
+                        && !(src->flags & LTEXT_LOCKED_SPACING) && !has_css_line_breaking_tweaks
+                        && src->lang_cfg->keepsAsciiLettersAndSpaces();
+#endif
                 for ( int k=0; k<len; k++ ) {
+#if USE_LIBUNIBREAK == 1 && UNIBREAK_VERSION == 0x0700
+                    if (batch && k && !prev_was_space && has_non_space && !is_locked_spacing
+                            && alphabeticContext(&lbCtx) && lbCtx.lbcNew == LBP_AL && m_text[pos-1] != ' '
+                            && alphabeticOrSpace(m_text[pos-1])) {
+                        const int begin = pos;
+                        bool space = false;
+                        while (k < len && alphabeticOrSpace(m_text[pos])) {
+                            const bool nowSpace = m_text[pos] == ' ';
+                            if (space && nowSpace)
+                                break;
+                            m_flags[pos-1] &= ~LCHAR_ALLOW_WRAP_AFTER;
+                            if (space)
+                                m_flags[pos-1] |= LCHAR_ALLOW_WRAP_AFTER;
+                            m_charindex[pos] = k;
+                            m_srcs[pos] = src;
+                            ++k;
+                            ++pos;
+                            space = nowSpace;
+                        }
+                        if (pos > begin) {
+                            // The character preceding this run is always an ASCII letter.
+                            lbCtx.lbcLast = m_text[pos-2] == ' ' ? LBP_SP : LBP_AL;
+                            lbCtx.lbcNew = space ? LBP_SP : LBP_AL;
+                            prev_was_space = space;
+                            last_non_collapsed_space_pos = space ? pos - 1 : -1;
+                            last_non_space_pos = space ? pos - 2 : pos - 1;
+                            if (k == len)
+                                break;
+                        }
+                    }
+#endif
                     lChar32 c = m_text[pos];
 
                     // We flag some chars as we want them to be ignored: some font
@@ -1743,13 +1959,11 @@ public:
                             // a space following a \n be allowed to collapse.
                     }
 
-                    // Blaze: Enclosed Alphanumerics (U+2460-24FF,
-                    // ①②③ etc.) are treated as CJK only in vertical mode so they
-                    // render upright in their em column instead of the render+rotate
-                    // Latin path (whose rotated buffer overflows the column edge).
-                    // In horizontal mode they keep upstream (non-CJK) behavior.
-                    if ( lStr_isCJK(c)
-                            || (css_wm_is_vertical(m_writing_mode) && c >= 0x2460 && c <= 0x24FF) ) {
+                    // Blaze: vertical text has its own rule for what stands upright
+                    // like an ideograph and what lies on its side like Latin.
+                    if ( (css_wm_is_vertical(m_writing_mode) ? isVerticalUprightChar(src, c)
+                                                            : (lStr_isCJK(c) || isHangulJamo(c)))
+                            || (c >= 0x02C7 && c <= 0x02D9 && isBopomofoToneAt(m_text, pos, pos + len - k)) ) {
                         // We have some specific code for handling CJK typography, that we don't
                         // need to trigger if we didn't meet any CJK char.
                         if ( !m_has_cjk ) {
@@ -1851,6 +2065,10 @@ public:
                                 }
                             }
                         }
+                        // Blaze: a Bopomofo tone stays with its symbol.
+                        if ( (c >= 0x02C7 && c <= 0x02CB && isBopomofoToneAt(m_text, pos, pos + 1))
+                                || (m_text[pos-1] == 0x02D9 && isBopomofoToneAt(m_text, pos - 1, pos + 1)) )
+                            m_flags[pos-1] &= ~LCHAR_ALLOW_WRAP_AFTER;
                     }
                     #endif
 
@@ -2164,11 +2382,27 @@ public:
             // Unicode script change (note: hb_script_t is uint32_t)
             lUInt32 prevScript = HB_SCRIPT_COMMON;
             hb_unicode_funcs_t* _hb_unicode_funcs = hb_unicode_funcs_get_default();
+            lUInt32 startScript = HB_SCRIPT_COMMON; // Blaze: of the first char of the segment
             bool prevSpecificScriptIsCursive = false;
         #endif
         int first_word_len = 0; // set to -1 when done with it (only used to check
                                 // for single char first word, see below)
         for ( i=0; i<=m_length; i++ ) {
+#if USE_HARFBUZZ == 1
+            // Blaze: printable ASCII continues a Latin run in the same text
+            // fragment. There are no tabs, script changes or ignored controls.
+            // The one fragment has only Latin and Common characters, no
+            // controls and no internal segment boundaries.
+            if ( m_simple_paragraph && !m_has_bidi && i > start )
+                i = std::min(m_length, start + MAX_TEXT_CHUNK_SIZE);
+            else if ( prevScript == HB_SCRIPT_LATIN && !m_has_bidi && lastSrc
+                    && !(lastSrc->flags & LTEXT_SRC_IS_OBJECT) && i > start ) {
+                const int limit = std::min(m_length, start + MAX_TEXT_CHUNK_SIZE);
+                while ( i < limit && m_srcs[i] == lastSrc && m_text[i] >= ' ' && m_text[i] <= '~'
+                        && !(m_flags[i] & (LCHAR_IS_TO_IGNORE|LCHAR_MANDATORY_NEWLINE)) )
+                    ++i;
+            }
+#endif
             LVFont * newFont = NULL;
             lInt16 newLetterSpacing = 0;
             src_text_fragment_t * newSrc = NULL;
@@ -2229,7 +2463,7 @@ public:
                     hb_script_t script = koblazeUnicodeScript(_hb_unicode_funcs, m_text[i]);
                     if ( script != HB_SCRIPT_COMMON && script != HB_SCRIPT_INHERITED && script != HB_SCRIPT_UNKNOWN ) {
                         if ( script != prevScript ) {
-                            if ( prevScript != HB_SCRIPT_COMMON ) {
+                            if ( prevScript != HB_SCRIPT_COMMON || needsOwnSegment(startScript, script) ) {
                                 // We previously met a real script, and we're meeting a new one
                                 scriptChanged = true;
                                 m_has_multiple_scripts = true;
@@ -2276,7 +2510,10 @@ public:
                     lUInt32 hints = 0;
                     if ( start == 0 ) hints |= LFNT_HINT_BEGINS_PARAGRAPH;
                     if ( i == m_length ) hints |= LFNT_HINT_ENDS_PARAGRAPH;
-                    if ( css_wm_is_vertical(m_writing_mode) ) {
+                    if ( css_wm_is_vertical(m_writing_mode) && isVerticalSidewaysText(lastSrc) ) {
+                        hints |= LFNT_HINT_DIRECTION_KNOWN; // drawn horizontally, then rotated
+                    }
+                    else if ( css_wm_is_vertical(m_writing_mode) ) {
                         hints |= LFNT_HINT_IS_VERTICAL;
                         hints |= LFNT_HINT_DIRECTION_KNOWN;
                         hints |= LFNT_HINT_DIRECTION_IS_TTB;
@@ -2347,14 +2584,54 @@ public:
                     int prev_orig_measured_width = 0;
                     int char_width = 0; // current single char width
                     for ( int k=0; k<len; k++ ) {
+#if USE_LIBUNIBREAK == 1
+                        // Blaze: Check once after the first few characters. If the
+                        // opening punctuation still needs attention, leave the
+                        // whole run to the normal loop.
+                        if ( k == 4 && m_simple_paragraph && !scale_space_width && !m_has_cjk
+                                && (first_word_len < 0 || first_word_len >= 2) && len >= 20 ) {
+                            // Interior characters cannot be collapsed. The opening
+                            // word can no longer lock spacing. Leave the last
+                            // character to the ordinary trailing-space handling.
+                            for ( ; k < len-1; ++k ) {
+                                m_advance[start + k] = lastWidth + (lUInt16)(widths[k] - cumulative_width_removed);
+                                m_flags[start + k] |= flags[k] & ~(LCHAR_ALLOW_WRAP_AFTER | LCHAR_DEPRECATED_WRAP_AFTER);
+                            }
+                            prev_orig_measured_width = widths[k-1];
+                            widths[k-1] -= cumulative_width_removed;
+                        }
+#endif
                         // printf("%c %x f=%d w=%d\n", m_text[start+k], m_text[start+k], flags[k], widths[k]);
                         char_width = widths[k] - prev_orig_measured_width;
                         prev_orig_measured_width = widths[k];
+                        // Blaze: vertical text measures the quotation marks of a Chinese font
+                        // as half an em, for a slot of their own. Latin text without CJK,
+                        // or with an apostrophe, is drawn horizontally and then rotated.
+                        if ( css_wm_is_vertical(m_writing_mode) && isRegionalQuotationMark(m_text[start+k])
+                                && (!m_has_cjk || isVerticalApostrophe(m_text, start+k, m_length))
+                                && !isVerticalTcySpan(lastSrc)
+                                && lastFont->hasFullwidthVerticalQuote(m_text[start+k], lastSrc->lang_cfg) ) {
+                            const int added_width = (int)lastFont->getTextWidth(m_text + start + k, 1, lastSrc->lang_cfg)
+                                    + lastLetterSpacing - char_width;
+                            char_width += added_width;
+                            cumulative_width_removed -= added_width; // (removed from widths[k] below)
+                        }
+                        if ( css_wm_is_vertical(m_writing_mode) && !(m_flags[start + k] & LCHAR_IS_COLLAPSED_SPACE) ) {
+                            const int added_width = getVerticalUprightSpace(lastSrc, m_text[start+k], char_width);
+                            char_width += added_width;
+                            cumulative_width_removed -= added_width;
+                        }
                         if ( m_flags[start + k] & LCHAR_IS_COLLAPSED_SPACE) {
                             cumulative_width_removed += char_width;
                             // make it zero width: same cumulative width as previous char's
                             widths[k] = k>0 ? widths[k-1] : 0;
                             flags[k] = 0; // remove SPACE/WRAP/... flags
+                        }
+                        // Blaze: after two characters the opening word can no
+                        // longer lock a space. Unscaled spaces and letters
+                        // now need the same adjustment outside CJK text.
+                        else if ( !scale_space_width && !m_has_cjk && (first_word_len < 0 || first_word_len >= 2) ) {
+                            widths[k] -= cumulative_width_removed;
                         }
                         else if ( flags[k] & LCHAR_IS_SPACE ) {
                             // LCHAR_IS_SPACE has just been guessed, and is available in flags[], not yet in m_flags[]
@@ -2424,7 +2701,12 @@ public:
                                     // them fullwidth for Chinese, but not for Japanese.
                                     // Try to guess if this is the case: most "Sans" CJK fonts don't make all
                                     // the glyphs have their width = 1em, so allow for a little less.
-                                    if ( char_width >= lastFont->getSize() * 4/5 ) {
+                                    // Blaze: vertical text measures them as half an em, so ask the font.
+                                    if ( css_wm_is_vertical(m_writing_mode)
+                                            ? !isVerticalTcySpan(lastSrc)
+                                                && !isVerticalApostrophe(m_text, start+k, m_length)
+                                                && lastFont->hasFullwidthVerticalQuote(ch, lastSrc->lang_cfg)
+                                            : char_width >= lastFont->getSize() * 4/5 ) {
                                         // Consider this char as CJK, and as a flexible CJK char
                                         // if kerning is not disabled.
                                         m_flags[start+k] |= LCHAR_IS_CJK | (m_kerning_mode != KERNING_MODE_DISABLED ? LCHAR_IS_FLEXIBLE_WIDTH_CJK : 0);
@@ -2587,7 +2869,9 @@ public:
                                         && end == fmt.getHeight() )
                                     src->o.lines = new LVArray<InlineBoxBreak>(breaks);
                             }
-                            fmt.setBaseline(baseline);
+                            // Blaze: keep a multi-page box's baseline inside the signed
+                            // field. A negative baseline adds a second copy of its height.
+                            fmt.setBaseline(baseline > 32767 ? 32767 : baseline);
                             RENDER_RECT_SET_FLAG(fmt, BOX_IS_RENDERED);
                             // We'll have alignLine() do the fmt.setX/Y once it is fully positioned
 
@@ -2652,7 +2936,7 @@ public:
                             advance = width;
                         }
                         if ( css_wm_is_vertical(m_pbuffer->writing_mode) && !is_ruby_inline_pre ) {
-                            int inline_extent = getVerticalImageInlineExtent(this, node, advance);
+                            int inline_extent = getVerticalBoxInlineExtent(this, node, advance);
                             if ( inline_extent > advance )
                                 advance = inline_extent;
                         }
@@ -2692,8 +2976,12 @@ public:
                         // Ensure they are constrained to this paragraph width and page height
                         // Note: resizeImage() may do some additional scaling depending on image_scaling_options,
                         // use mode=0 scale=1 for these if this is not desirable.
+                        // Blaze: vertical lines can be longer than the page is wide.
+                        int max_img_width = m_pbuffer->width;
+                        if ( css_wm_is_vertical(m_pbuffer->writing_mode) )
+                            max_img_width = std::min(max_img_width, blaze::verticalImageRoom(node));
                         if (!STYLE_HAS_CR_HINT(node->getStyle(), NO_CAP_IMAGE_SIZE))
-                            resizeImage(width, height, m_pbuffer->width, m_max_img_height, m_length>1);
+                            resizeImage(width, height, max_img_width, m_max_img_height, m_length>1);
                         if ( (m_srcs[start]->flags & LTEXT_STRUT_CONFINED) && m_allow_strut_confining ) {
                             // Text with "-cr-hint: strut-confined" might just be vertically shifted,
                             // but won't change widths. But images who will change height must also
@@ -2838,6 +3126,9 @@ public:
                 start = i;
                 #if (USE_HARFBUZZ==1)
                     prevScript = HB_SCRIPT_COMMON; // Reset as next segment can start with any script
+                    // Blaze: it starts with the script of this char.
+                    startScript = isObject || i >= m_length ? (lUInt32)HB_SCRIPT_COMMON
+                                                            : getSpecificScript(_hb_unicode_funcs, m_text[i]);
                 #endif
             }
             // Skip measuring chars to ignore.
@@ -3210,6 +3501,11 @@ void alignLineHorizontal( LVFormatter* fmt, formatted_line_t * frmline, int alig
             if ( prev_word->src_text_index == word->src_text_index ) { // same text node
                 continue;
             }
+            // Blaze: this measures words side by side. Upright characters and tate-chu-yoko
+            // stand below each other in vertical text, each in its own slot.
+            if ( is_vert && ( ((prev_word->flags | word->flags) & LTEXT_WORD_IS_TCY)
+                    || (prev_word->flags & word->flags & LTEXT_WORD_IS_CJK) ) )
+                continue;
             if ( prev_word->distinct_glyphs <= 0 || word->distinct_glyphs <= 0 ) {
                 // Image, inline box, or cursive word on either side: don't do any correction.
                 // todo: we should check for overlap if only one word is cursive and the other not
@@ -4140,7 +4436,29 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
         // Used when LTEXT_FIT_GLYPHS and preceeding or following word is an image or inline box
         int prev_word_overflow = 0;
         bool prev_word_is_object = false;
-        for ( int i=start; i<=end; i++ ) { // loop thru each char
+        // Blaze: A line of ordinary text from one fragment has the same height
+        // and baseline for every word. Line breaking is done. In light formatting
+        // we can place the run once, as the last word. Drawing splits it again.
+        bool single_run = light_formatting && start < end && !fmt->m_has_bidi
+                && !fmt->m_has_cjk && !fmt->m_has_multiple_scripts
+                && !(lastSrc->flags & (LTEXT_SRC_IS_OBJECT | LTEXT_IS_LINK | LTEXT_FLAG_PREFORMATTED))
+                && !(fmt->m_flags[start] & LCHAR_IS_CLUSTER_TAIL)
+                && !(fmt->m_flags[end-1] & LCHAR_ALLOW_HYPH_WRAP_AFTER);
+        // Simple paragraphs have one source and can collapse a single space
+        // only at each outer edge. Other lines still verify the whole run.
+        if ( single_run && fmt->m_simple_paragraph ) {
+            single_run = !((fmt->m_flags[start] | fmt->m_flags[end-1]) & LCHAR_IS_COLLAPSED_SPACE);
+        }
+        else if ( single_run ) {
+            for ( int j=start; j<end; j++ ) {
+                if ( fmt->m_srcs[j] != lastSrc ||
+                        (fmt->m_flags[j] & (LCHAR_IS_TO_IGNORE | LCHAR_IS_COLLAPSED_SPACE)) ) {
+                    single_run = false;
+                    break;
+                }
+            }
+        }
+        for ( int i=single_run ? end : start; i<=end; i++ ) {
             src_text_fragment_t * newSrc = i<end ? fmt->m_srcs[i] : NULL;
             if ( i<end ) {
                 isSpace = (fmt->m_flags[i] & LCHAR_IS_SPACE)!=0; // current char is a space
@@ -4247,16 +4565,19 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                               || bidiLogicalIndicesShift
                               || scriptChanged
                               || isToIgnore
-                              || (fmt->m_flags[wstart] & LCHAR_IS_CJK) // a CJK char makes its own word
-                              || (fmt->m_flags[i] & LCHAR_IS_CJK) // a CJK char ends previous word
+                              // Blaze: a mark or variation selector stays with the CJK char that it changes.
+                              || (!isClusterMark(fmt, i)
+                                    && ((fmt->m_flags[wstart] & LCHAR_IS_CJK) // a CJK char makes its own word
+                                        || (fmt->m_flags[i] & LCHAR_IS_CJK))) // a CJK char ends previous word
                              ) ) {
                 // New HTML source node, space met just before, last word, or CJK char:
                 // create and add new word with chars from wstart to i-1
 
                 #if (USE_HARFBUZZ==1)
                     if ( fmt->m_has_multiple_scripts ) {
-                        // Reset as next segment can start with any script
-                        prevScript = HB_SCRIPT_COMMON;
+                        // Blaze: the next word starts with this char, so it starts with its script.
+                        prevScript = i < end && !(fmt->m_flags[i] & LCHAR_IS_OBJECT)
+                                ? getSpecificScript(_hb_unicode_funcs, fmt->m_text[i]) : (lUInt32)HB_SCRIPT_COMMON;
                         scriptChanged = false;
                     }
                 #endif
@@ -4365,7 +4686,9 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                         // been computed in fmt->measureText().
                         word->o.baseline = srcline->o.baseline;
                         top_to_baseline = word->o.baseline;
-                        baseline_to_bottom = word->o.height - word->o.baseline;
+                        // Blaze: use the full box height, even after reopening a cached
+                        // layout. The compact word only holds a 16-bit image height.
+                        baseline_to_bottom = srcline->o.height - word->o.baseline;
                         is_initial_letter_inline_box = getInitialLetterInlineBoxPseudoElem((ldomNode *) srcline->object) != NULL;
                         // We can't really ensure strut_confined with inline-block boxes,
                         // or we could miss content (it would be overwritten by next lines)
@@ -4438,6 +4761,14 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                         // We don't care about y/height/baseline
                         word->y = srcline->valign_dy;
                         adjust_line_box = false;
+                    }
+                    else if ( (word->flags & LTEXT_WORD_IS_INLINE_BOX) && end == start + 1
+                            && srcline->o.height > 32767 && !css_wm_is_vertical(fmt->m_writing_mode)
+                            && (vertical_align_flag == LTEXT_VALIGN_TOP || vertical_align_flag == LTEXT_VALIGN_BOTTOM) ) {
+                        // Blaze: a solitary multi-page box fills the line. There is
+                        // nothing else to align it to, and its descent may not fit
+                        // the temporary 16-bit offsets for delayed alignment.
+                        word->y = 0;
                     }
                     else if ( vertical_align_flag == LTEXT_VALIGN_TOP ) {
                         // was (before we delayed computation):
@@ -4623,38 +4954,40 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                     if ( trustDirection)
                         word->flags |= LTEXT_WORD_DIRECTION_KNOWN;
 
-                    // We need to compute how many glyphs can have letter_spacing added, that
-                    // might be done in alignLine() (or not). We have to do it now even if
-                    // not used, as we won't have that information anymore in alignLine().
                     word->added_letter_spacing = 0;
-                    word->distinct_glyphs = word->t.len; // start with all chars are distinct glyphs
-                    bool seen_non_space = false;
-                    int tailing_spaces = 0;
-                    for ( int j=i-1; j >= wstart; j-- ) {
-                        if ( fmt->m_flags[j] & LCHAR_LOCKED_SPACING ) {
-                            // A single char flagged with this makes the whole word non tweakable
-                            word->distinct_glyphs = 0;
-                            tailing_spaces = 0; // prevent tailing spaces correction
-                            break;
+                    // Blaze: Only alignLineHorizontal needs the glyph count. Light
+                    // formatting skips alignment and the line is rebuilt for drawing.
+                    word->distinct_glyphs = word->t.len;
+                    if ( !light_formatting ) {
+                        bool seen_non_space = false;
+                        int tailing_spaces = 0;
+                        for ( int j=i-1; j >= wstart; j-- ) {
+                            if ( fmt->m_flags[j] & LCHAR_LOCKED_SPACING ) {
+                                // A single char flagged with this makes the whole word non tweakable
+                                word->distinct_glyphs = 0;
+                                tailing_spaces = 0; // prevent tailing spaces correction
+                                break;
+                            }
+                            if ( !seen_non_space && (fmt->m_flags[j] & LCHAR_IS_SPACE) ) {
+                                // We'd rather not include the space that ends most words.
+                                word->distinct_glyphs--;
+                                // But some words can be made of a single space, that we'd rather
+                                // not ignore when adjusting spacing.
+                                tailing_spaces++;
+                                continue;
+                            }
+                            seen_non_space = true;
+                            if ( fmt->m_flags[j] & (LCHAR_IS_CLUSTER_TAIL|LCHAR_IS_COLLAPSED_SPACE|LCHAR_IS_TO_IGNORE) ) {
+                                word->distinct_glyphs--;
+                            }
                         }
-                        if ( !seen_non_space && (fmt->m_flags[j] & LCHAR_IS_SPACE) ) {
-                            // We'd rather not include the space that ends most words.
-                            word->distinct_glyphs--;
-                            // But some words can be made of a single space, that we'd rather
-                            // not ignore when adjusting spacing.
-                            tailing_spaces++;
-                            continue;
+                        if ( !seen_non_space && tailing_spaces ) {
+                            word->distinct_glyphs += tailing_spaces;
                         }
-                        seen_non_space = true;
-                        if ( fmt->m_flags[j] & (LCHAR_IS_CLUSTER_TAIL|LCHAR_IS_COLLAPSED_SPACE|LCHAR_IS_TO_IGNORE) ) {
-                            word->distinct_glyphs--;
-                        }
-                    }
-                    if ( !seen_non_space && tailing_spaces ) {
-                        word->distinct_glyphs += tailing_spaces;
                     }
 
-                    if ( i - wstart == 1 && (fmt->m_flags[wstart] & LCHAR_IS_CJK) ) {
+                    if ( (fmt->m_flags[wstart] & LCHAR_IS_CJK)
+                            && (i - wstart == 1 || isClusterMark(fmt, wstart+1)) ) {
                         word->flags |= LTEXT_WORD_IS_CJK;
                     }
 
@@ -4884,7 +5217,9 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                         }
                     }
 
-                    if ( fmt->m_has_cjk && !firstWord && fmt->m_kerning_mode != KERNING_MODE_DISABLED ) {
+                    // Blaze: vertical text adds this space in alignLineHorizontalVerticalPostPass().
+                    if ( fmt->m_has_cjk && !firstWord && !is_vertical_mode && fmt->m_kerning_mode != KERNING_MODE_DISABLED
+                            && !isClusterMark(fmt, wstart) ) {
                         // At the boundary between a CJK segment and a segment of non-CJK chars, we want to
                         // add a bit of spacing, 1/4em as advised by clreq and jlreq.
                         // We explicitely don't do this if any boundary is some punctuation (CJK or not), as
@@ -4895,11 +5230,15 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                         // ensure this space by shifting word->x (otherwise, we would need instead to add
                         // a dummy word flagged as WORD_IS_PAD with a width and a min_width=0).
                         // As done in processParagraph() (see there for details), but now in visual order.
+                        // Blaze: a mark or variation selector counts as the char that it changes.
+                        int prev = wstart - 1;
+                        while ( isClusterMark(fmt, prev) )
+                            prev--;
                         if ( (fmt->m_flags[wstart] & LCHAR_IS_CJK) && !(fmt->m_flags[wstart] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
-                                     !(fmt->m_flags[wstart-1] & (LCHAR_IS_CJK|LCHAR_IS_OBJECT|LCHAR_IS_SPACE)) ) {
+                                     !(fmt->m_flags[prev] & (LCHAR_IS_CJK|LCHAR_IS_OBJECT|LCHAR_IS_SPACE)) ) {
                             // Current char is a non-flexible CJK (so, not a CJK punctuation).
                             // Previous char is not a CJK, object nor space.
-                            lUInt16 props = lGetCharProps(fmt->m_text[wstart-1]);
+                            lUInt16 props = lGetCharProps(fmt->m_text[prev]);
                             if ( !CH_PROP_IS_PUNCT(props) && !(props & CH_PROP_SPACE) ) {
                                 // Previous char is not a punctuation and not some other kind of space.
                                 // Add 1/4 of the CJK char's font size
@@ -4909,7 +5248,7 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                             }
 
                         }
-                        else if ( (fmt->m_flags[wstart-1] & LCHAR_IS_CJK) && !(fmt->m_flags[wstart-1] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
+                        else if ( (fmt->m_flags[prev] & LCHAR_IS_CJK) && !(fmt->m_flags[prev] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
                                      !(fmt->m_flags[wstart] & (LCHAR_IS_CJK|LCHAR_IS_OBJECT|LCHAR_IS_SPACE)) ) {
                             // Previous char is a non-flexible CJK (so, not a CJK punctuation).
                             // Current char is not a CJK, object nor space.
@@ -4917,7 +5256,7 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
                             if ( !CH_PROP_IS_PUNCT(props) && !(props & CH_PROP_SPACE) ) {
                                 // Current char is not a punctuation and not some other kind of space.
                                 // Add 1/4 of the CJK char's font size
-                                int spacing = ((LVFont *)fmt->m_srcs[wstart-1]->t.font)->getSize() / 4;
+                                int spacing = ((LVFont *)fmt->m_srcs[prev]->t.font)->getSize() / 4;
                                 word->x += spacing;
                                 frmline->width += spacing;
                             }
@@ -5289,29 +5628,8 @@ void addLineHorizontal( LVFormatter* fmt, int start, int end, int x, src_text_fr
         // boxes keep their height.
         if ( !css_wm_is_vertical(fmt->m_writing_mode) && fmt->m_pbuffer->page_height > 0
                 && frmline->height > fmt->m_pbuffer->page_height ) {
-            int ink_top = frmline->height;
-            int ink_bottom = 0;
-            bool text_only = true;
-            for ( int i=0; i<frmline->word_count && text_only; i++ ) {
-                const formatted_word_t * word = &frmline->words[i];
-                if ( word->flags & (LTEXT_WORD_IS_IMAGE | LTEXT_WORD_IS_INLINE_BOX) ) {
-                    text_only = false;
-                    break;
-                }
-                if ( word->flags & LTEXT_WORD_IS_PAD )
-                    continue;
-                LVFont * font = (LVFont *)fmt->m_pbuffer->srctext[word->src_text_index].t.font;
-                if ( !font ) {
-                    text_only = false;
-                    break;
-                }
-                int top = frmline->baseline + word->y - font->getBaseline();
-                if ( top < ink_top )
-                    ink_top = top;
-                if ( top + font->getHeight() > ink_bottom )
-                    ink_bottom = top + font->getHeight();
-            }
-            if ( text_only && ink_top < ink_bottom ) {
+            int ink_top, ink_bottom;
+            if ( lvtextLineFontBounds(fmt->m_pbuffer, frmline, ink_top, ink_bottom) ) {
                 int excess = frmline->height - fmt->m_pbuffer->page_height;
                 int above = ink_top > 0 ? ink_top : 0;
                 int below = frmline->height - ink_bottom > 0 ? frmline->height - ink_bottom : 0;
@@ -5606,6 +5924,22 @@ void processParagraphHorizontal( LVFormatter* fmt, int start, int end, bool isLa
         // order; the small shifts we might have on the final width vs the
         // width measured here will hopefully be compensated on the space chars.
 
+#if USE_LIBUNIBREAK == 1
+        // At fixed spacing only the first overflow and the last usable
+        // break matter. A paragraph containing objects, hard breaks or
+        // CJK spacing adjustments still needs the ordinary scan.
+        bool fixed_spacing = !fmt->m_has_cjk && !fmt->m_has_bidi && !is_css_first_line
+                && fmt->m_pbuffer->min_space_condensing_percent == 100;
+        if ( fixed_spacing && !fmt->m_simple_paragraph ) {
+            for ( int j = 0; j < fmt->m_length; ++j ) {
+                if ( fmt->m_text[j] == '\n' ||
+                        (fmt->m_flags[j] & (LCHAR_IS_OBJECT | LCHAR_IS_CJK | LCHAR_IS_FLEXIBLE_WIDTH_CJK)) ) {
+                    fixed_spacing = false;
+                    break;
+                }
+            }
+        }
+#endif
         while ( pos<fmt->m_length ) { // each loop makes a line
             // x is this line indent. We use it like a x coordinates below, but
             // we'll use it on the right in addLine() if para is RTL.
@@ -5669,6 +6003,45 @@ void processParagraphHorizontal( LVFormatter* fmt, int start, int end, bool isLa
             bool seen_first_rendered_char = false;
             bool first_line_sequance_end_reached = false; // ::first-line cloned text end reached
             int i;
+#if USE_LIBUNIBREAK == 1
+            if ( fixed_spacing
+                    && !(fmt->m_flags[pos] & LCHAR_IS_COLLAPSED_SPACE)
+                    && x + fmt->m_advance[pos]-w0 <= maxWidth ) {
+                const int limit = maxWidth + spaceReduceWidth;
+                i = pos;
+                // Check adjacent advances together, without assuming monotonicity.
+                for ( ; i <= fmt->m_length - 8; i += 8 ) {
+                    bool overflow = false;
+                    for ( int j = 0; j < 8; ++j )
+                        overflow |= x + fmt->m_advance[i+j]-w0 > limit;
+                    if ( overflow )
+                        break;
+                }
+                while ( i < fmt->m_length && x + fmt->m_advance[i]-w0 <= limit )
+                    ++i;
+                if ( i == fmt->m_length ) {
+                    lastNormalWrap = i - 1;
+                }
+                else {
+                    // Include an overhanging breakable space without advancing i.
+                    int j = i;
+                    if ( !(fmt->m_flags[i] & LCHAR_IS_SPACE) )
+                        --j;
+                    for ( ; j >= pos; --j ) {
+                        if ( !(fmt->m_flags[j] & LCHAR_ALLOW_WRAP_AFTER) )
+                            continue;
+                        // A breakable space at the paragraph end always ends the line.
+                        if ( j == fmt->m_length-1 || !(fmt->m_flags[j] & LCHAR_DEPRECATED_WRAP_AFTER) ) {
+                            lastNormalWrap = j;
+                            break;
+                        }
+                        if ( lastDeprecatedWrap < 0 )
+                            lastDeprecatedWrap = j;
+                    }
+                }
+            }
+            else
+#endif
             for ( i=pos; i<fmt->m_length; i++ ) {
                 if ( fmt->m_text[i]=='\n' ) { // might happen in <pre>formatted only (?)
                     lastMandatoryWrap = i;
@@ -5751,11 +6124,17 @@ void processParagraphHorizontal( LVFormatter* fmt, int start, int end, bool isLa
                     // spacing should be added, and it might itself serves as spacing).
                     // We're doing this now in the stream of char in logical order. We'll be doing it again
                     // in addLine() with chars possibly visually re-ordered.
-                    if ( (fmt->m_flags[i] & LCHAR_IS_CJK) && !(fmt->m_flags[i] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
-                                 !(fmt->m_flags[i-1] & (LCHAR_IS_CJK|LCHAR_IS_OBJECT|LCHAR_IS_SPACE)) ) {
+                    int prev = i - 1;
+                    while ( isClusterMark(fmt, prev) )
+                        prev--;
+                    if ( isClusterMark(fmt, i) ) {
+                        // Blaze: no space before a mark or variation selector.
+                    }
+                    else if ( (fmt->m_flags[i] & LCHAR_IS_CJK) && !(fmt->m_flags[i] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
+                                 !(fmt->m_flags[prev] & (LCHAR_IS_CJK|LCHAR_IS_OBJECT|LCHAR_IS_SPACE)) ) {
                         // Current char is a non-flexible CJK (so, not a CJK punctuation).
                         // Previous char is not a CJK, object nor space.
-                        lUInt16 props = lGetCharProps(fmt->m_text[i-1]);
+                        lUInt16 props = lGetCharProps(fmt->m_text[prev]);
                         if ( !CH_PROP_IS_PUNCT(props) && !(props & CH_PROP_SPACE) ) {
                             // Previous char is not a punctuation and not some other kind of space.
                             // Assume we'll have to add 1/4 of the CJK char's font size
@@ -5764,14 +6143,14 @@ void processParagraphHorizontal( LVFormatter* fmt, int start, int end, bool isLa
                         }
 
                     }
-                    else if ( (fmt->m_flags[i-1] & LCHAR_IS_CJK) && !(fmt->m_flags[i-1] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
+                    else if ( (fmt->m_flags[prev] & LCHAR_IS_CJK) && !(fmt->m_flags[prev] & LCHAR_IS_FLEXIBLE_WIDTH_CJK) &&
                                  !(fmt->m_flags[i] & (LCHAR_IS_CJK|LCHAR_IS_OBJECT|LCHAR_IS_SPACE)) ) {
                         // Previous char is a non-flexible CJK (so, not a CJK punctuation).
                         // Current char is not a CJK, object nor space.
                         lUInt16 props = lGetCharProps(fmt->m_text[i]);
                         if ( !CH_PROP_IS_PUNCT(props) && !(props & CH_PROP_SPACE) ) {
                             // Current char is not a punctuation and not some other kind of space.
-                            LVFont * fnt = (LVFont *)fmt->m_srcs[i-1]->t.font;
+                            LVFont * fnt = (LVFont *)fmt->m_srcs[prev]->t.font;
                             spaceReduceWidth -= fnt->getSize() / 4;
                         }
                     }
@@ -6160,23 +6539,24 @@ void processParagraphHorizontal( LVFormatter* fmt, int start, int end, bool isLa
             // Best position to end this line found.
             bool hasInlineBoxes = firstInlineBoxPos >= 0 && firstInlineBoxPos < endp;
             addLineHorizontal( fmt, pos, endp, x, para, pos==0, wrapPos>=fmt->m_length-1, preFormattedOnly, isLastPara, hasInlineBoxes);
-            pos = wrapPos + 1; // start of next line
+            int nextPos = wrapPos + 1;
 
             #if (USE_LIBUNIBREAK==1)
-            // (Only when using libunibreak, which we trust decisions to wrap on hyphens.)
-            if ( fmt->m_srcs[wrapPos]->lang_cfg->duplicateRealHyphenOnNextLine() && pos > 0 && pos < fmt->m_length-1 ) {
+            // Blaze: a forced break after a lone hyphen must still advance.
+            if ( endp > pos + 1 && nextPos < fmt->m_length-1 && fmt->m_srcs[wrapPos]->lang_cfg->duplicateRealHyphenOnNextLine() ) {
                 if ( fmt->m_text[wrapPos] == '-' || fmt->m_text[wrapPos] == UNICODE_HYPHEN ) {
-                    pos--; // Have that last hyphen also at the start of next line
+                    nextPos--; // Have that last hyphen also at the start of next line
                            // (small caveat: the duplicated hyphen at start of next
                            // line won't be part of the highlighted text)
                     // And forbid a break after this duplicated hyphen (this avoids
                     // a possible infinite loop and out of memory when no allowed
                     // wrap is found on next line, as we would continuously AddLine()
                     // lines with only this hyphen)
-                    fmt->m_flags[pos] &= ~LCHAR_ALLOW_WRAP_AFTER;
+                    fmt->m_flags[nextPos] &= ~LCHAR_ALLOW_WRAP_AFTER;
                 }
             }
             #endif
+            pos = nextPos;
         }
 
     }
@@ -6677,7 +7057,88 @@ static void drawBorder(LVDrawBuf * buf, int x0, int x1, int y, int h, ldomNode *
 // inflation handling, per-slot offset recording hooks).  Vertical-specific
 // branches are guarded by `is_vertical`.
 // -----------------------------------------------------------------------------
-void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * marks, ldomMarkedRangeList *bookmarks )
+// Blaze: an accent in another element than its letter, as in é with its accent in a <span>,
+// is drawn on its own. Returns how far to move it to be in the middle of the letter.
+static int getDetachedAccentShift( formatted_text_fragment_t * pbuffer, formatted_line_t * frmline, int index )
+{
+    formatted_word_t * word = &frmline->words[index];
+    formatted_word_t * prev = &frmline->words[index-1];
+    if ( word->t.len != 1 || prev->t.len == 0
+            || (prev->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX|LTEXT_WORD_IS_PAD)) )
+        return 0;
+    src_text_fragment_t * src = &pbuffer->srctext[word->src_text_index];
+    src_text_fragment_t * prev_src = &pbuffer->srctext[prev->src_text_index];
+    const lChar32 letter = prev_src->t.text[prev->t.start + prev->t.len - 1];
+    LVFont::glyph_info_t accent;
+    if ( letter == ' ' || !((LVFont *)src->t.font)->getGlyphInfo(src->t.text[word->t.start], &accent, 0) )
+        return 0;
+    return -((LVFont *)prev_src->t.font)->getCharWidth(letter) / 2 - accent.originX - accent.blackBoxX / 2;
+}
+
+// Blaze: find the first and last visible word of a line. Returns false if it shows no text. Ruby is
+// an inline box that holds text. The text of any other inline box has lines of its own.
+static bool visibleTextExtent( const formatted_text_fragment_t * pbuffer, const formatted_line_t * frmline,
+        int & start, int & end )
+{
+    bool found = false;
+    for ( int i = 0; i < frmline->word_count; i++ ) {
+        const formatted_word_t & word = frmline->words[i];
+        src_text_fragment_t * src = &pbuffer->srctext[word.src_text_index];
+        if ( (src->flags & LTEXT_HAS_EXTRA) && getLTextExtraProperty(src, LTEXT_EXTRA_CSS_HIDDEN) )
+            continue;
+        if ( word.flags & LTEXT_WORD_IS_INLINE_BOX ) {
+            if ( widensColumn((ldomNode *)src->object) )
+                continue;
+        }
+        else if ( word.flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_PAD) )
+            continue;
+        else {
+            bool blank = true;
+            for ( int j = 0; j < word.t.len && blank; j++ ) {
+                const lChar32 c = src->t.text[word.t.start + j];
+                blank = (lGetCharProps(c) & CH_PROP_SPACE) || c == UNICODE_CJK_IDEOGRAPHIC_SPACE
+                        || c == UNICODE_ZERO_WIDTH_SPACE || c == UNICODE_ZERO_WIDTH_NO_BREAK_SPACE
+                        || c == UNICODE_WORD_JOINER;
+            }
+            if ( blank )
+                continue;
+        }
+        const int left = (int)frmline->x + word.x;
+        const int right = left + word.width;
+        start = found ? std::min(start, left) : left;
+        end = found ? std::max(end, right) : right;
+        found = true;
+    }
+    return found;
+}
+
+// Blaze: tell the host where a line is. `origin` is the paragraph's start on the inline axis.
+static void reportTextLine( LVDrawBuf * buf, ldomNode * block, const formatted_text_fragment_t * pbuffer,
+        const formatted_line_t * frmline, bool vertical, int origin, int edge )
+{
+    int textStart, textEnd;
+    if ( !visibleTextExtent(pbuffer, frmline, textStart, textEnd) )
+        return;
+    int start = 0;
+    int end = pbuffer->width;
+    // This includes the floats of other blocks that reach into this one.
+    for ( int i = 0; i < pbuffer->floatcount; i++ ) {
+        const embedded_float_t * flt = pbuffer->floats[i];
+        if ( flt->y >= (int)(frmline->y + frmline->height) || flt->y + (int)flt->height <= (int)frmline->y )
+            continue;
+        if ( flt->is_right )
+            end = std::min(end, (int)flt->x);
+        else
+            start = std::max(start, flt->x + (int)flt->width);
+    }
+    lvTextLine line = { block, vertical, origin + start, origin + end,
+                        origin + textStart, origin + textEnd,
+                        start > 0, end < (int)pbuffer->width, edge };
+    buf->OnTextLine(line);
+}
+
+void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * marks, ldomMarkedRangeList *bookmarks,
+                           ldomNode * block )
 {
     int i, j;
     formatted_line_t * frmline;
@@ -6824,7 +7285,9 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
             bool vertical_line_has_image = false;
             if ( is_vertical ) {
                 for ( int wi = 0; wi < frmline->word_count; wi++ ) {
-                    if ( frmline->words[wi].flags & LTEXT_WORD_IS_IMAGE ) {
+                    const formatted_word_t & wide = frmline->words[wi];
+                    if ( (wide.flags & LTEXT_WORD_IS_IMAGE) || ((wide.flags & LTEXT_WORD_IS_INLINE_BOX)
+                            && widensColumn((ldomNode *)m_pbuffer->srctext[wide.src_text_index].object)) ) {
                         vertical_line_has_image = true;
                         break;
                     }
@@ -7172,6 +7635,10 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                 }
             }
 
+            if ( block && buf->WantsTextLines() )
+                reportTextLine( buf, block, m_pbuffer, frmline, is_vertical, is_vertical ? y : x,
+                    is_vertical ? line_x - (int)frmline->height : line_y + (int)frmline->baseline );
+
             // process marks
 #ifndef CR_USE_INVERT_FOR_SELECTION_MARKS
             if ( marks!=NULL && marks->length()>0 ) {
@@ -7301,6 +7768,10 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                                     image_in_ruby_base = true;
                                     break;
                                 }
+                                // Blaze: a float that began on the page before stays there. Pulled
+                                // onto this page, it would cover the text.
+                                if ( ancestor->getNodeId() == el_floatBox )
+                                    column_clip_right = 0;
                             }
                             int image_y = y;
                             int ruby_base_offset_removed = 0;
@@ -7551,6 +8022,7 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                     // if (word->flags & LTEXT_WORD__AVAILABLE_BIT_16__ ) drawFlags |= LTEXT_TD_OVERLINE;
                     int x0, y0, w, h;
                     bool vert_skip_draw = false;
+                    LVFontRef tcy_font; // Blaze: a smaller font for wide tate-chu-yoko
                     bool word_is_latin_in_vertical = false;
                     bool word_is_vert_mark = false;
                     bool word_is_exact_hanging = false;
@@ -7572,7 +8044,7 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                             // flags, and updates vstate (vert_min_next_x etc.).
                             applyVerticalWordDraw(m_pbuffer, frmline, srcline, word, font,
                                 y, line_x, clip, vertical_line_has_image, drawFlags, vstate,
-                                x0, y0, vert_skip_draw,
+                                x0, y0, vert_skip_draw, tcy_font,
                                 word_is_latin_in_vertical, word_is_vert_mark,
                                 word_is_exact_hanging);
                             if (getenv("CRE_LOG_VERT_MARKS") && !vert_skip_draw) {
@@ -7653,6 +8125,9 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                                 drawFlags &= ~LTEXT_TD_OVERLINE;
                         }
                         vertical_decoration_owner = metrics.owner;
+                        // Blaze: superscript and subscript would move into the line.
+                        const int script_shift = getVerticalScriptShift(srcline,
+                                frmline->height, font->getSize());
                         if ( vertical_decoration_owner == last_vertical_decoration_owner
                                 && last_vertical_decoration_end >= 0 ) {
                             text_decoration_back_gap = word->x
@@ -7660,7 +8135,7 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                         }
                         if ( drawFlags & LTEXT_TD_OVERLINE ) {
                             // A vertical overline is the left-side sideline.
-                            h = metrics.inline_start;
+                            h = metrics.inline_start + (script_shift < 0 ? script_shift : 0);
                             text_decoration_back_gap = overline_back_gap;
                         }
                         else {
@@ -7669,7 +8144,8 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                             // at the border's inner edge so the two CSS strokes
                             // overlap instead of becoming adjacent rules.
                             h = metrics.inline_end
-                                    - metrics.inline_end_border_width;
+                                    - metrics.inline_end_border_width
+                                    + (script_shift > 0 ? script_shift : 0);
                         }
                         if ( metrics.thickness > 0 ) {
                             if ( metrics.thickness > 0xFF )
@@ -7718,7 +8194,14 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                                 && vertical_decoration_owner )
                             ltext_set_vert_decoration_trace_context(
                                     vertical_decoration_owner->getDataIndex(), str[0]);
-                        int _adv = !vert_skip_draw ? font->DrawTextString(
+                        if ( j > 0 && str[0] >= 0x0300 && str[0] <= 0x036F ) {
+                            const int accent_shift = getDetachedAccentShift(m_pbuffer, frmline, j);
+                            if ( word_is_latin_in_vertical )
+                                y0 += accent_shift;
+                            else if ( !is_vertical )
+                                x0 += accent_shift;
+                        }
+                        int _adv = !vert_skip_draw ? (tcy_font.isNull() ? font : tcy_font.get())->DrawTextString(
                             buf,
                             x0,
                             y0,
@@ -7758,7 +8241,7 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                     // Blaze: extracted vertical-mode emphasis marks (kenten/bouten).
                     if ( is_vertical && !vert_skip_draw ) {
                         drawVerticalEmphasisMarks(buf, frmline, srcline, word, font,
-                            y, line_x, clip, vstate);
+                            m_pbuffer->strut_height, y, line_x, clip);
                     }
                     /* To display the added letter spacing % at end of line
                     if (j == frmline->word_count-1 && word->added_letter_spacing ) {
@@ -7895,11 +8378,19 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
         int top_overflow = node_fmt.getTopOverflow();
         int bottom_overflow = node_fmt.getBottomOverflow();
 
-        if (y + flt->y - top_overflow < clip.bottom && y + flt->y + (int)flt->height + bottom_overflow > clip.top) {
+        // Blaze: vertical text swapped x and y above. DrawDocument() expects them
+        // unswapped, and its y axis runs from the right edge of the page to the left.
+        const int inline_pos = is_vertical ? y : x;
+        const int block_pos = is_vertical ? x : y;
+        const int anchor = draw_extra_info && draw_extra_info->vert_column_clip_right
+                ? draw_extra_info->vert_column_clip_right : clip.right;
+        const int block_start = is_vertical ? anchor - clip.right : clip.top;
+        const int block_end = is_vertical ? anchor - clip.left : clip.bottom;
+        if (block_pos + flt->y - top_overflow < block_end && block_pos + flt->y + (int)flt->height + bottom_overflow > block_start) {
             // DrawDocument() parameters (y0 + doc_y must be equal to our y,
             // doc_y just shift the viewport, so anything outside is not drawn).
-            int x0 = x + flt->x;
-            int y0 = y + flt->y;
+            int x0 = inline_pos + flt->x;
+            int y0 = block_pos + flt->y;
             int doc_x = 0 - flt->x;
             int doc_y = 0 - flt->y;
             int dx = m_pbuffer->width;

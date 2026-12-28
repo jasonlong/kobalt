@@ -8,7 +8,8 @@ New books start with the text style of the last book read.
 - Text size ranges from 6 to 48 pt.
   - Dragging snaps to evenly spaced marks at 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 40 and 48 pt.
   - The plus and minus buttons change size by half a point when the current size is below 32 pt, and by one point at 32 pt or above. One-point steps preserve half-point offsets in existing books.
-- Margins are set in units of a 300 ppi pixel from 0 to 120, so both look the same on every screen. Kobalt saves them globally in 300 ppi units.
+  - A book stores its size in whole device pixels. The label shows the whole, half or quarter point that gives those pixels.
+- Kobalt saves margins for all books in units of one pixel at 300 ppi. A given value keeps the same physical size across screens.
 - Text and Layout open over the current page without waiting for a preview.
   - After the panel paints, Kobalt prepares the current-section preview in the background. This does not replace or refresh the reading page. A setting change uses that preview and applies when the panel closes.
   - The controls stay enabled while the preview opens or renders. A drag applies its final value on release, and a change made before the preview opens waits for it.
@@ -18,6 +19,11 @@ New books start with the text style of the last book read.
 - Font, size, extra weight, spacing, alignment and hyphenation are saved per book. Margins apply to every book.
 - Line spacing ranges from 100% to 300% of the font size.
   - Dragging snaps to evenly spaced marks at 100%, 110%, 120%, 130%, 140%, 150%, 175%, 200%, 250% and 300%. The plus and minus buttons change it by one percentage point.
+- Turn on More text size and line spacing options in System > Nitpicks > Typography for finer control. It is off by default.
+  - The plus and minus buttons change text size by a quarter point at every size. Below 288 ppi, a quarter point can be less than one pixel. The buttons then skip sizes that look the same, so every press changes the text. Dragging keeps the same marks.
+  - Line spacing starts at 80%, with extra marks at 80% and 90%. Letters of neighbouring lines can touch or overlap below 100%. With little or no page margin, the page edge can cut the letters of the first and last line.
+  - The choice changes only the controls. When you turn it off, books and presets keep their size and spacing, and the Text panel shows them. The next press of plus or minus goes to the nearest normal size. From a spacing below 100%, plus goes to 100% and minus does nothing.
+- Line spacing is saved as a whole percentage.
   - Older saved spacing is converted once to preserve its approximate appearance: 122% becomes 150%, other values are squared and divided by 100, rounded to a whole percent and capped at 300%.
 - For a selected variable font with a weight axis, Variable weight selects its designed weight within the font's supported range and reflows the page. Thickness adjusts outlines for every font without changing pagination. It ranges from 0 to +12, with a slider mark and a plus/minus adjustment at every integer.
 - If you select a reading font or Kobalt substitutes an unavailable publisher font, light text uses the regular weight or your chosen Variable weight. Heavier weights and italic styling stay available. Publisher Fonts preserves light text when the book's named font is available. [Book normalization](book-styles.md) can normalize light publisher text and raise a selected variable weight below regular.
@@ -45,7 +51,7 @@ New books start with the text style of the last book read.
 
 - Exit waits for a pending appearance preview and its application before saving the reading position.
   - If the preview cannot open, or the engine rejects the change, Exit can still close the book with the last usable appearance. A settings-file write failure keeps the draft open for a retry.
-  - Any failed reader settings save shows a Disk Write Error dialog. Changes that could not be saved stay unapplied.
+  - Any failed reader settings save shows a Disk Write Error dialog. Changes that could not be saved stay unapplied. While Settings closes, the dialog also offers [Discard changes](settings.md).
 
 - A full-size SVG that is the only content in a chapter fills the reading area and follows its SVG aspect-ratio and alignment settings.
   - A full-height table that is the only content in a chapter also uses the reading area, including vertically centred verse. Images and tables alongside other content keep their ordinary layout. Tables at chapter starts retain their chapter break with either spacing preference.
@@ -56,7 +62,7 @@ New books start with the text style of the last book read.
   - It does not save margins or Styling. The built-in presets are Kobalt, Bookish, Modern, Classic and Editorial. Kobalt matches the book defaults. Editorial uses those settings with Amaron. Bookish uses NV Ancizar Serif at 11.5 pt, with 140% line spacing and two steps of extra thickness.
   - Modern is the text of Kobalt in NV Jost. Classic uses NV Garamond at 11.5 pt, with 145% line spacing and two steps of extra thickness. People can rename or delete them.
   - Settings > Defaults > Restore default presets asks first, then brings the examples back as they shipped, after the user's presets, when Settings closes.
-  - It keeps the user's own presets; when the list would pass the limit, only the examples that fit return. A profile that already has a saved list keeps it. Kobalt keeps up to eight presets. New presets go first.
+  - It keeps the user's own presets; when the list would pass the limit, only the examples that fit return. A profile that already has a saved list keeps it. Kobalt keeps up to 48 presets. New presets go first.
   - Using, updating or renaming a preset keeps its position. Custom presets appear before the bundled examples. Older saved lists keep their custom presets in their existing relative order.
 
 - The Text panel starts with a grey Text presets bar under its top rule.
@@ -78,8 +84,8 @@ New books start with the text style of the last book read.
 - The reader renders each sample in the background with the preset's font, size, line spacing and alignment. The grid scales the sample to the tile width, so the text can look larger or smaller than it does in the book. Portrait previews show a bold chapter heading above the paragraph. Landscape previews show only the paragraph.
   - A page renders each sample once and shows its samples together in one screen update.
   - Finished tiles stay in memory and in a disposable cache on storage, so they render once for a given screen size, theme, font set and sample settings, across books and restarts.
-- When a book shows its first page, the reader prepares the grid's first page: it reads the tiles from storage, or renders the missing ones one at a time while the reader is idle.
-  - Opening All then shows a complete page in one screen update. Opening All before that has finished, or turning to another page, shows the grid first and the tiles together when they are ready.
+- Opening a book draws no preset tiles. When you save a preset, the reader prepares its preview. An open grid prepares only its visible tiles.
+  - If all visible tiles are in memory, the grid shows them immediately. Otherwise it shows the grid first, then all the previews together in one screen update.
 - Tap a tile to apply it, or hold it for its actions: an edit cell in the menu header renames the preset, and the rows are Update from current text and Delete preset.
 - Save Current Text is always the first tile on the first page. It opens the name dialog, including when the text matches a saved preset. At the preset limit, it explains that a preset must be deleted first.
 - Settings > Defaults > Text for new books uses the same grid, with Book default and Same as last book before the presets. A phone in landscape shows two tiles side by side so the sample can show line spacing. Editing or deleting a preset does not change books that used it.
@@ -117,7 +123,7 @@ New books start with the text style of the last book read.
 - System Fonts lists TrueType and OpenType fonts installed with the firmware, including Kobo's compressed `QTD` fonts.
   - Encrypted `QTE` fonts are unavailable in the public reader. Kobalt keeps decoded copies in temporary storage for the renderer and font-name previews. It does not change the firmware files or include Kobo fonts in its packages. Unreadable fonts are skipped.
   - Firmware 4 uses Kobalt's private font renderer for font-name previews to avoid loading reading fonts through Qt 5.2. Bundled and sideloaded fonts remain available. Display names omit the `NV ` prefix; saved selections keep the original family name.
-- Publisher Fonts keeps the book's own font declarations.
+- Publisher Fonts keeps the book's own font declarations. If you select a reading font, it also applies to headings and drop caps. The book still controls the size and placement of drop caps unless you [normalize opening letters](book-styles.md).
 
 - Sideloaded fonts can sit directly in `/mnt/onboard/fonts` or in folders up to two levels below it, such as `fonts/Family/static/`. Deeper folders, hidden files and folders, and Kobo's wrapped fonts, such as those in `fonts/kobo/`, are skipped.
 
@@ -158,7 +164,7 @@ New books start with the text style of the last book read.
   - Named publisher fonts and embedded fonts keep precedence. Without a custom choice, books with embedded fonts keep the existing publisher behavior, including previews of chapters without embedded fonts. A selected reading font overrides serif, sans-serif and named publisher families.
   - Code uses the selected monospace fallback, including under an explicit reading font. MathML keeps Noto Sans Math. Missing fallback fonts return to the bundled default when a book opens.
 
-- Settings > Styling groups its choices under Words and letters, Paragraphs, Page breaks, Book normalization and Book content. Words and letters contains Word spacing, Justification tracking and Hanging punctuation. Page breaks contains Widows and orphans, Page spacing and Pages to adjust.
+- Settings > Styling groups its choices under Words and letters, Paragraphs, Page breaks, Book normalization and Book content. Words and letters contains Word spacing, Justification tracking, Hanging punctuation and [Lines below text](#lines-below-text). Page breaks contains Widows and orphans, Page spacing and Pages to adjust.
 - Each row has an icon, describes its effect and names its current choice.
   - Tap a row to open its sheet. The sheet is wider than other settings popups, with the usual clearance at the screen edges. It shows a preview, a segmented control or slider, a description of the selected option and a note.
   - The description keeps the height of the longest option's text, so the controls below it stay in place. The sheet stays open while you choose, so you can compare the options. Close it with its close button or by tapping outside.
@@ -205,7 +211,7 @@ New books start with the text style of the last book read.
   - Portrait and landscape keep their own previews, at most 6 MiB of image data each; above that, the preview used longest ago leaves first. Pages that are grey in every pixel take one byte per pixel.
   - The previews leave memory when the book closes.
 
-- Styling previews use prose from Alice’s Adventures in Wonderland, chapter I. `assets/samples/words-and-letters.html` supplies Word spacing and Justification tracking. `assets/samples/layout.html` supplies Paragraph adjustments.
+- Styling previews use prose from Alice’s Adventures in Wonderland, chapter I. `assets/samples/words-and-letters.html` supplies Word spacing, Justification tracking and Lines below text. `assets/samples/layout.html` supplies Paragraph adjustments.
   - Keep valid XHTML, with paragraphs and headings directly inside `<body>`. Inline emphasis is supported. The source credit is in each file.
   - The page-break illustrations use `src/app/reader/settings/style_illustration_layouts.h`, which stores typed text and position tables from the original layout sample at 1072 × 1448 pixels with Libron at 46 pixels and 140% line spacing.
   - Words and lines are shared by pages, and pages are shared by setting combinations. Changing the XHTML does not change these fixed illustrations. Each word records a shared text index, horizontal position and italic flag.
@@ -220,6 +226,30 @@ New books start with the text style of the last book read.
 - Custom spacing replaces vertical margins and padding on ordinary text paragraphs; custom indentation replaces their first-line indent. Headings, centered text, illustrations, quotations, lists, tables, notes, recognized verse and decorated or preformatted blocks keep their formatting. Unrecognized publisher markup can still need custom CSS.
   - Custom spacing keeps the publisher's margins and padding on named scene breaks and on paragraphs with unusually large top gaps compared with their neighbors.
 - Paragraph adjustments apply to every book when Settings closes. Styling preview modals stay centered and are no wider than a seven-inch portrait screen, scaled for display density, including on larger landscape screens.
+
+### Lines below text
+
+In Settings > Styling > Words and Letters, Lines below text draws a line below each line of text, like on ruled paper. It is off by default and applies to all books when Settings closes.
+
+- The sheet has four choices. Its preview shows up to three lines in the book's current typography, on a page as wide as the sheet. The other choices are disabled while the style is Off.
+  - The style is Off, Solid or Dotted.
+  - Shade is one of five grays, from very light to black. The middle one is the default. The dots use a darker gray than a solid line of the same shade, because they cover a quarter of its length. Dark mode inverts the shade.
+  - Width is Text, Margins or Page. Margins is the default. Text stops where the words stop, and Page runs to the edges of the screen.
+  - Move down is None, +1 pt, +2 pt or +3 pt. None is the default. It moves the lines away from the text by that distance, which is 4, 8 or 13 pixels at 300 ppi. In vertical text the lines move left.
+- The lines are part of the page image. They change no line break, page break or position, and the reader keeps the layout when you change them.
+- A line is 2 pixels thick at 300 ppi and 1 pixel at 212 ppi. The grays are steps of a 16-level panel.
+- Without Move down, a rule sits where the font draws an underline. A link or underlined word then covers the rule instead of getting a second line next to it. Larger or smaller words inside a line do not move the rule.
+
+These rules decide which lines get a rule:
+
+- Every line that shows text has one, at the same width for headings, quotes, lists, verse, code, centered text and right-to-left text. Indented rules would look like a mistake on a ruled page.
+- Blank lines, the space between paragraphs and the bottom of a page have none. The spacing in books varies, so rules there would not line up with the text.
+- A line with only an image has none. A line with text and an image has one, behind the image.
+- Tables have none, because cells can have borders of their own. Ruby text and floats, such as drop caps and side notes, have none.
+- Text beside a float has a rule that stops at the float. Text in a box with a border or background has a rule inside the box. Move down can put the last rule on or below the border.
+- In two columns, each column has its own rules. Page adds the outer margins but not the space between the columns, because lines in the two columns can be at different heights.
+- In vertical text, the rule is at the left of the column of characters. Ruby of the next column can overlap it.
+- Highlights and selections are drawn over the rules.
 
 ## Text rendering
 
@@ -240,8 +270,9 @@ New books start with the text style of the last book read.
 - Dark mode inverts gray and faintly tinted text on gray backgrounds. Text on colored backgrounds keeps its publisher colors and contrast. More saturated text and ordinary illustrations keep their colors.
 
 - Code (`pre`, `code`, `kbd`, `samp` and `tt`) uses IBM Plex Mono, also when you choose a reading font.
-  - If the reading font has no glyph for a character, Noto Serif supplies it, then Noto Naskh Arabic and Noto Serif fonts for Hebrew, Armenian, Georgian, Devanagari, Bengali, Tamil and Thai, followed by Noto Sans Math and Noto Serif CJK.
+  - If the reading font has no glyph for a character, Noto Serif supplies it, then Noto Naskh Arabic and Noto Serif fonts for Hebrew, Armenian, Georgian, Devanagari, Bengali, Tamil and Thai, followed by Noto Sans Math, Noto Serif CJK and Noto Emoji.
   - Script fonts precede Math so letter shaping uses the text font. Math precedes CJK so shared mathematical symbols use the math font. These fonts cover Greek, Cyrillic, phonetic symbols, mathematics, Chinese, Japanese, Korean, Arabic, Hebrew, Armenian, Georgian, Hindi, Bengali, Tamil and Thai.
+  - Noto Emoji draws emoji in one color, including joined emoji and flags. It comes after CJK, so a symbol that another bundled font has, such as `♥` or `☎`, keeps that form. The font picker does not list it.
   - Non-CJK text uses bundled bold faces where available. Noto Serif and Noto Serif Tamil also include italic and bold italic faces. CJK and math keep their regular faces. Automatic fallback applies these families for all reading-font choices.
 
 - Noto Serif CJK uses the book's language and inline `lang` attributes to select regional glyph forms. Text without a recognized CJK language uses Japanese forms. The bundled Regular collection includes Japanese, Korean, Simplified Chinese, Traditional Chinese and Hong Kong Chinese faces. Font coverage does not enable vertical layout.
@@ -268,9 +299,10 @@ New books start with the text style of the last book read.
   - It does not change the book text, which has its own weight setting.
   - The interface adds 3/256 em to each stroke with the same FreeType emboldening as three steps of the reading weight, and keeps every letter's advance, so no text moves or wraps differently.
   - Displayed app text uses Kobalt’s GUI-thread FreeType, HarfBuzz and FriBidi renderer, including Latin text, dictionary definitions, footnotes, previews and license pages. It owns font metrics, wrapping and pagination. Qt parses rich-text markup without loading external resources.
-  - Reading-font bytes remain available even when Qt cannot register a face. Bold and italic are synthesized when the selected face lacks them. The book renderer keeps its separate worker-owned font manager. Opening the standalone Library does not register the full reading font collection with Qt.
-  - Editable search and dictionary lookup fields and native operating-system controls retain Qt rendering.
-  - Kobalt registers the bundled IBM Plex Sans, IBM Plex Mono and Instrument Serif with Qt unchanged for these controls, so they draw in the regular weight without the added strokes. Optically centered UI labels, including Exit Kobalt, use the same added weight.
+  - Reading-font bytes remain available even when Qt cannot register a face. Bold and italic are synthesized when the selected face lacks them. The book renderer keeps its separate worker-owned font manager. Opening the Kobalt Library does not register the full reading font collection with Qt.
+  - Text fields and the note editor use the same library and fallback faces as labels, so typed text shows in every script that Kobalt has a face for. See [Text fields](interface.md#text-fields).
+  - Native operating-system controls keep Qt rendering.
+  - Kobalt registers the bundled IBM Plex Sans, IBM Plex Mono and Instrument Serif with Qt unchanged for native controls, and for text fields drawn before the private faces are ready. Qt draws them in the regular weight without the added strokes. Optically centered UI labels, including Back, use the same added weight.
   - Font samples use their explicit preview weight. Search excerpts in the book’s font keep their weight.
 
 - Text controls save the font, size, weight, optical size, line spacing, alignment and hyphenation per book.
@@ -278,7 +310,9 @@ New books start with the text style of the last book read.
   - Before migration, the last text-style snapshot supplies the current margins. If no global header/footer or orientation choice exists, the first opened book supplies its old choice. Margins are stored in 300 ppi units and converted to the current screen density.
   - The advanced text options in Settings remain global. Android continues to follow system rotation.
 
-- Page layout has left/right and top/bottom margin sliders. Each slider changes both margins in its pair together. Both sliders have marks and drag stops at every 12 margin units. The plus and minus buttons change the margin by 3 units.
+- Page layout has horizontal and vertical margin sliders. Each slider changes both margins in its pair together. The plus and minus buttons change the margin by 3 units. Dragging stops every 12 units and at the maximum.
+  - Both sliders show about ten intervals. Each margin ranges from zero to one quarter of the screen’s shorter edge, rounded down to a multiple of 3 units. Rotating the reader keeps the same value and limit. If copied settings exceed the limit, Kobalt saves the smaller value when you open a book.
+  - After the header, footer and progress bar take their space, Kobalt reduces the top and bottom margins if necessary to leave room for about three lines at the current text size and line spacing. If the lines need more than the available height, Kobalt uses zero vertical margins. The slider keeps the selected value so the full margins return when there is enough room.
 - Rotation controls ignore input while layout recalculates and keep their current appearance, avoiding an extra refresh for temporary disabled styling. Top and bottom margins add space inside the reading area after the header and footer have reserved their space. The shared margin choice replaces old per-book insets.
 - Page layout also has orientation and the Header and footer row. When the book progress line is shown, the footer text uses the same edge spacing as the header.
 - On Kobo devices with an orientation sensor, the rotation choices are Portrait, Landscape and Both.

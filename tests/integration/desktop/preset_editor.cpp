@@ -1,5 +1,10 @@
+#include "app/reader/settings/text_presets_controller.h"
+#include "app/reader/settings/text_preset_gallery.h"
+#include "app/reader/settings/text_preset_style.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "suite.h"
 #include "platform/api/keyboard_state.h"
+#include "platform/api/reader_root.h"
 
 #include "fixture.h"
 
@@ -40,6 +45,35 @@ void DesktopTests::settingsTextPresetName()
         if (key->property("keyboard.character").toString().compare("b", Qt::CaseInsensitive) == 0)
             letter = key;
     QVERIFY(letter);
+    // Rotation places the keyboard again and keeps the card above it.
+    auto *dialog = fixture.widget("textPresetName");
+    const auto portrait = keyboard->geometry();
+    const auto size = dialog->size();
+    dialog->resize(size.height(), size.width());
+    QCoreApplication::processEvents();
+    QCOMPARE(keyboard->geometry().bottomRight(), dialog->rect().bottomRight());
+    QCOMPARE(keyboard->width(), dialog->width());
+    auto *saveName = fixture.widget("textPresetNameSave");
+    QVERIFY(saveName->mapTo(dialog, saveName->rect().bottomLeft()).y() < keyboard->y());
+    dialog->resize(size);
+    QCoreApplication::processEvents();
+    QCOMPARE(keyboard->geometry(), portrait);
+    // A system keyboard reports its size later, without a new size for the dialog.
+    auto *root = kobalt::platform::readerRoot(dialog);
+    const auto reported = kobalt::platform::keyboardBounds(root);
+    auto taller = reported;
+    taller.setTop(saveName->mapTo(root->window(), QPoint()).y());
+    kobalt::platform::setKeyboardBounds(root, taller);
+    QCoreApplication::processEvents();
+    QVERIFY(saveName->mapTo(root->window(), saveName->rect().bottomLeft()).y() < taller.y());
+    // Hide the keyboard before the queued layout pass for its new size.
+    kobalt::platform::setKeyboardBounds(root, reported);
+    kobalt::platform::setKeyboardBounds(root, {});
+    QCoreApplication::processEvents();
+    auto *card = static_cast<kobalt::ui::ModalOverlay *>(dialog)->card();
+    QCOMPARE(card->geometry().center(), dialog->rect().center());
+    kobalt::platform::setKeyboardBounds(root, reported);
+    QCoreApplication::processEvents();
     QVERIFY(fixture.click(letter));
     QCOMPARE(input->text().toLower(), QString("b"));
     // Nickel deselects synchronously before it delivers the key event.
@@ -91,6 +125,126 @@ void DesktopTests::settingsTextPresetName()
     QTRY_VERIFY(!fixture.visible("textPresetGallery"));
     QTRY_COMPARE(fixture.widget("textPresetToggle")->accessibleDescription(), QString("Evening"));
     QCOMPARE(saved(), order);
+}
+
+// Edit the default preset at the limit, cancel deletion, then free its slot and open a new book.
+void DesktopTests::settingsTextPresetActions()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    auto options = storage::readJson(fixture.paths.preferences());
+    auto full = textpresets::examples();
+    while (full.size() < textpresets::maximumCount) {
+        auto entry = full.first();
+        entry.example = false;
+        entry.id = QString("custom-%1").arg(full.size());
+        entry.name = QString("Custom %1").arg(full.size());
+        entry.quarterPoints = 60;
+        full.prepend(entry);
+    }
+    const auto id = full.first().id;
+    textpresets::store(options, full);
+    options[textpresets::newBookKey] = id;
+    options[appearance::inheritTextLayoutKey] = false;
+    QVERIFY(storage::writeJson(fixture.paths.preferences(), options));
+    const auto saved = [&] {
+        return textpresets::load(storage::readPreferencesOnly(fixture.paths.preferences()).object);
+    };
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(fixture.readingReady());
+    QCOMPARE(textpresets::capture(fixture.state()).quarterPoints, 60);
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("navigationText"));
+    QVERIFY(fixture.press("navigationText"));
+    QTRY_VERIFY(fixture.visible("appearanceLarger"));
+    QVERIFY(fixture.press("appearanceLarger"));
+    QTRY_VERIFY(fixture.state().value("preview_ready").toBool()
+                && !fixture.state().value("preview_busy").toBool());
+    if (!fixture.visible("textPresetAll"))
+        QVERIFY(fixture.press("textPresetToggle"));
+    QTRY_VERIFY(fixture.visible("textPresetAll"));
+    QVERIFY(fixture.press("textPresetAll"));
+    QTRY_VERIFY(fixture.visible("textPresetGrid"));
+    auto *grid = fixture.widget("textPresetGrid");
+    const QPoint save(grid->width() / 4, grid->height() / 6);
+    const QPoint custom(3 * grid->width() / 4, grid->height() / 6);
+    const auto actions = [&] {
+        return QTest::qWaitFor([&] { return grid->isEnabled(); })
+                && fixture.holdDrag(grid, custom, custom, [&] {
+                       return QTest::qWaitFor([&] { return fixture.visible("textPresetActions"); });
+                   });
+    };
+    QVERIFY(fixture.click(grid, save));
+    QTRY_VERIFY(fixture.visible("textPresetLimitOk"));
+    QVERIFY(fixture.press("textPresetLimitOk"));
+    QTRY_VERIFY(!fixture.visible("textPresetLimit"));
+    QCOMPARE(saved(), full);
+    auto *gallery = static_cast<reader::TextPresetGallery *>(fixture.widget("textPresetGallery"));
+    const auto firstPage = gallery->visibleIds();
+    QVERIFY(fixture.drag(grid, custom, save));
+    QTRY_VERIFY(gallery->visibleIds() != firstPage);
+    QVERIFY(!QTest::qWaitFor([&] { return fixture.visible("textPresetActions"); },
+                             2 * reader::presetStyle::holdMilliseconds));
+    QVERIFY(fixture.press("textPresetGalleryPrevious"));
+    QTRY_COMPARE(gallery->visibleIds(), firstPage);
+    QVERIFY(actions());
+    QVERIFY(fixture.press("textPresetRename"));
+    QTRY_VERIFY(fixture.visible("textPresetNameInput"));
+    auto *input = qobject_cast<QLineEdit *>(fixture.widget("textPresetNameInput"));
+    QVERIFY(input);
+    QCOMPARE(input->text(), full.first().name);
+    input->setText("Evening");
+    QVERIFY(fixture.press("textPresetNameSave"));
+    QTRY_VERIFY(!fixture.visible("textPresetName"));
+    full.first().name = "Evening";
+    QTRY_COMPARE(saved(), full);
+    QVERIFY(actions());
+    QVERIFY(fixture.press("textPresetUpdateFrom"));
+    QTRY_VERIFY(!fixture.visible("textPresetActions"));
+    QTRY_COMPARE(saved().value(0).quarterPoints, 62);
+    QCOMPARE(saved().first().id, id);
+    QCOMPARE(saved().first().name, QString("Evening"));
+    const auto updated = saved();
+    QCOMPARE(updated.mid(1), full.mid(1));
+    for (const bool confirm : { false, true }) {
+        QVERIFY(actions());
+        QVERIFY(fixture.press("textPresetDelete"));
+        QTRY_VERIFY(fixture.visible("textPresetDeleteDialog"));
+        QVERIFY(fixture.press(confirm ? "textPresetDeleteConfirm" : "textPresetDeleteCancel"));
+        QTRY_VERIFY(!fixture.visible("textPresetDeleteDialog"));
+        if (!confirm) {
+            QCOMPARE(saved(), updated);
+            QCOMPARE(storage::readPreferencesOnly(fixture.paths.preferences())
+                             .object.value(textpresets::newBookKey),
+                     QJsonValue(id));
+        }
+    }
+    QTRY_COMPARE(saved(), updated.mid(1));
+    QVERIFY(!storage::readPreferencesOnly(fixture.paths.preferences())
+                     .object.contains(textpresets::newBookKey));
+    QVERIFY(fixture.click(grid, save));
+    QTRY_VERIFY(fixture.visible("textPresetNameInput"));
+    QVERIFY(fixture.press("textPresetNameSave"));
+    QTRY_COMPARE(saved().size(), textpresets::maximumCount);
+    const auto restored = saved();
+    QCOMPARE(restored.mid(1), updated.mid(1));
+    QVERIFY(!restored.first().id.isEmpty());
+    for (const auto &entry : updated)
+        QVERIFY(entry.id != restored.first().id);
+    QVERIFY(fixture.press("textPresetGalleryClose"));
+    QTRY_VERIFY(!fixture.visible("textPresetGallery"));
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.readingReady());
+    QCOMPARE(textpresets::capture(fixture.state()).quarterPoints, 62);
+    const auto next = fixture.directory.filePath("new.epub");
+    QVERIFY(copyAsOtherBook(book, next));
+    fixture.window.openBook(next);
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.readingReady());
+    QCOMPARE(textpresets::capture(fixture.state()).quarterPoints,
+             textpresets::examples().first().quarterPoints);
 }
 
 // An old editor's deferred close must spare its replacement, even after a text size change.
@@ -198,6 +352,17 @@ void DesktopTests::settingsTextPresetLandscape()
     if (preset != 5) {
         QVERIFY(fixture.press("textPresetToggle"));
         QTRY_VERIFY(fixture.visible("textPresetAll"));
+        if (preset == 4) {
+            auto *card = fixture.widget("textPreset_modern");
+            QVERIFY(card && card->isVisible());
+            QVERIFY(fixture.visible("appearanceNext"));
+            const auto start = card->rect().center();
+            QVERIFY(fixture.drag(card, start, start - QPoint(card->width(), 0)));
+            QTRY_VERIFY(fixture.widget("appearancePrevious")->isEnabled());
+            QVERIFY(!QTest::qWaitFor([&] { return fixture.visible("textPresetActions"); },
+                                     2 * reader::presetStyle::holdMilliseconds));
+            QVERIFY(fixture.press("appearancePrevious"));
+        }
         QVERIFY(fixture.press("textPresetAll"));
         QTRY_VERIFY(fixture.visible("textPresetGallery"));
         if (preset == 4) {
@@ -375,4 +540,81 @@ void DesktopTests::settingsTextPresetGallery()
         reader->physicalPageButton(Qt::Key_F23, -1);
     QCOMPARE(counter->text(), firstPage);
     QCOMPARE(fixture.state().value("page"), readingPage);
+}
+
+// A full preset list saves, shows a preview on every page without drawing it twice, and
+// draws only the changed preset after an update.
+void DesktopTests::settingsTextPresetFullList()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    auto options = storage::readJson(fixture.paths.preferences());
+    const auto examples = textpresets::examples();
+    QVector<textpresets::Preset> full;
+    while (full.size() < textpresets::maximumCount) {
+        auto entry = examples[full.size() % examples.size()];
+        entry.example = false;
+        entry.id = textpresets::newId(full);
+        entry.name = QString("A long preset name %1").arg(full.size());
+        entry.quarterPoints = 2 * (18 + full.size() / examples.size());
+        full.append(entry);
+    }
+    textpresets::store(options, full);
+    options[textpresets::newBookKey] = full.first().id;
+    options[textpresets::rowKey] = true;
+    options[appearance::inheritTextLayoutKey] = false;
+    QVERIFY(storage::writePreferences(fixture.paths.preferences(), options));
+    QCOMPARE(textpresets::load(storage::readPreferencesOnly(fixture.paths.preferences()).object),
+             full);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    QTRY_VERIFY(fixture.readingReady());
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("navigationText"));
+    QVERIFY(fixture.press("navigationText"));
+    QTRY_VERIFY(fixture.visible("textPresetAll"));
+    const auto gallery = [&fixture] {
+        return static_cast<kobalt::reader::TextPresetGallery *>(
+                fixture.widget("textPresetGallery"));
+    };
+    // Turns through every page and returns how many tiles the engine drew.
+    const auto browse = [&]() -> int {
+        if (!fixture.press("textPresetAll")
+            || !QTest::qWaitFor([&] { return fixture.visible("textPresetGallery"); }))
+            return -1;
+        for (;;) {
+            const int wanted = gallery()->visibleIds().size();
+            if (!QTest::qWaitFor(
+                        [&] { return gallery()->property("previews_shown").toInt() == wanted; },
+                        60000))
+                return -1;
+            auto *next = fixture.widget("textPresetGalleryNext");
+            if (!next || !next->isEnabled())
+                break;
+            gallery()->setProperty("previews_shown", 0);
+            if (!fixture.press("textPresetGalleryNext"))
+                return -1;
+        }
+        const int drawn = gallery()->property("preview_renders").toInt();
+        QPointer<QWidget> open = gallery();
+        return fixture.press("textPresetGalleryClose") && QTest::qWaitFor([&] { return !open; })
+                ? drawn
+                : -1;
+    };
+    const auto files = [&] {
+        return QDir(fixture.paths.previews()).entryInfoList({ "*.preview" }, QDir::Files);
+    };
+    QCOMPARE(browse(), full.size());
+    QTRY_COMPARE(files().size(), full.size());
+    QCOMPARE(browse(), 0);
+
+    // No preset has text this small, so the change belongs to none of them.
+    QVERIFY(fixture.press("appearanceSmaller"));
+    QTRY_VERIFY(fixture.state().value("preview_ready").toBool()
+                && !fixture.state().value("preview_busy").toBool());
+    QTRY_VERIFY(fixture.visible("textPresetUpdate"));
+    QVERIFY(fixture.press("textPresetUpdate"));
+    QTRY_COMPARE(files().size(), full.size() + 1);
+    QCOMPARE(browse(), 0);
 }

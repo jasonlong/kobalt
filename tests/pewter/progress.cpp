@@ -1,5 +1,7 @@
 #include "nickel.h"
 #include "hosts/kobo/common/native_progress.h"
+#include "hosts/kobo/common/native_publication.h"
+#include "publication/book_provider.h"
 #include "reading/reading_bridge.h"
 #include "storage/record_writer.h"
 #include "support/main_thread.h"
@@ -80,6 +82,36 @@ ReadingProgress current(const NativeProgress &progress)
     return value;
 }
 
+void openWithSavedPosition()
+{
+    class Endpoint final : public kobalt::native::PublicationEndpoint
+    {
+    public:
+        int port() const override { return 0; }
+
+        bool active() const override { return true; }
+    };
+
+    const kobalt::BookProvider provider{ "test",
+                                         kobalt::BookAccess::Local,
+                                         {},
+                                         [](const kobalt::BookRequest &, kobalt::BookInspection *,
+                                            QString *) { return std::make_unique<Endpoint>(); } };
+    kobalt::NativePublication publication(provider);
+    Volume volume(new VolumeData{ book, { { "ChapterIDBookmarked", position } } });
+    QString error;
+    require(publication.open(&volume, nullptr, &error) && publication.location() == position,
+            "open at the saved Nickel position");
+    pewter::options().invalidLocation = true;
+    require(publication.open(&volume, nullptr, &error) && publication.location().isEmpty(),
+            "open without an invalid Nickel position");
+    pewter::options().invalidLocation = false;
+    pewter::options().emptyTeng = true;
+    require(publication.open(&volume, nullptr, &error) && publication.location().isEmpty(),
+            "open when Nickel cannot convert its saved position");
+    pewter::options().emptyTeng = false;
+}
+
 // Reading the committed row keeps both forms of a Kobo Stack position.
 void readKoboStackPosition(NativeProgress &progress)
 {
@@ -117,6 +149,36 @@ bool write(NativeProgress &progress, const QString &location, double percent, bo
     if (verified && result.saved())
         *verified = result.baseline();
     return result.saved();
+}
+
+void requestStoreBookmark()
+{
+    const QString id = QStringLiteral("pewter-sync-book");
+    auto row = pewter::row(book);
+    row["ContentID"] = id;
+    pewter::addContent(row);
+    NativeProgress progress(id);
+    const auto saved = current(progress);
+    row["ChapterIDBookmarked"] = storedPosition;
+    row["DateLastRead"] = QStringLiteral("2026-02-02T03:04:05Z");
+    ReadingProgress reply;
+    auto receive = [&](const ReadingProgress &value) { reply = value; };
+    pewter::options().syncEligible = false;
+    progress.requestBookmark(receive);
+    require(!pewter::find("SyncManagerBase::getBookmark"), "Nickel can refuse a bookmark request");
+    pewter::options().syncEligible = true;
+    progress.requestBookmark(receive);
+    progress.requestBookmark(receive);
+    require(pewter::callNames().count("SyncManagerBase::getBookmark") == 2,
+            "opening and waking each request a bookmark");
+    pewter::deliverBookmark(pewter::row(book));
+    require(!reply.valid, "a different book's reply reached the reader");
+    pewter::deliverBookmark(pewter::row(id));
+    require(reply == saved, "the opening reply did not reach the reader");
+    pewter::deliverBookmark(row);
+    require(reply.valid && reply.book == id && reply.modified > saved.modified
+                    && reply.location == storedPosition && current(progress) == saved,
+            "a delayed opening reply consumed the newer wake reply or changed the saved row");
 }
 
 void writeStoreChapter()
@@ -216,8 +278,8 @@ QList<QByteArray> boundaries()
     return result;
 }
 
-// The production archive reaches the display hooks through Standalone Mode's
-// Library, which requests screen refreshes. This test never installs hooks.
+// Kobalt Library requests screen refreshes through the display hooks.
+// This test never installs hooks.
 extern "C" void *nh_dlhook(void *, const char *, void *)
 {
     require(false, "the progress test attempted to install a loader hook");
@@ -264,6 +326,27 @@ void markReading(NativeProgress &progress)
     require(!pewter::row(book).value("ReadStateSynced").toBool(),
             "opening marks the reading state for upload");
     requireSame(pewter::row(book).value("DateLastRead"), openedAt, "opening keeps DateLastRead");
+    {
+        kobalt::mainthread::AllowBlocking allow("pewter: the book opens before input");
+        pewter::clearCalls();
+        require(progress.markReading(), "reopen a book already marked as reading");
+        requireNames(boundaries(),
+                     (QList<QByteArray>{ "DatabaseAdapter::beginTransaction",
+                                         "DatabaseAdapter::endTransaction" }),
+                     "a matching row needs no Volume update");
+        requireSame(pewter::find("DatabaseAdapter::endTransaction")->arguments.value("commit"),
+                    true, "the read-only opening transaction commits");
+        for (const auto &field : { "HideFromHomePage", "ReadStateSynced", "FirstTimeReading" }) {
+            QSqlQuery query(pewter::database());
+            query.prepare(QStringLiteral("UPDATE content SET %1=1 WHERE ContentID=?").arg(field));
+            query.addBindValue(book);
+            require(query.exec(), "change a status flag before reopening");
+            pewter::clearCalls();
+            require(progress.markReading() && pewter::find("VolumeManager::updateFields")
+                            && !pewter::row(book).value(field).toBool(),
+                    "a changed status flag still needs a Volume update");
+        }
+    }
     requireMainThread();
 }
 
@@ -597,6 +680,7 @@ int main(int argc, char **argv)
     require(directory.isValid(), "a scratch directory for KoboReader.sqlite");
     pewter::start(directory.path());
     addBook();
+    requestStoreBookmark();
     require(NativeProgress::available(), "the adapter resolves every Nickel function it requires");
     const auto syncing = NativeProgress::syncQuery();
     require(syncing && !syncing(), "the adapter can read an idle sync manager");
@@ -655,6 +739,8 @@ int main(int argc, char **argv)
         progress.changeAvailable = {};
         requireMainThread();
     }
+    if (!firmware4)
+        openWithSavedPosition();
     readKoboStackPosition(progress);
     markReading(progress);
     recoverStaleCache(progress);

@@ -1,13 +1,15 @@
 #include "reader_ui.h"
 #include "tests/support/paint_regions.h"
-#include "ui/controls/buttons.h"
-#include "ui/controls/highlight_palette.h"
-#include "ui/controls/options.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/buttons/cell_button.h"
+#include "ui/controls/highlights/highlight_swatch.h"
+#include "ui/controls/options/described_option.h"
 #include "ui/controls/paging.h"
-#include "ui/controls/panels.h"
-#include "ui/controls/rows.h"
+#include "ui/controls/panel.h"
+#include "app/reader/annotations/annotation_mode_notice.h"
+#include "ui/controls/rows/list_row.h"
 #include "ui/dialogs/action_menu.h"
-#include "ui/dialogs/modals.h"
+#include "ui/dialogs/button_feedback.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
 #include "ui/style/metrics.h"
@@ -16,6 +18,7 @@
 #include <QDir>
 #include <QLabel>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QTest>
 
 using namespace kobalt;
@@ -50,6 +53,18 @@ void ReaderUiTests::annotationModeNotice()
     QVERIFY(enabled.copy(icon) != disabled.copy(icon));
     QCOMPARE(notice.size(), QSize(ui::metrics::lightSwipe::width, ui::metrics::lightSwipe::height));
     QVERIFY(notice.testAttribute(Qt::WA_TransparentForMouseEvents));
+    // The caption fits in the largest interface text.
+    {
+        const auto restore = qScopeGuard([] { ui::setInterfaceTextSize(100); });
+        ui::setInterfaceTextSize(ui::maximumInterfaceTextSize);
+        ui::AnnotationModeNotice large(&host);
+        large.centerIn(host.size());
+        large.show();
+        QCoreApplication::processEvents();
+        const auto *caption = large.findChild<QLabel *>("annotationModeCaption");
+        QVERIFY(caption);
+        QVERIFY(caption->width() >= caption->sizeHint().width());
+    }
     const auto captures = qEnvironmentVariable("KOBALT_CAPTURE_MODALS");
     if (!captures.isEmpty()) {
         QVERIFY(QDir().mkpath(captures));

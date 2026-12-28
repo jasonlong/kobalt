@@ -1,5 +1,5 @@
 #include "icons.h"
-#include "buttons.h"
+#include "ui/controls/buttons/button.h"
 #include "ui/style/metrics.h"
 #include "ui/style/theme.h"
 #include <QIconEngine>
@@ -348,6 +348,15 @@ Geometry geometry(ControlIcon icon, bool sideButtons)
         dot.addEllipse(QPointF(49, 20), 3.5, 3.5);
         path = stroke.createStroke(path).united(dot);
         result.filled = true;
+    } else if (icon == ControlIcon::RuledLines) {
+        // A letter on the first of three full-width rules.
+        path.moveTo(22, 24);
+        path.lineTo(29, 9);
+        path.lineTo(36, 24);
+        line(24.5, 19, 33.5, 19);
+        line(11, 30, 53, 30);
+        line(11, 42, 53, 42);
+        line(11, 54, 53, 54);
     } else if (icon >= ControlIcon::Lotus && icon <= ControlIcon::Gauge) {
         static const char *const names[] = { "flower-lotus", "text-b",   "arrow-clockwise",
                                              "rows",         "hand-tap", "tree-view",
@@ -485,6 +494,12 @@ Geometry geometry(ControlIcon icon, bool sideButtons)
         path.cubicTo(159.1, 160.03, 161.58, 167.41, 166.53, 172.24);
         path.cubicTo(171.49, 177.08, 177.89, 179.5, 185.75, 179.5);
         path.closeSubpath();
+    } else if (icon == ControlIcon::Battery) {
+        result.stroke = 4;
+        path.addRoundedRect(QRectF(5, 17, 47, 30), 4, 4);
+        line(59, 27, 59, 37);
+        for (int x : { 14, 23, 32 })
+            line(x, 25, x, 39);
     } else if (icon == ControlIcon::DeviceRotate) {
         result.canvas = 256;
         result.filled = true;
@@ -1187,14 +1202,57 @@ private:
 } // namespace
 
 namespace {
+struct TintedIconKey
+{
+    qint64 icon;
+    int width;
+    int height;
+    QRgb color;
+    int density;
+    quint8 state;
+
+    bool operator==(const TintedIconKey &other) const
+    {
+        return icon == other.icon && width == other.width && height == other.height
+                && color == other.color && density == other.density && state == other.state;
+    }
+};
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+size_t qHash(const TintedIconKey &key, size_t seed = 0) noexcept
+#else
+uint qHash(const TintedIconKey &key, uint seed = 0) noexcept
+#endif
+{
+    seed = ::qHash(key.icon, seed);
+    seed = ::qHash(key.width, seed) ^ (seed << 1);
+    seed = ::qHash(key.height, seed) ^ (seed << 1);
+    seed = ::qHash(key.color, seed) ^ (seed << 1);
+    seed = ::qHash(key.density, seed) ^ (seed << 1);
+    return ::qHash(key.state, seed) ^ (seed << 1);
+}
+
 QImage tintedImage(const QIcon &icon, const QSize &pixels, const QColor &color, QIcon::State state)
 {
+    // Tinted icons are painted on every button and list row repaint; cache them
+    // by icon identity, pixel size, color, density and state so vector paths are
+    // not rasterized again on unchanged controls.
+    static QCache<TintedIconKey, QImage> cache(1024 * 1024);
+    const TintedIconKey key{ icon.cacheKey(), pixels.width(), pixels.height(),
+                             color.rgba(),    density(),      quint8(state) };
+    if (const auto *cached = cache.object(key))
+        return *cached;
+
     QImage image(pixels, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
     QPainter tint(&image);
     icon.paint(&tint, image.rect(), Qt::AlignCenter, QIcon::Normal, state);
     tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
     tint.fillRect(image.rect(), color);
+    tint.end();
+    const qint64 bytes = qint64(image.bytesPerLine()) * image.height();
+    if (bytes > 0 && bytes <= cache.maxCost())
+        cache.insert(key, new QImage(image), int(bytes));
     return image;
 }
 } // namespace
@@ -1209,9 +1267,14 @@ void paintTintedIcon(QPainter &painter, const QIcon &icon, const QRect &rect, co
     const qreal scale =
             transform.type() <= QTransform::TxScale ? qMax<qreal>(1, transform.m11()) : 1;
     const QSize pixels(qRound(rect.width() * scale), qRound(rect.height() * scale));
+    const auto image = tintedImage(icon, pixels, color, state);
+    if (pixels == rect.size() && transform.type() <= QTransform::TxTranslate) {
+        painter.drawImage(rect.topLeft(), image);
+        return;
+    }
     painter.save();
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    painter.drawImage(QRectF(rect), tintedImage(icon, pixels, color, state));
+    painter.drawImage(QRectF(rect), image);
     painter.restore();
 }
 
@@ -1268,9 +1331,10 @@ QIcon controlIcon(ControlIcon icon, QColor color, bool sideButtons)
             && icon != ControlIcon::WordsSaved && icon != ControlIcon::DeviceRotate
             && icon != ControlIcon::ZoomIn && icon != ControlIcon::ZoomOut
             && icon != ControlIcon::LockOpen && icon != ControlIcon::Camera
-            && icon != ControlIcon::Power && icon != ControlIcon::ExpandPanel
-            && icon != ControlIcon::CollapsePanel && icon != ControlIcon::WikipediaSearch
-            && icon != ControlIcon::BoldSquare && icon != ControlIcon::SearchOptions
+            && icon != ControlIcon::Power && icon != ControlIcon::Battery
+            && icon != ControlIcon::ExpandPanel && icon != ControlIcon::CollapsePanel
+            && icon != ControlIcon::WikipediaSearch && icon != ControlIcon::BoldSquare
+            && icon != ControlIcon::SearchOptions
             && (icon < ControlIcon::Lotus || icon > ControlIcon::Gauge)
             && (icon < ControlIcon::SearchChapter || icon > ControlIcon::SearchAfter)
             && (icon < ControlIcon::ClockCountdown || icon > ControlIcon::TextTSlash)
@@ -1281,35 +1345,10 @@ QIcon controlIcon(ControlIcon icon, QColor color, bool sideButtons)
     return QIcon(new VectorIconEngine(icon, color, sideButtons));
 }
 
-void Button::setIconConfiguration(ButtonIcon configuration)
+QIcon configuredButtonIcon(const ButtonIcon &configuration, QColor ink, QColor paper)
 {
-    if (!hasConfiguredIcon || !(configuredIcon == configuration)) {
-        configuredIcon = configuration;
-        hasConfiguredIcon = true;
-        hasIconTheme = false;
-    }
-    refreshIcon();
-}
-
-void Button::clearIconConfiguration()
-{
-    hasConfiguredIcon = hasIconTheme = false;
-    setIcon({});
-}
-
-void Button::refreshIcon()
-{
-    if (!hasConfiguredIcon)
-        return;
-    const auto &colors = themeColors(this);
-    if (hasIconTheme && iconInk == colors.ink)
-        return;
-    const auto &configuration = configuredIcon;
-    setIcon(QIcon(new VectorIconEngine(configuration.glyph, colors.ink,
-                                       configuration.rotationSideButtons, configuration.rendition,
-                                       colors.paper)));
-    iconInk = colors.ink;
-    hasIconTheme = true;
+    return QIcon(new VectorIconEngine(configuration.glyph, ink, configuration.rotationSideButtons,
+                                      configuration.rendition, paper));
 }
 
 void buttonIcon(QPushButton *button, ControlIcon icon)

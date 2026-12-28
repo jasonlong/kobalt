@@ -88,6 +88,11 @@ public:
                                       device->state().maximumBrightness);
     }
 
+    int brightnessStep() const override
+    {
+        return Device::percentStep(device->state().maximumBrightness);
+    }
+
     bool gesturing() const override { return active; }
 
 private:
@@ -98,7 +103,7 @@ private:
 } // namespace
 
 Device::Device(Properties::Commands commands, QObject *parent)
-    : QObject(parent), properties(std::move(commands))
+    : QObject(parent), properties(commands), powerProperties(std::move(commands))
 {
     poll.setInterval(15000);
     connect(&poll, &QTimer::timeout, this, &Device::refresh);
@@ -119,6 +124,11 @@ int Device::percentToLevel(int percent, int maximum)
 int Device::levelToPercent(int level, int maximum)
 {
     return maximum > 0 && level >= 0 && level <= maximum ? qRound(level * 100.0 / maximum) : -1;
+}
+
+int Device::percentStep(int maximum)
+{
+    return maximum > 0 ? qMax(1, qCeil(100.0 / maximum)) : 1;
 }
 
 DeviceState Device::decode(const QMap<QString, PropertyReply> &values)
@@ -315,6 +325,7 @@ void Device::stop()
             bridge.waitForFinished(200);
         }
     }
+    powerProperties.stop();
     properties.stop();
 }
 
@@ -411,7 +422,8 @@ void Device::powerEvent(const QByteArray &event)
         bridgeReady = true;
         bridgeDeadline.stop();
         const auto revision = powerRevision;
-        properties.read({ powerd, "state", false }, [this, revision](PropertyReply reply) {
+        // The initial sleep state must not queue behind radio and light queries.
+        powerProperties.read({ powerd, "state", false }, [this, revision](PropertyReply reply) {
             if (revision != powerRevision)
                 return;
             if (!reply.ok) {

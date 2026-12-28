@@ -2,7 +2,6 @@
 #include "reader_image.h"
 #include "transaction.h"
 #include <QProcess>
-#include <QDir>
 #include <QFile>
 #include <QLibrary>
 #include <QTemporaryDir>
@@ -14,15 +13,24 @@
 namespace {
 // Both files are on the firmware partition. While the core starts, the system
 // plugin is outside Qt's plugin directory, so a crash cannot repeat at boot.
-constexpr char plugin[] = "/usr/local/Kobo/imageformats/libkobalt.so";
-constexpr char failsafe[] = "/usr/local/Kobo/libkobalt.so.failsafe";
+#ifdef KOBALT_BOOTSTRAP_FIXTURE
+#  define KOBALT_FIRMWARE "./firmware"
+#  define KOBALT_REBOOT "./no-reboot"
+#  define KOBALT_READY_INTERVAL 5
+#else
+#  define KOBALT_FIRMWARE "/usr/local/Kobo"
+#  define KOBALT_REBOOT "/sbin/reboot"
+#  define KOBALT_READY_INTERVAL 1000
+#endif
+constexpr char plugin[] = KOBALT_FIRMWARE "/imageformats/libkobalt.so";
+constexpr char failsafe[] = KOBALT_FIRMWARE "/libkobalt.so.failsafe";
 
 // A rename changes both directories. Flush their entries without forcing
 // Nickel to flush every mounted filesystem during startup.
 void syncPluginDirectories()
 {
-    for (const char *path : { "/usr/local/Kobo/imageformats", "/usr/local/Kobo" }) {
-        const int fd = ::open(path, O_RDONLY | O_DIRECTORY);
+    for (const char *path : { KOBALT_FIRMWARE "/imageformats", KOBALT_FIRMWARE }) {
+        const int fd = ::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd >= 0) {
             ::fsync(fd);
             ::close(fd);
@@ -44,8 +52,7 @@ struct Startup
         const bool uninstall = QFile::exists(root + "/.initialized")
                 && !QFile::exists(root + "/releases/uninstall")
                 && !QFile::exists(root + "/uninstall");
-        const auto boot =
-                uninstall ? Result{ State::Current, {} } : transact(root, Operation::Start);
+        const auto boot = transact(root, uninstall ? Operation::Uninstall : Operation::Start);
         const bool trial = boot.state == State::Trial;
         // During a trial the durable attempt marker guards the next boot:
         // a crash restores the previous package before its code is loaded.
@@ -53,10 +60,10 @@ struct Startup
             return;
         if (!trial)
             syncPluginDirectories();
-        if (boot.state == State::Failed) {
-            removeFailsafe();
+        // No reader code ran. Leave the plugin parked for an explicit retry
+        // in Manage Mods after the storage problem is fixed.
+        if (boot.state == State::Failed)
             return;
-        }
         qputenv("KOBALT_TRIAL_TOKEN", trial ? boot.detail.toLatin1() : QByteArray());
         QString error;
         const auto load = [&] {
@@ -88,7 +95,7 @@ struct Startup
             using Ready = bool (*)();
             const auto ready = reinterpret_cast<Ready>(core.resolve("kobaltCoreReady"));
             if (ready) {
-                QObject::connect(&check, &QTimer::timeout, [this, ready, watchingTrial] {
+                QObject::connect(&check, &QTimer::timeout, [this, ready, watchingTrial, uninstall] {
                     if (ready() && QFile::exists(core.fileName())) {
                         if (!watchingTrial && ::rename(failsafe, plugin) == 0)
                             syncPluginDirectories();
@@ -96,26 +103,32 @@ struct Startup
                     } else if (++checks >= 120) {
                         check.stop();
                         if (watchingTrial)
-                            QProcess::startDetached(QStringLiteral("/sbin/reboot"), QStringList());
-                        else
+                            QProcess::startDetached(QStringLiteral(KOBALT_REBOOT), QStringList());
+                        else if (uninstall)
                             removeFailsafe();
+                        // Otherwise the reader refused to start. Leave the
+                        // plugin parked, so Manage Mods can retry it.
                     }
                 });
-                check.start(1000);
+                check.start(KOBALT_READY_INTERVAL);
                 return;
             }
             error = core.errorString();
         }
         std::fprintf(stderr, "Kobalt core startup failed: %s\n", qPrintable(error));
         if (watchingTrial)
-            QProcess::startDetached(QStringLiteral("/sbin/reboot"), QStringList());
-        else
+            QProcess::startDetached(QStringLiteral(KOBALT_REBOOT), QStringList());
+        // Keep Retry available for a package that cannot be copied or loaded.
+        else if (uninstall)
             removeFailsafe();
     }
 
     void removeFailsafe()
     {
         check.stop();
+        // If the core could not load, NickelHook could not clear the receipt.
+        // Leaving it without an uninstall marker would remove the next install.
+        QFile::remove(QStringLiteral(KOBALT_CONFIG_DIR "/.initialized"));
         if (::unlink(failsafe) == 0)
             syncPluginDirectories();
     }

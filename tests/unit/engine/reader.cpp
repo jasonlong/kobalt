@@ -1,9 +1,11 @@
 #include "hosts/kobo/common/engine_positions.h"
 #include "hosts/pocketbook/positions.h"
 #include "reader_inputs.h"
+#include "page_checksum.h"
 #include "engine_fixtures.h"
 #include "reader_source_index_probe.h"
 #include "support/qt_compat.h"
+#include "support/reading_density.h"
 #include "assets/bundled_fonts.h"
 #include "assets/assets.h"
 #include <QTemporaryDir>
@@ -18,11 +20,14 @@
 #include "publication/local_resources.h"
 #include "publication/zip_resource.h"
 #include "render/page_content.h"
+#include <crtxtenc.h>
 #include <lvstream.h>
 #include <lvstring.h>
 #include <lvimg.h>
+#include <lvxml.h>
 #include <lvdrawbuf.h>
 #include <lvfntman.h>
+#include <lvrend.h>
 #include "engine/blaze/extensions/lvbionic.h"
 #include <QCryptographicHash>
 #include <QColor>
@@ -41,6 +46,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <jpeglib.h>
 #include "check.h"
 #include "epub_fixture.h"
@@ -170,6 +176,31 @@ static void checkNativeSourcesAcrossWholeBook()
     require(kobalt::nickel::nativeChapterReads() == reads,
             qPrintable(QString("The whole book parsed %1 chapter files again")
                                .arg(kobalt::nickel::nativeChapterReads() - reads)));
+}
+
+// Nickel can store only the file name for the start of a chapter. The entry in
+// the contents points to an element inside that file.
+static void checkNativeChapterStart()
+{
+    auto files = kobalt::test::engineBook(false, 3, 6);
+    files["OEBPS/c2.xhtml"].replace("<body>", "<body><div id=\"start\">");
+    files["OEBPS/c2.xhtml"].replace("</body>", "</div></body>");
+    files["OEBPS/toc.ncx"].replace("c2.xhtml", "c2.xhtml#start");
+    const auto codec = kobalt::nickel::positionCodec();
+    kobalt::EngineDocument model(kobalt::test::readerFonts());
+    QString error;
+    require(model.openResources(kobalt::test::memoryResources(files),
+                                kobalt::test::resourceSizes(files), QSize(600, 800), {}, &error),
+            qPrintable(error));
+    require(model.goToPlatform(codec, "OEBPS/c2.xhtml", &error), qPrintable(error));
+    const auto opened = model.chapterProgress();
+    require(model.platformPosition(codec, &error) == "OEBPS/c2.xhtml",
+            "Opening the start of a chapter changed Nickel's position");
+    require(opened.title == "Chapter 2" && opened.page == 1 && opened.pages > 1,
+            qPrintable("Nickel's chapter start shows " + opened.title));
+    require(model.go(model.page()) && model.chapterProgress().title == opened.title
+                    && model.chapterProgress().pages == opened.pages,
+            "A page turn changed the chapter of Nickel's chapter start");
 }
 
 static void checkNativeWhitespace()
@@ -718,10 +749,7 @@ static void checkPageFormat()
 
 static QByteArray hash(const QImage &image)
 {
-    return QCryptographicHash::hash(
-            QByteArray::fromRawData(reinterpret_cast<const char *>(image.constBits()),
-                                    image.bytesPerLine() * image.height()),
-            QCryptographicHash::Sha256);
+    return kobalt::test::pageDigest(image);
 }
 
 // Dictionary hyphenation breaks only where a line would otherwise be loose, so
@@ -739,7 +767,7 @@ class PlaceholderRows final : public LVImageDecoderCallback
 {
 public:
     int width = 0, height = 0, lines = 0;
-    bool gray = true;
+    bool transparent = true;
 
     void OnStartDecode(LVImageSource *source) override
     {
@@ -764,7 +792,7 @@ public:
     {
         ++lines;
         for (int x = 0; x < width; ++x)
-            gray = gray && (data[x] & 0x00ffffff) == 0x00eeeeee;
+            transparent = transparent && (data[x] >> 24) == 255;
         return true;
     }
 
@@ -806,7 +834,49 @@ public:
     int rows = 0;
 };
 
-static void checkJpeg(bool progressive, int height = 64)
+static void checkMarkupAttributes()
+{
+    QByteArray xml = "<?xml version=\"1.0\"?><body><img\talt='x > y' title=\"a > b\" "
+                     "src=\"image.jpg\"/></body>";
+    std::unique_ptr<ldomDocument> doc(
+            LVParseXMLStream(LVCreateMemoryStream(xml.data(), xml.size())));
+    auto *image = doc ? doc->nodeFromXPath(lString32(U"body/img")) : nullptr;
+    require(image && image->getAttributeValue("alt") == U"x > y"
+                    && image->getAttributeValue("title") == U"a > b"
+                    && image->getAttributeValue("src") == U"image.jpg",
+            "A tab or a quoted greater-than sign dropped the image attributes");
+
+    QByteArray broken =
+            R"(<?xml version="1.0"?><body><p title="oops>text<img src="x"/></p></body>)";
+    doc.reset(LVParseXMLStream(LVCreateMemoryStream(broken.data(), broken.size())));
+    require(doc && doc->nodeFromXPath(lString32(U"body/p/img")),
+            "An unterminated XML attribute damaged the next tag");
+
+    QByteArray html = R"(<html><body><img alt="x < y > z" src="image.jpg"/></body></html>)";
+    ldomDocument htmlDoc;
+    ldomDocumentWriter writer(&htmlDoc);
+    LVHTMLParser parser(LVCreateMemoryStream(html.data(), html.size()), &writer);
+    require(parser.CheckFormat() && parser.Parse(), "Cannot parse the HTML image fixture");
+    image = htmlDoc.nodeFromXPath(lString32(U"html/body/img"));
+    require(image && image->getAttributeValue("alt") == U"x < y > z"
+                    && image->getAttributeValue("src") == U"image.jpg",
+            "A quoted HTML comparison dropped the image attributes");
+}
+
+static void checkWesternEncoding()
+{
+    for (const auto *name : { U"windows-1252", U"iso-8859-1" }) {
+        const auto *table = GetCharsetByte2UnicodeTable(name);
+        require(table
+                        && lString32(table, 32)
+                                == U"€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f"
+                                   U"\x90‘’“”•–—˜™š›œ\x9džŸ",
+                "Western European characters were decoded with the wrong code page");
+    }
+}
+
+static void checkJpeg(bool progressive, int height = 64, J_COLOR_SPACE space = JCS_RGB,
+                      bool adobe = true)
 {
     jpeg_compress_struct codec{};
     jpeg_error_mgr errors{};
@@ -817,17 +887,29 @@ static void checkJpeg(bool progressive, int height = 64)
     jpeg_mem_dest(&codec, &data, &length);
     codec.image_width = 64;
     codec.image_height = height;
-    codec.input_components = 3;
-    codec.in_color_space = JCS_RGB;
+    const bool cmyk = space != JCS_RGB;
+    codec.input_components = cmyk ? 4 : 3;
+    codec.in_color_space = cmyk ? JCS_CMYK : JCS_RGB;
     jpeg_set_defaults(&codec);
+    if (cmyk) {
+        jpeg_set_colorspace(&codec, space);
+        codec.write_Adobe_marker = adobe;
+    }
     if (progressive)
         jpeg_simple_progression(&codec);
     jpeg_start_compress(&codec, TRUE);
-    unsigned char row[64 * 3];
+    unsigned char row[64 * 4];
     for (int x = 0; x < 64; ++x) {
-        row[x * 3] = x < 32 ? 240 : 16;
-        row[x * 3 + 1] = 16;
-        row[x * 3 + 2] = x < 32 ? 16 : 240;
+        auto *pixel = row + x * codec.input_components;
+        pixel[0] = x < 32 ? 240 : 16;
+        pixel[1] = 16;
+        pixel[2] = x < 32 ? 16 : 240;
+        if (cmyk) {
+            pixel[3] = 128;
+            if (!adobe)
+                for (int i = 0; i < 4; ++i)
+                    pixel[i] = 255 - pixel[i];
+        }
     }
     JSAMPROW rows[] = { row };
     while (codec.next_scanline < codec.image_height)
@@ -843,8 +925,9 @@ static void checkJpeg(bool progressive, int height = 64)
     pixels.Clear(0xffffff);
     pixels.Draw(image, 0, 0, 64, 64, false);
     const auto red = pixels.GetPixel(8, 32), blue = pixels.GetPixel(56, 32);
-    require(qRed(red) > 224 && qGreen(red) < 32 && qBlue(red) < 32 && qBlue(blue) > 224
-                    && qGreen(blue) < 32 && qRed(blue) < 32,
+    const int expected = cmyk ? 120 : 240;
+    require(qAbs(qRed(red) - expected) < 16 && qGreen(red) < 32 && qBlue(red) < 32
+                    && qAbs(qBlue(blue) - expected) < 16 && qGreen(blue) < 32 && qRed(blue) < 32,
             "CREngine did not preserve JPEG colors");
     for (int size : { 8, 13, 16, 32, 64 }) {
         JpegRows probe(QSize(size, size));
@@ -860,8 +943,8 @@ static void checkJpeg(bool progressive, int height = 64)
         reduced.Clear(0xffffff);
         reduced.setSmoothScalingImages(true);
         reduced.Draw(image, 0, 0, size, size, false);
-        require(qRed(reduced.GetPixel(size / 4, size / 2)) > 220
-                        && qBlue(reduced.GetPixel(3 * size / 4, size / 2)) > 220
+        require(qAbs(qRed(reduced.GetPixel(size / 4, size / 2)) - expected) < 20
+                        && qAbs(qBlue(reduced.GetPixel(3 * size / 4, size / 2)) - expected) < 20
                         && image->GetWidth() == 64 && image->GetHeight() == height,
                 "Scaled JPEG lost color, extent or intrinsic dimensions");
     }
@@ -924,33 +1007,76 @@ static void checkScaledPng()
 static void checkRasterScaling()
 {
     checkScaledPng();
+    checkJpeg(false, 64, JCS_CMYK, false);
+    checkJpeg(false, 64, JCS_CMYK);
+    checkJpeg(false, 64, JCS_YCCK);
     for (bool progressive : { false, true }) {
         checkJpeg(progressive);
         checkJpeg(progressive, 63);
     }
 }
 
+static void checkImageAlpha()
+{
+    // The clipped left edge offsets the vector loads and stores by one pixel.
+    // The last group ends in a scalar tail. Include solid and transparent groups.
+    constexpr int width = 283;
+    LVColorDrawBuf source(width, 1, 32);
+    auto *line = reinterpret_cast<lUInt32 *>(source.GetScanLine(0));
+    LVColorDrawBuf target(width, 1, 32);
+    lvRect clip(1, 0, width - 2, 1);
+    target.SetClipRect(&clip);
+    auto image = LVCreateDrawBufImageSource(&source, false);
+    for (unsigned channel = 0; channel < 256; ++channel) {
+        const auto paper = qRgba(channel, 128, 255 - channel, channel);
+        target.Clear(paper);
+        for (int x = 0; x < width; ++x)
+            line[x] = qRgba(255 - channel, channel, 0, x < 9 ? 0 : x < 17 ? 255 : (x - 17) & 255);
+        target.Draw(image, 0, 0, width, 1, false);
+        for (int x = 0; x < width; ++x) {
+            const int alpha = qAlpha(line[x]);
+            const auto blend = [alpha](int dst, int src) {
+                return (dst * alpha + src * (255 - alpha) + 127) / 255;
+            };
+            const auto expected = x < clip.left || x >= clip.right || alpha == 255 ? paper
+                    : !alpha || qAlpha(paper) == 255
+                    ? line[x]
+                    : qRgba(blend(qRed(paper), qRed(line[x])),
+                            blend(qGreen(paper), qGreen(line[x])),
+                            blend(qBlue(paper), qBlue(line[x])), 0);
+            require(target.GetPixel(x, 0) == expected, "Clipped image blend changed a pixel");
+        }
+    }
+}
+
 static void checkBlackGlyphCoverage()
 {
-    lUInt32 pixels[256];
-    lUInt8 mask[256];
-    LVColorDrawBuf buffer(256, 1, reinterpret_cast<lUInt8 *>(pixels), 32);
+    // Clip an odd-width glyph at both edges. Each row starts at a different
+    // alignment and the last pixels of the row need the scalar blend.
+    constexpr int stride = 265;
+    lUInt32 pixels[2 * stride];
+    lUInt8 mask[2 * stride];
+    LVColorDrawBuf buffer(stride, 2, reinterpret_cast<lUInt8 *>(pixels), 32);
+    lvRect clip(1, 0, stride - 1, 2);
+    buffer.SetClipRect(&clip);
     const lUInt32 ink = 0;
     for (int channel = 0; channel < 256; ++channel) {
-        const lUInt32 paper = qRgba(channel, 255 - channel, channel ^ 0x55, 128);
-        for (int coverage = 0; coverage < 256; ++coverage) {
-            pixels[coverage] = paper;
-            mask[coverage] = lUInt8(coverage);
+        const lUInt32 paper = qRgba(channel, 255 - channel, channel ^ 0x55, 255 - channel);
+        for (int i = 0; i < 2 * stride; ++i) {
+            pixels[i] = paper;
+            mask[i] = lUInt8(i + channel);
         }
-        buffer.Draw(0, 0, mask, 256, 1, &ink);
-        for (int coverage = 0; coverage < 256; ++coverage) {
+        buffer.Draw(0, 0, mask, stride, 2, &ink);
+        for (int i = 0; i < 2 * stride; ++i) {
+            const int x = i % stride;
+            const int coverage = x >= clip.left && x < clip.right ? mask[i] : 0;
             const auto blend = [coverage](int value) {
                 return coverage == 255 ? 0 : (value * (255 - ((coverage * 255) >> 8))) >> 8;
             };
             const lUInt32 expected = coverage
                     ? qRgba(blend(qRed(paper)), blend(qGreen(paper)), blend(qBlue(paper)), 0)
                     : paper;
-            require(pixels[coverage] == expected, "Black glyph changed the source-over result");
+            require(pixels[i] == expected, "Black glyph changed the source-over result");
         }
     }
 }
@@ -1206,7 +1332,9 @@ static void checkObfuscatedFonts()
     const QByteArray adobeAlgorithm = "http://ns.adobe.com/pdf/enc#RC";
     auto book = [&](const QByteArray &fontBytes, const QByteArray &algorithm,
                     const QByteArray &identifier, const QByteArray &extraIdentifiers = QByteArray(),
-                    const QByteArray &mediaType = "font/ttf") {
+                    const QByteArray &mediaType = "font/ttf",
+                    const QByteArray &fontName = "font.ttf",
+                    const QByteArray &fontLink = "font.ttf") {
         QList<QPair<QByteArray, QByteArray>> members = {
             { "mimetype", "application/epub+zip" },
             { "META-INF/container.xml",
@@ -1214,19 +1342,21 @@ static void checkObfuscatedFonts()
             { "book.opf",
               "<package xmlns='http://www.idpf.org/2007/opf' version='3.0' unique-identifier='book-id'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:identifier id='book-id'>"
                       + identifier + "</dc:identifier>" + extraIdentifiers
-                      + "</metadata><manifest><item id='font' href='font.ttf' media-type='"
+                      + "</metadata><manifest><item id='font' href='" + fontLink + "' media-type='"
                       + mediaType
                       + "'/><item id='chapter' href='chapter.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='chapter'/></spine></package>" },
             { "chapter.xhtml",
-              "<html xmlns='http://www.w3.org/1999/xhtml'><head><style>@font-face {font-family: Embedded; src: url(font.ttf);} body {font-family: Embedded;}</style></head><body><p>Embedded font glyphs should match the unobfuscated original.</p></body></html>" },
-            { "font.ttf", fontBytes }
+              "<html xmlns='http://www.w3.org/1999/xhtml'><head><style>@font-face {font-family: Embedded; src: url("
+                      + fontLink
+                      + ");} body {font-family: Embedded;}</style></head><body><p>Embedded font glyphs should match the unobfuscated original.</p></body></html>" },
+            { fontName, fontBytes }
         };
         if (!algorithm.isEmpty()) {
             members.append(QPair<QByteArray, QByteArray>{
                     "META-INF/encryption.xml",
                     "<encryption xmlns='urn:oasis:names:tc:opendocument:xmlns:container' xmlns:enc='http://www.w3.org/2001/04/xmlenc#'><enc:EncryptedData><enc:EncryptionMethod Algorithm='"
-                            + algorithm
-                            + "'/><enc:CipherData><enc:CipherReference URI='font.ttf'/></enc:CipherData></enc:EncryptedData></encryption>" });
+                            + algorithm + "'/><enc:CipherData><enc:CipherReference URI='" + fontLink
+                            + "'/></enc:CipherData></enc:EncryptedData></encryption>" });
         }
         return storedEpub(members);
     };
@@ -1270,6 +1400,7 @@ static void checkObfuscatedFonts()
         QByteArray algorithm, identifier, extraIdentifiers, key;
         int prefixBytes;
         QByteArray mediaType = "font/ttf";
+        QByteArray name = "font.ttf", link = "font.ttf";
     };
 
     const auto idpfKey = QCryptographicHash::hash("test-identifier", QCryptographicHash::Sha1);
@@ -1318,6 +1449,14 @@ static void checkObfuscatedFonts()
          { FontCase{ idpfAlgorithm, "test-identifier", {}, idpfKey, 1040 },
            FontCase{ idpfAlgorithm, "test-identifier", {}, idpfKey, 1040, "font/sfnt" },
            FontCase{ idpfAlgorithm, "test-identifier", {}, idpfKey, 1040, "vendor/unknown" },
+           FontCase{ idpfAlgorithm,
+                     "test-identifier",
+                     {},
+                     idpfKey,
+                     1040,
+                     "font/ttf",
+                     "my f\xc3\xb6nt.ttf",
+                     "my%20f%C3%B6nt.ttf" },
            FontCase{ idpfAlgorithm, " test-\tiden\n tifier\r ", {}, idpfKey, 1040 },
            FontCase{ adobeAlgorithm,
                      "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
@@ -1338,8 +1477,9 @@ static void checkObfuscatedFonts()
         for (int i = 0; i < qMin(fixture.prefixBytes, int(obfuscated.size())); ++i) {
             obfuscated[i] = char(uchar(obfuscated[i]) ^ uchar(fixture.key[i % fixture.key.size()]));
         }
-        const auto bytes = book(obfuscated, fixture.algorithm, fixture.identifier,
-                                fixture.extraIdentifiers, fixture.mediaType);
+        const auto bytes =
+                book(obfuscated, fixture.algorithm, fixture.identifier, fixture.extraIdentifiers,
+                     fixture.mediaType, fixture.name, fixture.link);
         QTemporaryDir cache;
         require(cache.isValid(), "create obfuscated font cache");
         const auto fingerprint =
@@ -1361,6 +1501,30 @@ static void checkObfuscatedFonts()
             require(decoded.saveDocumentCache(), "save obfuscated font cache");
         }
     }
+}
+
+// Some tools leave out the mimetype file. The package still says what the book is.
+static void checkMissingMimetype()
+{
+    const auto open = [](const QByteArray &mimetype) {
+        QList<QPair<QByteArray, QByteArray>> members = {
+            { "META-INF/container.xml",
+              "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='book.opf' media-type='application/oebps-package+xml'/></rootfiles></container>" },
+            { "book.opf",
+              "<package xmlns='http://www.idpf.org/2007/opf' version='3.0' unique-identifier='i'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:identifier id='i'>i</dc:identifier></metadata><manifest><item id='c' href='c.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='c'/></spine></package>" },
+            { "c.xhtml",
+              "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Text.</p></body></html>" }
+        };
+        if (!mimetype.isEmpty())
+            members.prepend({ "mimetype", mimetype });
+        QString error;
+        kobalt::EngineDocument reader(kobalt::test::readerFonts());
+        return reader.open(storedEpub(members), QSize(800, 1000), {}, &error)
+                && !reader.image(0).isNull();
+    };
+    require(open("application/epub+zip"), "open a complete EPUB");
+    require(open({}), "open an EPUB without a mimetype file");
+    require(!open("application/zip"), "refuse a publication of another type");
 }
 
 static void checkDeferredPublisherStyles()
@@ -1499,16 +1663,10 @@ static void checkVerticalJustification()
         require(model.pageLinks().last().rectangles.last().top()
                         >= links.last().rectangles.last().top(),
                 "link geometry did not follow text");
-        auto imageHash = [](const QImage &image) {
-            return QCryptographicHash::hash(
-                    QByteArray(reinterpret_cast<const char *>(image.constBits()),
-                               image.sizeInBytes()),
-                    QCryptographicHash::Sha256);
-        };
         if (cached)
-            require(imageHash(after) == expected, "cache reload changed vertical fill");
+            require(hash(after) == expected, "cache reload changed vertical fill");
         else
-            expected = imageHash(after);
+            expected = hash(after);
         require(model.go(pages - 1), "open ending page");
         const auto ending = model.image(pages - 1);
         require(model.applyAppearance(
@@ -1740,6 +1898,7 @@ int main(int argc, char **argv)
     QGuiApplication app(argc, argv);
     checkEpubCfiPassages();
     checkDeferredCjkFont();
+    checkNativeChapterStart();
     checkNativeWhitespace();
     checkNestedNativeIds();
     checkCachedNativeSources();
@@ -1748,6 +1907,7 @@ int main(int argc, char **argv)
     checkPageFormat();
     checkDeferredPublisherStyles();
     checkObfuscatedFonts();
+    checkMissingMimetype();
     const auto positions = kobalt::nickel::positionCodec();
     const QVector<kobalt::ReadingFont> axisFixture{ { "Variable fixture",
                                                       {},
@@ -1932,7 +2092,9 @@ int main(int argc, char **argv)
                 "Legacy font alias changed");
     }
     checkDrawPalette();
+    checkImageAlpha();
     checkBlackGlyphCoverage();
+    checkWesternEncoding();
     checkRasterScaling();
     checkGif();
     checkSvg();
@@ -2143,6 +2305,8 @@ int main(int argc, char **argv)
                           }),
             qPrintable(error));
     require(!progress.isEmpty(), "Opening did not report engine progress");
+    // Destroying a parsed document needs the font manager initialized by open().
+    checkMarkupAttributes();
     require(defaults.image(0).text("kobalt.animation_text_only") == "true",
             "Text page not eligible for animation");
     bool text = false, styles = false, pagination = false;
@@ -2193,7 +2357,7 @@ int main(int argc, char **argv)
     require(granular.open(bytes, QSize(600, 800), defaults.state(), &error), qPrintable(error));
     require(granular.fontSize() == 45 && granular.spacing() == 121,
             "Single-unit typography was not restored");
-    require(defaults.style(kobalt::halfPointPixels(80), 121), "Cannot select 40 point text");
+    require(defaults.style(kobalt::quarterPointPixels(160), 121), "Cannot select 40 point text");
     const auto largeImage = hash(defaults.image(0));
     require(defaults.style(kobalt::maximumFontPixels(), 121)
                     && hash(defaults.image(0)) != largeImage,
@@ -3160,8 +3324,16 @@ int main(int argc, char **argv)
     require(reopened.fontFace() == otherFace && reopened.margin() == 96
                     && hash(reopened.image(reopened.page())) == hash(model.image(model.page())),
             "Font or margins lost on reopen");
-    require(!model.style(34, 130, "Missing font", 96) && !model.style(34, 130, otherFace, 121),
-            "Invalid typography accepted");
+    require(!model.style(34, 130, "Missing font", 96), "Accepted a missing font");
+    // The slider rounds down to a whole step. The engine allows the full quarter width.
+    const auto screen = model.viewport();
+    const int sliderLimit = kobalt::readingPixels(kobalt::maximumMarginDesign(screen));
+    const int engineLimit = qRound(screen.width() / 4.0);
+    require(model.style(34, 130, otherFace, sliderLimit) && model.margin() == sliderLimit,
+            "Cannot set the largest selectable margin");
+    require(model.style(34, 130, otherFace, engineLimit) && model.margin() == engineLimit,
+            "Cannot set the largest engine margin");
+    require(!model.style(34, 130, otherFace, engineLimit + 1), "Accepted an excessive margin");
     require(model.style(34, 130, otherFace, 96, "left"), "Left alignment failed");
     const auto leftPage = hash(model.image(model.page()));
     require(model.style(34, 130, otherFace, 96, "justify")
@@ -3650,9 +3822,13 @@ int main(int argc, char **argv)
                 qPrintable(error));
         require(restored.weight() == alternateWeight && hash(restored.image(0)) == medium,
                 "Variable weight was lost on reopening");
+        const int restoredWeight = LVRendGetBaseFontWeight();
         require(variable.setWeight(normalWeight) && hash(variable.image(0)) != medium,
                 "Light variable weight did not render");
-        require(hash(restored.image(0)) == medium && hash(css.image(0)) == hash(styledPage),
+        require(LVRendGetBaseFontWeight() != restoredWeight && hash(restored.image(0)) == medium
+                        && LVRendGetBaseFontWeight() == restoredWeight,
+                "A page cache hit did not restore the document's variable weight");
+        require(hash(css.image(0)) == hash(styledPage),
                 "Variable preview changed another model's weight");
         require(variable.setWeight(normalWeight) && hash(variable.image(0)) == normal,
                 "Variable weight did not restore the original page");
@@ -3682,7 +3858,8 @@ int main(int argc, char **argv)
                     "Manual optical size was rejected");
             require(restored.open(styledBytes, variable.viewport(), variable.state(), &error),
                     qPrintable(error));
-            require(restored.opticalSize() == points, "Manual optical size was lost on reopening");
+            require(restored.opticalSize() == points && LVRendGetFontOpticalSize() == points,
+                    "Manual optical size was lost on reopening");
             require(!variable.setOpticalSize(points + 0.5),
                     "Optical size accepted a fractional point");
         } else
@@ -4046,12 +4223,97 @@ int main(int argc, char **argv)
                         [](const QString &name) {
                             return name.endsWith(".png") ? QSize(64, 64) : QSize();
                         } });
+        // The in-process raster must paint exactly like the encoded image,
+        // including transparency, scaling and the image viewer.
+        {
+            QImage plate(64, 64, QImage::Format_ARGB32);
+            for (int y = 0; y < plate.height(); ++y)
+                for (int x = 0; x < plate.width(); ++x)
+                    plate.setPixel(x, y, qRgba(x * 4, y * 4, 85, x + 3 * y));
+            QByteArray bytes;
+            QBuffer output(&bytes);
+            require(output.open(QIODevice::WriteOnly) && plate.save(&output, "PNG"),
+                    "Cannot encode the comparison image");
+            auto render = [&](bool direct) {
+                auto source = resources->fresh();
+                source->setImageLoader([&](const QString &, const kobalt::ResourceCache::Sink &sink,
+                                           QString *, QImage &pixels,
+                                           const kobalt::ResourceCache::Transfer &) {
+                    if (!direct)
+                        return sink(bytes.constData(), bytes.size());
+                    pixels = plate;
+                    return true;
+                });
+                kobalt::EngineDocument book(kobalt::test::readerFonts());
+                require(book.openResources(source, sizes, QSize(600, 800), {}, &error),
+                        qPrintable(error));
+                const auto before = book.image(0);
+                require(book.loadNextImage() && book.loadNextImage(), "Missing deferred images");
+                const auto after = book.image(0);
+                require(before != after && source->error().isEmpty(),
+                        "The native image kept its placeholder");
+                return qMakePair(after, book.imageAt({}, "OPS/good.png"));
+            };
+            const auto reference = render(false);
+            const auto native = render(true);
+            require(!reference.second.isNull() && reference == native,
+                    "The native bitmap changed the page or viewer pixels");
+            auto paused = resources->fresh();
+            kobalt::ResourceCache::GrowthPause pause(*paused);
+            int calls = 0;
+            paused->setImageLoader([&](const QString &, const kobalt::ResourceCache::Sink &,
+                                       QString *, QImage &pixels,
+                                       const kobalt::ResourceCache::Transfer &request) {
+                require(bool(request.current), "A redraw bypassed cancellation during pagination");
+                ++calls;
+                pixels = plate;
+                return true;
+            });
+            kobalt::EngineDocument book(kobalt::test::readerFonts());
+            require(book.openResources(paused, sizes, QSize(600, 800), {}, &error),
+                    qPrintable(error));
+            const auto current = [] { return true; };
+            require(kobalt::pagePlaceholders(book.image(0)).size() == 2
+                            && book.loadNextImage(current) && book.loadNextImage(current)
+                            && book.image(0) == reference.first && calls == 2
+                            && !paused->decodedBytes() && !book.loadNextImage(current),
+                    "Two native images did not settle with decoded cache growth paused");
+        }
+        {
+            auto broken = resources->fresh();
+            int transfers = 0;
+            broken->setImageLoader([&](const QString &, const kobalt::ResourceCache::Sink &sink,
+                                       QString *, QImage &,
+                                       const kobalt::ResourceCache::Transfer &) {
+                ++transfers;
+                return sink("invalid", 7);
+            });
+            kobalt::EngineDocument corrupt(kobalt::test::readerFonts());
+            require(corrupt.openResources(broken, sizes, QSize(600, 800), {}, &error),
+                    qPrintable(error));
+            corrupt.image(0);
+            require(corrupt.loadNextImage() && corrupt.loadNextImage(), "Missing corrupt fixture");
+            const auto failures = kobalt::pagePlaceholders(corrupt.image(0));
+            require(failures.size() == 2 && failures.first().failedResource >= 0
+                            && failures.last().failedResource >= 0 && transfers == 2,
+                    "Invalid image bytes did not produce two retry targets");
+            const int index = failures.first().failedResource;
+            require(corrupt.retryImage(index) && !corrupt.retryImage(index),
+                    "A failed image queued more than one retry");
+            const auto waiting = kobalt::pagePlaceholders(corrupt.image(0));
+            require(waiting.size() == 2 && waiting.first().failedResource < 0
+                            && waiting.last() == failures.last(),
+                    "Retry reset the other image on the page");
+            require(corrupt.loadNextImage()
+                            && kobalt::pagePlaceholders(corrupt.image(0)) == failures
+                            && transfers == 3,
+                    "Retry reused invalid cached bytes");
+        }
         kobalt::EngineDocument deferred(kobalt::test::readerFonts());
         require(deferred.openResources(resources, sizes, QSize(600, 800), {}, &error),
                 qPrintable(error));
         {
-            // The gray rectangle of an image that is not loaded yet comes
-            // at the size the painter draws, not at the size of the source.
+            // The transparent rows use the size the painter draws.
             auto *view = static_cast<LVDocView *>(
                     const_cast<void *>(kobalt::ReaderSourceIndexProbe::currentView(deferred)));
             std::function<ldomNode *(ldomNode *)> firstImage = [&](ldomNode *node) -> ldomNode * {
@@ -4068,7 +4330,7 @@ int main(int argc, char **argv)
             auto source = node->getObjectImageSource();
             require(!source.isNull() && source->Decode(&rows),
                     "Cannot draw the placeholder of a deferred image");
-            require(rows.width == 16 && rows.height == 24 && rows.lines == 24 && rows.gray,
+            require(rows.width == 16 && rows.height == 24 && rows.lines == 24 && rows.transparent,
                     "A deferred image placeholder came at the size of its source");
         }
         deferred.image(0);
@@ -4140,6 +4402,74 @@ int main(int argc, char **argv)
                         [](const QString &name) {
                             return name.endsWith(".png") ? QSize(64, 64) : QSize();
                         } });
+        {
+            // Idle work discovers both neighbours before either one is shown.
+            auto pages = plates;
+            pages["OPS/chapter.xhtml"] =
+                    "<html xmlns='http://www.w3.org/1999/xhtml'><body><p><img src='first.png'/></p>"
+                    "<p style='page-break-before:always'>Text only.</p>"
+                    "<p style='page-break-before:always'><img src='good.png'/></p></body></html>";
+            auto lengths = plateSizes;
+            lengths["OPS/chapter.xhtml"] = pages["OPS/chapter.xhtml"].size();
+            auto cache = std::make_shared<kobalt::ResourceCache>(
+                    pages.keys(),
+                    kobalt::ResourceCache::Access{
+                            [&](const QString &name, const kobalt::ResourceCache::Sink &sink,
+                                QString *) {
+                                const auto bytes = pages.value(name);
+                                return sink(bytes.constData(), bytes.size());
+                            },
+                            {},
+                            {},
+                            [](const QString &name) {
+                                return name.endsWith(".png") ? QSize(64, 64) : QSize();
+                            } });
+            int calls = 0;
+            bool fail = false;
+            bool preview = false;
+            cache->setImageLoader([&](const QString &, const kobalt::ResourceCache::Sink &,
+                                      QString *reason, QImage &pixels,
+                                      const kobalt::ResourceCache::Transfer &request) {
+                ++calls;
+                if (fail) {
+                    *reason = "Synthetic preview timeout";
+                    return false;
+                }
+                require(preview || request.current,
+                        "A page draw started an uncancellable transfer");
+                pixels = picture;
+                return true;
+            });
+            kobalt::EngineDocument book(kobalt::test::readerFonts());
+            require(book.openResources(cache, lengths, QSize(600, 800), {}, &error),
+                    qPrintable(error));
+            require(book.pages() == 3 && book.go(1), "Open the middle text page");
+            const auto current = [] { return true; };
+            const auto left = kobalt::pagePlaceholders(book.image(0));
+            const auto right = kobalt::pagePlaceholders(book.image(2));
+            require(left.size() == 1 && right.size() == 1 && !calls,
+                    "Queue both neighbouring images");
+            require(book.loadNextImage(current) && book.loadNextImage(current)
+                            && kobalt::pagePlaceholders(book.image(2)).isEmpty() && book.go(0)
+                            && kobalt::pagePlaceholders(book.image(0)).isEmpty() && calls == 2,
+                    "A prepared neighbour was fetched twice");
+            cache->purgeDecoded(-1);
+            book.setDarkMode(true);
+            require(!kobalt::pagePlaceholders(book.image(0)).isEmpty() && calls == 2,
+                    "Drawing after eviction must defer native image access");
+            require(book.loadNextImage(current)
+                            && kobalt::pagePlaceholders(book.image(0)).isEmpty(),
+                    "The idle draw did not restore the evicted image");
+            cache->purgeDecoded(-1);
+            preview = true;
+            fail = true;
+            const int before = calls;
+            require(book.imageAt(left.first().bounds.center()).isNull() && calls == before + 1,
+                    "A failed point preview returned a blank viewer image");
+            fail = false;
+            require(!book.imageAt(left.first().bounds.center()).isNull() && calls == before + 2,
+                    "A failed preview blocked another hold after the provider recovered");
+        }
         kobalt::EngineDocument plateBook(kobalt::test::readerFonts());
         require(plateBook.openResources(plateResources, plateSizes, QSize(600, 800), {}, &error),
                 qPrintable(error));
@@ -4151,8 +4481,16 @@ int main(int argc, char **argv)
             return result;
         };
         const auto placeholders = keys();
+        const auto loading = kobalt::pageContent(plateBook.image(1));
+        require(loading.placeholders.size() == 1
+                        && loading.placeholders.first().bounds == loading.images.rectangles.first()
+                        && kobalt::pagePlaceholders(plateBook.image(0)).isEmpty(),
+                "The placeholder did not use the illustration's bounds");
         require(plateBook.loadNextImage(), "The first plate did not load");
         const auto firstLoaded = keys();
+        require(kobalt::pagePlaceholders(plateBook.image(1)).isEmpty()
+                        && !kobalt::pagePlaceholders(plateBook.image(2)).isEmpty(),
+                "Loading one plate cleared the wrong indicator");
         require(firstLoaded[1] == placeholders[1], "An image load drew a text page again");
         require(firstLoaded[0] != placeholders[0] && firstLoaded[2] != placeholders[2],
                 "An image load kept a page that showed a placeholder");

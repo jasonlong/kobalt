@@ -1,4 +1,5 @@
 #pragma once
+#include "annotation_sync_policy.h"
 #include "model/chapter.h"
 #include "storage/bookmark_store.h"
 #include "storage/record_writer.h"
@@ -98,22 +99,42 @@ public:
     int bookPage(int index) const;
 
     QString printedPage(const QString &position) const { return printedPages_.value(position); }
+
     // The page of the bookmark at `position` in the current layout, or -1.
     int pageOf(const QString &position) const;
     enum class Toggle { Refused, Removed, Adding };
     // Removes the bookmark on `page`, or starts adding one there.
     Toggle toggle(int page);
-    bool remove(const QString &position);
-    bool setPin(const QString &position, const QString &name, const QString &icon);
+    // Positions can repeat. Edits always target the row selected by the reader.
+    bool remove(const QString &localId);
+    bool setPin(const QString &localId, const QString &name, const QString &icon);
 
     const QVector<int> &pages() const { return pages_; }
 
     // True until the newest save has reported back.
     bool discardQueuedWrites() { return !writer || writer->discardQueued(); }
+
     bool saving() const { return reported < posted; }
 
     // Waits for the running and pending save, for example before USB export.
     void flush();
+
+    AnnotationSyncPolicy syncPolicy;
+
+    // Leave the bookmark and its sync pairing alone while the editor holds a draft.
+    std::function<QString()> pinBeingEdited;
+
+    QString editedPin() const { return pinBeingEdited ? pinBeingEdited() : QString(); }
+
+    quint64 editGeneration() const { return generation; }
+
+    bool applySync(QVector<Bookmark> rows, AnnotationPairings changes = {})
+    {
+        if (!writable() || saving() || retryPending)
+            return false;
+        layout_.clear();
+        return save(std::move(rows), {}, "sync", &changes);
+    }
 
     bool hasFailedSave() const { return retryPending; }
 
@@ -134,7 +155,8 @@ public:
 
 private:
     void merge();
-    bool save(QVector<Bookmark> bookmarks, QVector<int> pages, const char *reason);
+    bool save(QVector<Bookmark> bookmarks, QVector<int> pages, const char *reason,
+              const AnnotationPairings *pairings = nullptr);
     void preferBookmarkedImages();
     // `before` is the error count when the save was posted.
     void finishSave(quint64 save, bool ok, const QString &error, quint64 before,
@@ -159,10 +181,13 @@ private:
     // is on storage. `saved` is the newest list known to be there. Pages of
     // lists replaced since then, in `restore`'s layout, let a failed save
     // return to `saved` without a new lookup.
+    // A newer edit can replace the queued save before it starts.
+    AnnotationPairings pendingPairings;
     std::unique_ptr<storage::RecordWriter> writer;
     std::shared_ptr<BookmarkStore> saver;
     QVector<Bookmark> saved;
     QVector<Bookmark> retryBookmarks;
+    AnnotationPairings retryPairings;
     bool retryPending = false;
     QHash<QString, int> restore;
     QString restoreLayout;

@@ -10,11 +10,24 @@ if(NOT KOBALT_KINDLE_NATIVE_TESTING AND NOT CMAKE_CROSSCOMPILING)
 endif()
 set(KOBALT_KINDLE ON)
 set(adapters dictionary.cpp main.cpp window.cpp window.h services.cpp services.h network.cpp display.cpp device.cpp device.h properties.cpp properties.h)
-set(standalone_sources library_sleep_frame.cpp reader.cpp reader.h
-    start_screen.cpp start_screen.h)
+set(shell_sources library_sleep_frame.cpp start_screen.cpp start_screen.h updates/ota.cpp updates/transfer.cpp updates/updates.cpp)
 set(reader_platform kindle)
 set(reader_target kobalt_kindle)
-include("${KOBALT_ROOT}/cmake/standalone.cmake")
+include("${KOBALT_ROOT}/cmake/reader_device.cmake")
+set(KOBALT_KINDLE_TRIAL OFF CACHE INTERNAL "Local reader trial")
+set(KOBALT_KINDLE_OTA OFF CACHE INTERNAL "Reader supports staged updates")
+if(NOT KOBALT_DEVICE_EVAL)
+    kobalt_build_config("${KOBALT_ROOT}" KOBALT_READER_UPDATE_URL OFF)
+    include("${KOBALT_ROOT}/cmake/reader-trial.cmake")
+    kobalt_reader_trial_ca(kobalt_kindle)
+    if(NOT "$ENV{KOBALT_READER_TRIAL_CA}" STREQUAL "")
+        set(KOBALT_KINDLE_TRIAL ON CACHE INTERNAL "Local reader trial")
+    endif()
+    if(KOBALT_BUILD_OTA_URL)
+        set(KOBALT_KINDLE_OTA ON CACHE INTERNAL "Reader supports staged updates")
+        target_compile_definitions(kobalt_kindle PRIVATE KOBALT_READER_UPDATE_URL="${KOBALT_BUILD_OTA_URL}")
+    endif()
+endif()
 target_link_libraries(kobalt_kindle PRIVATE "${prefix}/lib/libmobi.a")
 if(UNIX AND NOT APPLE)
     target_link_libraries(kobalt_kindle PRIVATE rt)
@@ -49,9 +62,23 @@ else()
     target_compile_definitions(kobalt-device-info PRIVATE KOBALT_KINDLE_NATIVE_TESTING)
     include(CTest)
     if(BUILD_TESTING)
+        if(KOBALT_DEVICE_EVAL)
+            add_test(NAME kindle.benchmark COMMAND "${CMAKE_COMMAND}"
+                "-DAPP=$<TARGET_FILE:kobalt_kindle>" "-DROOT=${KOBALT_ROOT}" "-DBUILD=${CMAKE_BINARY_DIR}"
+                -P "${kindle_build}/run-benchmark.cmake")
+            set_tests_properties(kindle.benchmark PROPERTIES TIMEOUT 640)
+        endif()
         add_test(NAME kindle.archive COMMAND "${CMAKE_COMMAND}" "-DBUILD=${CMAKE_BINARY_DIR}"
             -P "${kindle_build}/archive-test.cmake")
         set_tests_properties(kindle.archive PROPERTIES TIMEOUT 30)
+        if(NOT KOBALT_DEVICE_EVAL)
+            add_executable(kindle-ota-test "${kindle_tests}/ota.cpp" "${host_dir}/display.cpp"
+                "${source}/hosts/shared/updates/ota.cpp" "${source}/hosts/shared/updates/updates.cpp")
+            target_include_directories(kindle-ota-test PRIVATE "${source}" "${KOBALT_ROOT}/tests/support" "${CMAKE_CURRENT_BINARY_DIR}")
+            target_link_libraries(kindle-ota-test PRIVATE kobalt_ui ${kobalt_modules} Qt6::Sql ZLIB::ZLIB)
+            add_test(NAME kindle.ota COMMAND kindle-ota-test "$<TARGET_FILE:kobalt_kindle>")
+            set_tests_properties(kindle.ota PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+        endif()
         add_test(NAME kindle.models COMMAND sh "${kindle_tests}/launcher/model-test.sh")
         add_executable(kindle-mtk-display "${kindle_tests}/qpa/mtk_display_test.cpp" "${host_dir}/qpa/framebuffer.cpp")
         target_include_directories(kindle-mtk-display PRIVATE "${host_dir}/qpa")
@@ -85,7 +112,7 @@ else()
         target_link_libraries(kindle-device-test PRIVATE Qt6::Widgets)
         add_executable(kindle-dictionary-test "${kindle_tests}/dictionary_test.cpp" "${host_dir}/dictionary.cpp")
         target_include_directories(kindle-dictionary-test PRIVATE "${host_dir}" "${source}" "${prefix}/include" "${CMAKE_CURRENT_BINARY_DIR}")
-        target_link_libraries(kindle-dictionary-test PRIVATE Qt6::Core Qt6::Sql "${prefix}/lib/libmobi.a")
+        target_link_libraries(kindle-dictionary-test PRIVATE kobalt_support Qt6::Core Qt6::Sql "${prefix}/lib/libmobi.a")
         add_test(NAME kindle.dictionaries COMMAND kindle-dictionary-test
             "${prefix}/../sources/libmobi/tests/samples/sample-dict-infl2.mobi")
         add_test(NAME kindle.device COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:kindle-device-test>"
@@ -93,10 +120,10 @@ else()
         set_tests_properties(kindle.device PROPERTIES TIMEOUT 15)
         add_test(NAME kindle.launcher COMMAND sh "${kindle_tests}/launcher/supervisor-test.sh"
             "${CMAKE_BINARY_DIR}/test-tmp")
-        add_test(NAME kindle.standalone COMMAND "${CMAKE_COMMAND}"
+        add_test(NAME kindle.reader COMMAND "${CMAKE_COMMAND}"
             "-DAPP=$<TARGET_FILE:kobalt_kindle>" "-DROOT=${KOBALT_ROOT}" "-DBUILD=${CMAKE_BINARY_DIR}"
             -P "${kindle_build}/run-smoke.cmake")
-        set_tests_properties(kindle.standalone PROPERTIES TIMEOUT 90
+        set_tests_properties(kindle.reader PROPERTIES TIMEOUT 90
             ENVIRONMENT "KOBALT_KINDLE_DISPLAY_PROFILE=zelda300;KOBALT_KINDLE_OASIS_GRIP=D;KOBALT_KINDLE_TEST_BUTTONS=swap")
         add_test(NAME kindle.fresh COMMAND "${CMAKE_COMMAND}"
             "-DAPP=$<TARGET_FILE:kobalt_kindle>" "-DROOT=${KOBALT_ROOT}" "-DBUILD=${CMAKE_BINARY_DIR}" -DFRESH=ON

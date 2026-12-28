@@ -5,6 +5,7 @@
 #include "reading/opening_job.h"
 #include "reading/sleep_status.h"
 #include "settings/session_timeout.h"
+#include "settings/reading_timeout.h"
 #include "reading/remaining_time.h"
 #include "reading/header_footer.h"
 #include "reading/rendering_mode.h"
@@ -405,6 +406,13 @@ int main()
             require(features::enabled(clean, feature), "Invalid feature flag hid a feature");
         }
     }
+    for (const auto *mode : { "pages", "chapters" }) {
+        const auto saved = appearance::cleanPreferences(
+                { { "navigation_bar_buttons", mode }, { "default_menu_view", "seek" } });
+        require(!saved.contains("navigation_bar_buttons")
+                        && saved.value("default_menu_view") == "seek",
+                "Retiring the button action changed the Navigate menu choice");
+    }
     const auto hiddenFeatures =
             appearance::cleanPreferences({ { "disable_navigate", true },
                                            { "disable_stats", true },
@@ -469,6 +477,25 @@ int main()
                 "Invalid Light shortcut preference did not default to hidden");
     require(!appearance::cleanPreferences({}).value("light_dark_mode_shortcut").toBool(false),
             "Older preferences enabled the Light shortcut");
+
+    require(readingTimeout::minutes({}) == 2, "Older preferences lost the reading timeout");
+    for (int minutes : { 0, 2, 5, 15, 30 }) {
+        const auto preferences = appearance::cleanPreferences(
+                { { readingTimeout::preferenceKey, minutes }, { "optional", "keep" } });
+        require(preferences.value(readingTimeout::preferenceKey).toInt(-1) == minutes
+                        && readingTimeout::minutes(preferences) == minutes
+                        && preferences.value("optional").toString() == "keep",
+                "Reading timeout cleanup lost a supported choice or an optional field");
+        require(appearance::same({}, preferences), "Reading timeout invalidated the book layout");
+    }
+    for (const auto &invalid : { QJsonValue(-1), QJsonValue(3), QJsonValue(5.5), QJsonValue("0"),
+                                 QJsonValue(true), QJsonValue() }) {
+        const auto preferences =
+                appearance::cleanPreferences({ { readingTimeout::preferenceKey, invalid } });
+        require(!preferences.contains(readingTimeout::preferenceKey)
+                        && readingTimeout::minutes(preferences) == 2,
+                "Invalid reading timeout did not fall back to two minutes");
+    }
 
     require(sessionTimeout::minutes({}) == 15,
             "Older preferences lost the default session timeout");
@@ -580,6 +607,11 @@ int main()
                         .toBool(true),
                 "Invalid opening cover preference did not use the cover default");
 
+    for (bool show : { false, true })
+        require(!appearance::cleanPreferences({ { "show_recent_books", show } })
+                         .contains("show_recent_books"),
+                "Retired Recent books option survived preference cleanup");
+
     const auto dictionary =
             appearance::cleanPreferences(qt::object({ { "dictionary_font_face", "Libron" },
                                                       { "dictionary_font_size", 120 },
@@ -600,7 +632,7 @@ int main()
             "Dictionary UI preferences invalidated the book layout");
     // Appearance settings decide the layout. The list must stay complete, because a
     // missing key would let a retained layout survive a changed setting.
-    require(appearance::keys.size() == 44, "The appearance keys changed without this check");
+    require(appearance::keys.size() == 48, "The appearance keys changed without this check");
     require(appearance::bookDefaults({}).value("paragraph_indent").toInt() == -1,
             "Paragraph indentation no longer defaults to Publisher");
     for (int percent : { -1, 0, 100, 300 }) {
@@ -846,25 +878,39 @@ int main()
     const auto advanced = qt::object({ { "word_spacing", 93 },
                                        { "justification_tracking", 5 },
                                        { "hanging_punctuation", true },
+                                       { "ruled_lines", "dotted" },
+                                       { "ruled_lines_shade", "dark" },
+                                       { "ruled_lines_width", "page" },
+                                       { "ruled_lines_offset", 2 },
                                        { "widows_orphans", "avoid" } });
     auto advancedBook = qt::object({ { "font_pixels", 40 },
                                      { "word_spacing", 120 },
                                      { "justification_tracking", 15 },
+                                     { "ruled_lines", "solid" },
                                      { "widows_orphans", "allow" } });
     appearance::applyBookDefaults(advancedBook, appearance::bookDefaults(advanced));
     require(advancedBook.value("word_spacing").toInt() == 93
                     && advancedBook.value("justification_tracking").toInt() == 5
                     && advancedBook.value("widows_orphans").toString() == "avoid"
+                    && advancedBook.value("ruled_lines").toString() == "dotted"
+                    && advancedBook.value("ruled_lines_shade").toString() == "dark"
+                    && advancedBook.value("ruled_lines_width").toString() == "page"
+                    && advancedBook.value("ruled_lines_offset").toInt() == 2
                     && advancedBook.value("hanging_punctuation").toBool(),
             "An existing book replaced global advanced text settings");
     appearance::applyBookDefaults(advancedBook, appearance::bookDefaults({}));
     require(advancedBook.value("word_spacing").toInt() == 100
                     && advancedBook.value("justification_tracking").toInt() == 0
                     && advancedBook.value("widows_orphans").toString() == "publisher"
+                    && advancedBook.value("ruled_lines").toString() == "off"
+                    && advancedBook.value("ruled_lines_shade").toString() == "medium"
+                    && advancedBook.value("ruled_lines_width").toString() == "column"
+                    && advancedBook.value("ruled_lines_offset").toInt(-1) == 0
                     && !advancedBook.value("hanging_punctuation").toBool(),
             "Missing global settings retained stale advanced text choices");
     for (const auto *key :
-         { "word_spacing", "justification_tracking", "hanging_punctuation", "widows_orphans" }) {
+         { "word_spacing", "justification_tracking", "hanging_punctuation", "ruled_lines",
+           "ruled_lines_shade", "ruled_lines_width", "ruled_lines_offset", "widows_orphans" }) {
         auto changedAdvanced = from;
         changedAdvanced[key] = advanced.value(key);
         require(!appearance::same(changedAdvanced, from), "Advanced text reused a retained layout");
@@ -877,6 +923,18 @@ int main()
                          .value("hanging_punctuation")
                          .toBool(),
                 "Invalid hanging punctuation preference did not default to Off");
+    for (const auto &invalid : { QJsonValue("wavy"), QJsonValue(true), QJsonValue() }) {
+        const auto cleaned = appearance::cleanPreferences({ { "ruled_lines", invalid },
+                                                            { "ruled_lines_shade", invalid },
+                                                            { "ruled_lines_width", invalid },
+                                                            { "ruled_lines_offset", invalid } });
+        const auto defaults = appearance::bookDefaults(cleaned);
+        require(cleaned.isEmpty() && defaults.value("ruled_lines").toString() == "off"
+                        && defaults.value("ruled_lines_shade").toString() == "medium"
+                        && defaults.value("ruled_lines_width").toString() == "column"
+                        && defaults.value("ruled_lines_offset").toInt(-1) == 0,
+                "Invalid ruled lines preferences did not use the defaults");
+    }
     for (const auto *key : { "top_margin_pixels", "bottom_margin_pixels" }) {
         auto vertical = from;
         vertical[key] = 36;
@@ -1096,12 +1154,119 @@ int main()
             "A book-specific legacy setting or a fresh profile enabled global Bold reading");
     for (const auto density : { 212, 227, 265, 300 }) {
         readingPpi.store(density);
-        require(defaultFontPixels() == halfPointPixels(22), "Default text size is not 11 points");
-        require(minimumFontPixels() == halfPointPixels(12)
-                        && maximumFontPixels() == halfPointPixels(96),
+        require(defaultFontPixels() == quarterPointPixels(44),
+                "Default text size is not 11 points");
+        require(minimumFontPixels() == quarterPointPixels(24)
+                        && maximumFontPixels() == quarterPointPixels(192),
                 "Engine size limits do not match the 6 to 48 point controls");
     }
+    // Every press of plus or minus gives other pixels, up to the end of the
+    // range, and the size it shows is the size read back from those pixels.
+    for (const int density : { 100, 144, 167, 212, 213, 227, 265, 287, 288, 300, 320, 450, 600 }) {
+        readingPpi.store(density);
+        for (int size = 24; size <= 192; size += 4)
+            require(pixelQuarterPoints(quarterPointPixels(size)) == size,
+                    "A whole point size read back as another size");
+        for (int size = 24; density >= 144 && size <= 192; size += 2)
+            require(pixelQuarterPoints(quarterPointPixels(size)) == size,
+                    "A half point size read back as another size");
+        for (int size = 24; density >= 288 && size <= 192; ++size)
+            require(pixelQuarterPoints(quarterPointPixels(size)) == size,
+                    "A quarter point size read back as another size");
+        for (const bool fine : { false, true }) {
+            // Books can hold any pixel size, also one that no step gives.
+            for (int pixels = minimumFontPixels(); pixels <= maximumFontPixels(); ++pixels) {
+                const int size = pixelQuarterPoints(pixels);
+                for (const int direction : { -1, 1 }) {
+                    const int limit = direction > 0 ? maximumFontPixels() : minimumFontPixels();
+                    const int next = steppedQuarterPoints(size, direction, fine);
+                    const int nextPixels = quarterPointPixels(next);
+                    require(pixels == limit || (nextPixels - pixels) * direction > 0,
+                            "A size step kept the same pixels or went the wrong way");
+                    require(next >= minimumQuarterPoints && next <= maximumQuarterPoints
+                                    && pixelQuarterPoints(nextPixels) == next,
+                            "The size changed when it was read back");
+                }
+            }
+        }
+        // Fine steps skip no size that this screen can show, below 288 ppi.
+        if (density <= 288) {
+            int size = minimumQuarterPoints, steps = 0;
+            for (int next; (next = steppedQuarterPoints(size, 1, true)) != size; size = next)
+                ++steps;
+            require(size == maximumQuarterPoints
+                            && steps == maximumFontPixels() - minimumFontPixels(),
+                    "Fine steps left out a pixel size");
+        }
+    }
     readingPpi.store(300);
+    // The normal steps: half a point, and one point from 32 pt.
+    require(steppedQuarterPoints(44, 1, false) == 46 && steppedQuarterPoints(44, -1, false) == 42
+                    && steppedQuarterPoints(126, 1, false) == 128
+                    && steppedQuarterPoints(128, 1, false) == 132
+                    && steppedQuarterPoints(130, -1, false) == 126
+                    && steppedQuarterPoints(192, 1, false) == 192
+                    && steppedQuarterPoints(24, -1, false) == 24,
+            "The normal text size steps changed");
+    // A saved 8.75 pt returns to the normal sizes on the next press.
+    require(steppedQuarterPoints(35, 1, false) == 36 && steppedQuarterPoints(35, -1, false) == 34
+                    && steppedQuarterPoints(35, 1, true) == 36
+                    && steppedQuarterPoints(36, -1, true) == 35
+                    && steppedQuarterPoints(128, 1, true) == 129,
+            "A quarter point size steps to the wrong size");
+    // The one-time conversion of old line spacing leaves current values alone.
+    for (const int spacing : { 80, 90, 99 }) {
+        auto current = qt::object({ { "line_spacing", spacing }, { "line_spacing_version", 1 } });
+        appearance::migrateLineSpacing(current);
+        require(current.value("line_spacing").toInt() == spacing,
+                "The line spacing conversion changed a current value");
+        current["font_pixels"] = quarterPointPixels(35);
+        QJsonObject remembered;
+        appearance::rememberTextLayout(remembered, current);
+        const auto next = appearance::bookDefaults(remembered);
+        require(next.value("line_spacing").toInt() == spacing
+                        && next.value("font_pixels").toInt() == quarterPointPixels(35),
+                "A new book did not take over the last fine text choices");
+    }
+    require(!appearance::cleanPreferences(qt::object({ { "fine_typography", "yes" } }))
+                            .contains("fine_typography")
+                    && appearance::cleanPreferences(qt::object({ { "fine_typography", true } }))
+                               .value("fine_typography")
+                               .toBool(),
+            "Settings cleanup did not check the fine typography choice");
+    readingPpi.store(300);
+    // Both orientations use the physical short edge, before reserving the strips.
+    require(maximumMarginDesign({ 1440, 1920 }) == 360 && maximumMarginDesign({ 1920, 1440 }) == 360
+                    && maximumMarginDesign({ 1072, 1448 }) == 267
+                    && maximumMarginDesign({ 1264, 1680 }) == 315,
+            "The margin limit must round down to a whole button step");
+    const auto copied = qt::object({ { appearance::pageMarginsKey,
+                                       qt::object({ { "margin_pixels", 330 },
+                                                    { "top_margin_pixels", 330 },
+                                                    { "bottom_margin_pixels", 330 } }) } });
+    const auto wide = appearance::bookDefaults(copied, 360);
+    const auto memory = appearance::layoutMemory(wide).value(appearance::pageMarginsKey).toObject();
+    const auto narrow = appearance::bookDefaults(copied, 267);
+    for (const auto *key : appearance::marginKeys)
+        require(wide.value(key).toInt() == 330 && memory.value(key).toInt() == 330
+                        && narrow.value(key).toInt() == 267,
+                "A copied margin must keep its physical size up to the receiving screen's limit");
+    readingPpi.store(212);
+    require(maximumMarginDesign({ 758, 1024 }) == 267
+                    && appearance::bookDefaults(copied, 267).value("margin_pixels").toInt() == 189,
+            "The margin limit must use the reading density");
+    readingPpi.store(167);
+    const auto rounded = appearance::layoutMemory(appearance::bookDefaults(copied, 267))
+                                 .value(appearance::pageMarginsKey)
+                                 .toObject();
+    for (const auto *key : appearance::marginKeys)
+        require(rounded.value(key).toInt() == 267,
+                "Rounding on a low-density reader raised the saved margin above its limit");
+    readingPpi.store(300);
+    require(verticalMarginLimitPixels(421, 46, 150) == 86
+                    && verticalMarginLimitPixels(421, 60, 150) == 48
+                    && verticalMarginLimitPixels(421, 60, 200) == 0,
+            "Vertical margins must leave room for three lines when the page is tall enough");
     auto inherited = appearance::typographyDefaults();
     inherited["columns"] = 2;
     inherited["column_spacing"] = 45;
@@ -1226,9 +1391,9 @@ int main()
     legacyMargins[appearance::pageMarginsKey] = qt::object({ { "margin_pixels", -5 },
                                                              { "top_margin_pixels", 999 },
                                                              { "bottom_margin_pixels", 12 } });
-    initial = appearance::bookDefaults(legacyMargins);
+    initial = appearance::bookDefaults(legacyMargins, 267);
     require(initial.value("margin_pixels").toInt() == 0
-                    && initial.value("top_margin_pixels").toInt() == 120
+                    && initial.value("top_margin_pixels").toInt() == 267
                     && initial.value("bottom_margin_pixels").toInt() == 12,
             "Shared margins did not override legacy values within slider bounds");
     const auto retired =

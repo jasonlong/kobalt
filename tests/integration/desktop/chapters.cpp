@@ -1,3 +1,4 @@
+#include "app/reader/panels/choice_screen.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -23,6 +24,7 @@ void DesktopTests::printedPageNavigation()
     if (!fixture.visible("navigationChapters"))
         QVERIFY(fixture.press("readingPage"));
     QVERIFY(fixture.press("navigationChapters"));
+    QTRY_COMPARE(labelText(fixture, "chapter0Page"), QString("1"));
     QVERIFY(fixture.press("contentsMore"));
     QVERIFY(!fixture.visible("contentsShowLandmarks"));
     QVERIFY(fixture.press("contentsShowPrinted"));
@@ -68,6 +70,8 @@ void DesktopTests::printedPageNavigation()
     // Chapter three starts before its own marker, so it inherits 42.
     QTRY_COMPARE(labelText(fixture, "chapter2Page"), QString("42"));
     QTRY_COMPARE(labelText(fixture, "chapter0Page"), strings::get("reader.screen_number").arg(1));
+    QVERIFY(fixture.press("navigationStats"));
+    QTRY_VERIFY(labelText(fixture, "graphChapterPosition").startsWith("Screen "));
 }
 
 void DesktopTests::illustratedNavigation()
@@ -93,8 +97,15 @@ void DesktopTests::mainTextBoundaries()
     const auto restore = qScopeGuard([] { renderingMode::setOverride(-1); });
     Fixture fixture(false, false, false, true, false, false, [](ReaderHostServices &services) {
         services.diagnostics.detailedStateReports = true;
+        services.display.presentation = [](QWidget *) {
+            return std::make_unique<test::HostPresentation>(
+                    std::make_shared<test::SleepPresentationState>());
+        };
     });
     QVERIFY(fixture.prepared);
+    auto options = storage::readJson(fixture.paths.preferences());
+    sleep::setDesign(options, sleep::Design::Page);
+    QVERIFY(storage::writeJson(fixture.paths.preferences(), options));
     selectPreview(fixture, 1);
     QVERIFY(createBook(fixture.directory.path(), filename));
     const auto path = fixture.directory.filePath(filename);
@@ -104,6 +115,9 @@ void DesktopTests::mainTextBoundaries()
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QTRY_VERIFY(fixture.state().contains("main_page_label"));
     const bool nested = filename.startsWith("nested");
+    // The opening frame can arrive before the background word count.
+    QTRY_VERIFY_WITH_TIMEOUT(
+            fixture.state().value("word_counts").toObject().value("main_words").toInt() > 0, 10000);
     const auto initial = fixture.state();
     const auto words = initial.value("word_counts").toObject();
     QCOMPARE(words.value("main_words").toInt(), nested ? words.value("total_words").toInt() : 3152);
@@ -119,6 +133,9 @@ void DesktopTests::mainTextBoundaries()
         const auto mainPagesLeft = initial.value("main_last_page").toInt()
                 - initial.value("main_first_page").toInt() + 1;
         QCOMPARE(labelText(fixture, "graphBookFigure").toInt(), mainPagesLeft);
+        const auto main = fixture.window.readerWindow()->powerScreenSnapshot();
+        QVERIFY(!main.image.isNull() && !main.remaining.isEmpty());
+        QCOMPARE(main.remaining, strings::get("sleep.time_left").arg(main.details.left));
         QVERIFY(fixture.press("graphWordScope"));
         QCOMPARE(labelText(fixture, "statsWordScopeTitle"),
                  strings::get("stats.count_words_in_title"));
@@ -128,9 +145,14 @@ void DesktopTests::mainTextBoundaries()
         QTRY_COMPARE(
                 labelText(fixture, "graphBookWords"),
                 strings::get("stats.volume_words").arg(strings::get("stats.words").arg("8,106")));
+        QTRY_VERIFY(!fixture.window.readerWindow()->pendingStorageSave());
         QCOMPARE(
                 storage::readJson(fixture.paths.preferences()).value("stats_word_scope").toString(),
                 QString("volume"));
+        const auto volume = fixture.window.readerWindow()->powerScreenSnapshot();
+        QVERIFY(!volume.image.isNull() && !volume.remaining.isEmpty());
+        QVERIFY(volume.remaining != main.remaining);
+        QCOMPARE(volume.remaining, strings::get("sleep.time_left").arg(volume.details.left));
         QVERIFY(fixture.press("graphWordScope"));
         QTRY_VERIFY(fixture.visible("statsWordMain"));
         QVERIFY(fixture.press("statsWordMain"));
@@ -161,8 +183,10 @@ void DesktopTests::mainTextBoundaries()
         QVERIFY(fixture.press("navigationStats"));
         QTRY_VERIFY(fixture.visible("chapterGraph"));
         QCOMPARE(fixture.visible("graphWordScope"), expected);
-        const auto counts = fixture.state().value("word_counts").toObject();
-        const int count = counts.value(expected ? "main_words" : "total_words").toInt();
+        const auto key = expected ? "main_words" : "total_words";
+        QTRY_VERIFY_WITH_TIMEOUT(
+                fixture.state().value("word_counts").toObject().value(key).toInt() > 0, 10000);
+        const int count = fixture.state().value("word_counts").toObject().value(key).toInt();
         QTRY_COMPARE(labelText(fixture, "graphBookWords"),
                      strings::get(expected ? "stats.main_words" : "stats.volume_words")
                              .arg(strings::get("stats.words").arg(strings::count(count))));
@@ -182,7 +206,7 @@ void DesktopTests::mainTextBoundaries()
     QTRY_VERIFY(fixture.state().value("main_first_page").toInt() > 0);
     QTRY_VERIFY(fixture.widget(middle)->accessibleName().contains(
             strings::get("chapter_contents.both")));
-    QCOMPARE(fixture.state().value("word_counts").toObject().value("main_words").toInt(), 2702);
+    QTRY_COMPARE(fixture.state().value("word_counts").toObject().value("main_words").toInt(), 2702);
     const auto relative = fixture.state();
     QVERIFY(relative.value("main_last_page").toInt() > relative.value("main_first_page").toInt());
     QVERIFY(relative.value("main_last_page").toInt() < relative.value("pages").toInt() - 1);
@@ -454,7 +478,8 @@ void DesktopTests::mainTextSplitChapterEnd()
     };
     test::BookFiles files;
     files["c1.xhtml"] = test::publisherHtml(paragraph(30));
-    files["c1-split.xhtml"] = test::publisherHtml(paragraph(40));
+    files["c1-split.xhtml"] =
+            test::publisherHtml(paragraph(40) + "<pre>" + QByteArray(4096, ' ') + "</pre>");
     files["c2.xhtml"] = test::publisherHtml(paragraph(50));
     files["nav.xhtml"] =
             test::publisherHtml("<nav epub:type='toc'><ol><li><a href='c1.xhtml'>One</a></li>"

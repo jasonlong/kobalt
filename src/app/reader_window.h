@@ -3,6 +3,7 @@
 #include "render/sleep_frame.h"
 #include "reader_automation.h"
 #include "reader_timing.h"
+#include "support/diagnostics.h"
 #include <functional>
 #include <memory>
 
@@ -12,6 +13,7 @@ class ReaderSession;
 class ReaderRefreshPage;
 class ReaderOrientation;
 class ReadingBook;
+struct ReadingProgress;
 struct ReaderDisplay;
 struct ReaderHardware;
 struct ReaderHostServices;
@@ -22,10 +24,12 @@ namespace reader {
 struct PreparedControls;
 // Builds hidden reader widgets on the GUI thread. Unclaimed panels can serve
 // the next book. Hosts supply their theme. A window that needs to build its
-// own controls themes them on first show.
-void prepareControls(std::shared_ptr<PreparedControls> &controls, const ReaderDisplay &display,
+// own controls themes them on first show. With onePart, one call creates one
+// part, and the result is false while parts are missing.
+bool prepareControls(std::shared_ptr<PreparedControls> &controls, const ReaderDisplay &display,
                      const ReaderHardware &hardware, const ReaderIntegrations &integrations,
-                     bool automaticRotation, const QJsonObject *themePreferences = nullptr);
+                     bool automaticRotation, const QJsonObject *themePreferences = nullptr,
+                     QWidget *preparedPage = nullptr, bool onePart = false);
 } // namespace reader
 enum class OpeningSaveState { Inactive, Sleeping, Awake, Required, LowBatteryShutdown };
 
@@ -35,11 +39,42 @@ class ReaderWindow : public QWidget, private ReaderAutomation
 {
 public:
     using QWidget::QWidget;
+    // The host transfers the pending open here when it creates the reader.
+    std::unique_ptr<OpeningDiagnostics> openingDiagnostics;
     std::function<void(std::unique_ptr<ReaderSession>)> finished;
     // A close from closeForReload() needs the screen again, for one of its
     // choices or because it was abandoned. A host that covers the reader
     // during a reload removes the cover.
     std::function<void()> reloadInterrupted;
+    // A replacement book's loader must yield to the old book's save prompt.
+    std::function<void(bool)> switchSavePrompt;
+
+    // Only hosts that can switch books provide both callbacks. The key is
+    // opaque to the reader. A switch may still stop at a save prompt.
+    struct RecentBook
+    {
+        QString key, title;
+        QImage cover;
+        bool opensInNickel = false;
+    };
+
+    // A provider can be slow. The reply runs on the GUI thread.
+    using RecentBooksReady = std::function<void(const QVector<RecentBook> &)>;
+    std::function<void(int capacity, RecentBooksReady)> recentBooks;
+    std::function<void()> cancelRecentBooks;
+    std::function<void(const QString &key)> removeRecentBook;
+    // True means validation started. A missing target leaves this reader open.
+    std::function<bool(const QString &key)> openRecentBook;
+    std::function<void()> recentBookUnavailable;
+
+    // A page host can keep the hidden controls on normal close. Release the
+    // book after the close handler returns, before opening another book.
+    virtual std::shared_ptr<reader::PreparedControls> park(QWidget *) { return {}; }
+
+    virtual void releaseBook() { }
+
+    virtual bool recentBooksEnabled() const { return false; }
+
     virtual bool readyForPresentation() const = 0;
 
     // Owned by this window for its lifetime. A canvas may outlive the reader.
@@ -53,6 +88,19 @@ public:
     virtual void preparePresentation(std::function<void(bool)> finished) { finished(true); }
 
     virtual void checkpoint() = 0;
+    // Back waits for the final sync after saving. Physical Home has already
+    // hidden the reader, so its callback reports the local save immediately.
+    std::function<void()> returnHome;
+    virtual void checkpointForBackground(std::function<void(bool)> done) = 0;
+    // The host can foreground the reader before the firmware check completes.
+    bool homePositionPending = false;
+    // The host has checked the live book and applied any external position.
+    virtual void syncOnResume() = 0;
+
+    // A host can resume an external edit in the live session. Discard a
+    // superseded request without acknowledging its database snapshot.
+    virtual void resumeHostProgress(const ReadingProgress &, std::function<bool()> current,
+                                    std::function<void(bool)> done) = 0;
 
     // Prepare for standby. A static reason means the host should try again.
     virtual const char *prepareForStandby() { return nullptr; }
@@ -82,6 +130,12 @@ public:
     virtual void setOpeningSaveState(OpeningSaveState) { }
 
     virtual bool openingSaveParked() const { return false; }
+
+    // An interactive exit may still be saving before the host gets the book back.
+    virtual bool exitPending() const { return false; }
+
+    // Back can withdraw a replacement while the current reader still owns its save.
+    virtual void cancelSwitchExit() = 0;
 
     // Whether a close now would hand the book back at once, so a host can
     // build a new window for it. False while a save or an exit is under way.
@@ -118,6 +172,8 @@ public:
 
     // A bounded final upload can briefly keep the CPU awake after the sleep view appears.
     virtual bool pendingNetworkSync() const { return false; }
+
+    virtual bool pendingOpeningSync() const { return false; }
 
     virtual void prepareWake() = 0;
     virtual void cancelWake() = 0;

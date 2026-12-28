@@ -8,6 +8,14 @@
 #include <QXmlStreamReader>
 
 namespace kobalt::library {
+QImage readShelfCover(const QString &path)
+{
+    QImageReader reader(path);
+    const auto size = reader.size();
+    return size.isValid() && size.width() <= 1024 && size.height() <= 1024 ? reader.read()
+                                                                           : QImage();
+}
+
 namespace {
 constexpr qint64 xmlLimit = 2 * 1024 * 1024, imageLimit = 8 * 1024 * 1024;
 
@@ -153,6 +161,14 @@ QImage decodeCover(const QByteArray &bytes, QSize maxCover)
     return image.isNull() ? QImage() : image.convertToFormat(QImage::Format_RGB32);
 }
 } // namespace
+
+BookMetadata readBookMetadata(QIODevice &source, const QString &name, QSize maxCover)
+{
+    const auto *provider = BookProviders::builtIn().resolve({ name });
+    if (provider && provider->preview)
+        return provider->preview(source, name, maxCover);
+    return readBookMetadata(source, maxCover);
+}
 
 BookMetadata readBookMetadata(QIODevice &source, QSize maxCover)
 {

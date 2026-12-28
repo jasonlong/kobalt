@@ -221,6 +221,73 @@ inline bool LVFreeTypeFace::koblazeKernRun( hb_script_t script, hb_language_t la
     return true;
 }
 
+// A fallback can lack all of the characters in a Japanese run. Check the
+// whole ranges once per charmap. Include both parts of decomposed kana and
+// the vertical forms of the punctuation below. Other characters, including
+// combining marks, variation selectors and spaces, always go through shaping.
+static bool koblazeNoCjkCoverage( FT_Face face, hb_font_t * font )
+{
+    const auto covers = [face]( FT_ULong first, FT_ULong last ) {
+        FT_UInt glyph = 0;
+        const FT_ULong next = FT_Get_Next_Char(face, first - 1, &glyph);
+        return glyph && next <= last;
+    };
+    if ( covers(0x3041, 0x30FF) || covers(0x4E00, 0x9FFF)
+            || covers(0x3001, 0x3002) || covers(0x300C, 0x300D)
+            || covers(0xFE11, 0xFE12) || covers(0xFE41, 0xFE42) )
+        return false;
+
+    // Only the OpenType path is known here. Even an unmapped character
+    // can produce a glyph if the font substitutes glyph zero (.notdef).
+    hb_face_t * hbFace = hb_font_get_face(font);
+    const char ** shapers = hb_shape_list_shapers();
+    if ( !shapers || !shapers[0] || strcmp(shapers[0], "ot") != 0 )
+        return false;
+    for ( auto tag : { HB_TAG('m','o','r','x'), HB_TAG('m','o','r','t') } ) {
+        hb_blob_t * table = hb_face_reference_table(hbFace, tag);
+        const bool present = hb_blob_get_length(table) != 0;
+        hb_blob_destroy(table);
+        if ( present )
+            return false;
+    }
+    hb_set_t * inputs = hb_set_create();
+    const unsigned count = hb_ot_layout_table_get_lookup_count(hbFace, HB_OT_TAG_GSUB);
+    for ( unsigned i = 0; i < count; ++i )
+        hb_ot_layout_lookup_collect_glyphs(hbFace, HB_OT_TAG_GSUB, i, nullptr, inputs, nullptr, nullptr);
+    const bool missing = hb_set_allocation_successful(inputs) && !hb_set_has(inputs, 0);
+    hb_set_destroy(inputs);
+    return missing;
+}
+
+inline bool LVFreeTypeFace::koblazeMissingCjkRun( const lChar32 * text, int len )
+{
+    if ( !_face->charmap || _face->charmap->encoding != FT_ENCODING_UNICODE )
+        return false;
+    if ( _checkedCharmap == _face->charmap && !_lacksCjk )
+        return false;
+    for ( int i = 0; i < len; ++i ) {
+        const lChar32 c = text[i];
+        if ( !( (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA)
+                || (c >= 0x4E00 && c <= 0x9FFF) || c == 0x30FC
+                || c == 0x3001 || c == 0x3002 || c == 0x300C || c == 0x300D ) )
+            return false;
+    }
+    if ( _checkedCharmap != _face->charmap ) {
+        _checkedCharmap = _face->charmap;
+        _lacksCjk = koblazeNoCjkCoverage(_face, _hb_font);
+    }
+    return _lacksCjk;
+}
+
+inline blaze::PairKerningHistory * LVFreeTypeFace::koblazeTryKerning( bool usable, unsigned len )
+{
+    if ( !usable || _koblaze_kern_failed || !koblazePairKerning() )
+        return nullptr;
+    const int length_class = len < 16 ? 0 : len < 64 ? 1 : len < 256 ? 2 : 3;
+    auto & history = _koblaze_kern_history[length_class];
+    return history.shouldTry() ? &history : nullptr;
+}
+
 // koblaze: shapes the run in _hb_buffer. With pair kerning from memory
 // it shapes without the kern feature and adds the kerning; it checks the
 // result against HarfBuzz for the first runs of a face and for one run
@@ -232,15 +299,10 @@ inline bool LVFreeTypeFace::koblazeKernRun( hb_script_t script, hb_language_t la
 // whole, and tries one in thirty-two of them to notice a change.
 inline void LVFreeTypeFace::koblazeShapeRun( bool usable )
 {
-    if ( !usable || _koblaze_kern_failed || !koblazePairKerning() ) {
-        hb_shape(_hb_font, _hb_buffer, _hb_features.ptr(), (unsigned int)_hb_features.length());
-        return;
-    }
     unsigned int len = 0;
     hb_glyph_info_t * added = hb_buffer_get_glyph_infos(_hb_buffer, &len);
-    const int length_class = len < 16 ? 0 : len < 64 ? 1 : len < 256 ? 2 : 3;
-    auto & history = _koblaze_kern_history[length_class];
-    if ( !history.shouldTry() ) {
+    auto * history = koblazeTryKerning(usable, len);
+    if ( !history ) {
         hb_shape(_hb_font, _hb_buffer, _hb_features.ptr(), (unsigned int)_hb_features.length());
         return;
     }
@@ -261,7 +323,7 @@ inline void LVFreeTypeFace::koblazeShapeRun( bool usable )
     }
     hb_shape(_hb_font, _hb_buffer, _koblaze_features_nokern.ptr(), (unsigned int)_koblaze_features_nokern.length());
     const bool kerned = len >= 2 ? koblazeKernRun(script, language) : true;
-    history.record(kerned);
+    history->record(kerned);
     const bool check = kerned && ( _koblaze_kern_runs < 200 || _koblaze_kern_runs % 50 == 0 );
     _koblaze_kern_runs++;
     if ( kerned && !check )
@@ -347,24 +409,22 @@ inline void LVFreeTypeFace::koblazeShapeWord( const lChar32 * text, int count, c
 }
 
 // koblaze: the record of a word, shaped at its first use. Returns its
-// offset in the word cache, which stays valid until the memory is
-// cleared; pointers into records do not.
-inline unsigned int LVFreeTypeFace::koblazeWord( const lChar32 * text, int len, unsigned int hash )
+// address in the word cache. An insertion cannot move an earlier word.
+inline int * LVFreeTypeFace::koblazeWord( const lChar32 * text, int len, unsigned int hash )
 {
     using namespace blaze::word;
     const auto entry = _word_cache.findOrAdd(text, len, hash);
-    const unsigned int offset = entry.offset;
+    int * word = _word_cache.record(entry.offset);
     if ( !entry.inserted )
-        return offset;
-    int * word = _word_cache.record(offset);
+        return word;
     if ( _koblaze_build_failed || !koblazeWordPairs() || !koblazeBuildWord(text, len, word) ) {
         koblazeFillWord(text, len, word);
-        return offset;
+        return word;
     }
     // Compare the first words that are built, and one in sixteen after that.
     _koblaze_built_words++;
     if ( _koblaze_built_words > 500 && _koblaze_built_words % 16 != 0 )
-        return offset;
+        return word;
     const int size = KW_TEXT + 4 * len;
     _koblaze_built_check.assign(word, word + size);
     for ( int k = KW_USABLE; k < size; k++ ) {
@@ -380,7 +440,7 @@ inline unsigned int LVFreeTypeFace::koblazeWord( const lChar32 * text, int len, 
             break;
         }
     }
-    return offset;
+    return word;
 }
 
 // koblaze: fills the record of a word from its characters and pairs
@@ -396,6 +456,25 @@ inline bool LVFreeTypeFace::koblazeBuildWord( const lChar32 * text, int len, int
     if ( cached.char_glyph.empty() ) {
         cached.char_glyph.assign(KW_CHARS, KW_UNKNOWN);
         cached.char_advance.assign(KW_CHARS, 0);
+    }
+    // Promote printable ASCII pairs to a 94 by 94 table only on busy faces.
+    // The map still holds all pairs outside that range.
+    constexpr unsigned int first = 33, stride = 94;
+    const auto asciiSlot = [](unsigned int a, unsigned int b) {
+        return a - first < stride && b - first < stride
+            ? (a - first) * stride + b - first : stride * stride;
+    };
+    if ( cached.pair_kern.size() >= 512 && cached.ascii_kern.empty() ) {
+        cached.ascii_kern.assign(stride * stride, KW_UNKNOWN);
+        for ( auto it = cached.pair_kern.begin(); it != cached.pair_kern.end(); ) {
+            const unsigned int slot = asciiSlot(it->first / KW_CHARS, it->first % KW_CHARS);
+            if ( slot < cached.ascii_kern.size() ) {
+                cached.ascii_kern[slot] = it->second;
+                it = cached.pair_kern.erase(it);
+            }
+            else
+                ++it;
+        }
     }
     int index = 0, glyph = 0, advance = 0;
     for ( int t = len - 1; t >= 0; t-- ) {
@@ -429,12 +508,17 @@ inline bool LVFreeTypeFace::koblazeBuildWord( const lChar32 * text, int len, int
         int raw = advance;
         if ( t + 1 < len ) {
             const unsigned int key = (unsigned int)index * KW_CHARS + (unsigned int)next_index;
-            std::unordered_map<unsigned int, int>::const_iterator found = cached.pair_kern.find(key);
-            int kern;
-            if ( found != cached.pair_kern.end() ) {
-                kern = found->second;
-            }
+            const unsigned int slot = asciiSlot(index, next_index);
+            const bool dense = slot < cached.ascii_kern.size();
+            int kern = KW_UNKNOWN;
+            if ( dense )
+                kern = cached.ascii_kern[slot];
             else {
+                auto found = cached.pair_kern.find(key);
+                if ( found != cached.pair_kern.end() )
+                    kern = found->second;
+            }
+            if ( kern == KW_UNKNOWN ) {
                 koblazeShapeWord(text + t, 2);
                 unsigned int glyphs = 0;
                 const hb_glyph_info_t * info = hb_buffer_get_glyph_infos(_koblaze_buffer, &glyphs);
@@ -444,7 +528,10 @@ inline bool LVFreeTypeFace::koblazeBuildWord( const lChar32 * text, int len, int
                         && !pos[0].y_advance && !pos[1].y_advance && !pos[0].x_offset && !pos[0].y_offset
                         && !pos[1].x_offset && !pos[1].y_offset;
                 kern = plain ? pos[0].x_advance - advance : KW_UNUSABLE;
-                cached.pair_kern[key] = kern;
+                if ( dense )
+                    cached.ascii_kern[slot] = kern;
+                else
+                    cached.pair_kern[key] = kern;
             }
             if ( kern == KW_UNUSABLE )
                 return false;
@@ -452,7 +539,8 @@ inline bool LVFreeTypeFace::koblazeBuildWord( const lChar32 * text, int len, int
         }
         word[KW_TEXT + 4 * t + 1] = raw ? raw + _synth_weight_strength : 0;
         word[KW_TEXT + 4 * t + 2] = raw ? FONT_METRIC_TO_PX(raw + _synth_weight_strength) : 0;
-        word[KW_TEXT + 4 * t + 3] = raw ? KW_BIT_GLYPH | KW_BIT_ADVANCE : KW_BIT_GLYPH;
+        word[KW_TEXT + 4 * t + 3] = (raw ? KW_BIT_GLYPH | KW_BIT_ADVANCE : KW_BIT_GLYPH)
+                                    | (GET_CHAR_FLAGS(text[t]) << KW_FLAGS_SHIFT);
         if ( t == len - 1 ) {
             word[KW_LAST_GLYPH] = glyph;
             word[KW_LAST_CLUSTER] = t;
@@ -496,7 +584,7 @@ inline void LVFreeTypeFace::koblazeFillWord( const lChar32 * text, int len, int 
         }
         word[KW_TEXT + 4 * t + 1] = advance_64;
         word[KW_TEXT + 4 * t + 2] = advance;
-        word[KW_TEXT + 4 * t + 3] = bits;
+        word[KW_TEXT + 4 * t + 3] = bits | (GET_CHAR_FLAGS(text[t]) << KW_FLAGS_SHIFT);
     }
     word[KW_FIRST_GLYPH] = (int)info[0].codepoint;
     word[KW_FIRST_END] = len;
@@ -585,15 +673,22 @@ inline bool LVFreeTypeFace::koblazeMeasureWords( const lChar32 * text, int len, 
     bool has_latin = false;
     int cur_width = 0, cur_width_64 = 0;
     last_fit = 0;
-    int space_offset = -1; // Record offsets survive growth until the language changes.
+    // For pixel positioning with no added spacing, a word between two
+    // spaces has the same widths and flags on every visit. Include the
+    // first space so both kerning adjustments are already in the widths.
+    // The pen must stay within 15 bits. Other runs use the original data.
+    constexpr int pixelWidths = 2; // bit 1 in KW_USABLE
+    const bool reuse_pixels = !fractional && !letter_spacing && max_width <= 0x7fff;
+    int space_base = -1;
+    int * space_word = nullptr; // Insertions leave the space record in place.
     // Finds the word that starts at `from`: its end and its record.
     // Returns false when the run does not qualify.
-    auto find = [&]( int from, int & end, unsigned int & offset ) -> bool {
+    auto find = [&]( int from, int & end, int *& current_word ) -> bool {
         unsigned int hash = 2166136261u;
         if ( text[from] == space ) {
             end = from + 1;
-            if ( space_offset >= 0 ) {
-                offset = (unsigned int)space_offset;
+            if ( space_word != nullptr ) {
+                current_word = space_word;
                 return true;
             }
             hash = (hash ^ (unsigned int)space) * 16777619u;
@@ -603,7 +698,10 @@ inline bool LVFreeTypeFace::koblazeMeasureWords( const lChar32 * text, int len, 
             if ( kind < 2 )
                 return false;
             for ( end = from; end < len && text[end] != space; end++ ) {
-                kind = koblazeWordChar(text[end]);
+                // After the first Latin letter, digits, letters and punctuation
+                // in printable ASCII all qualify, including at the word edge.
+                kind = has_latin && text[end] > space && text[end] < 0x7f
+                        ? 2 : koblazeWordChar(text[end]);
                 if ( kind == 0 )
                     return false;
                 has_latin = has_latin || kind == 3;
@@ -612,46 +710,82 @@ inline bool LVFreeTypeFace::koblazeMeasureWords( const lChar32 * text, int len, 
             if ( kind < 2 || end - from > KW_MAX_LEN )
                 return false;
         }
-        offset = koblazeWord(text + from, end - from, hash);
-        if ( !_word_cache.record(offset)[KW_USABLE] )
+        current_word = koblazeWord(text + from, end - from, hash);
+        if ( !current_word[KW_USABLE] )
             return false;
         if ( text[from] == space )
-            space_offset = (int)offset;
+            space_word = current_word;
         return true;
     };
     int start = 0, end = 0, next_end = 0;
-    unsigned int offset = 0, next_offset = 0;
-    if ( !find(0, end, offset) )
+    int *current_word = nullptr, *next_word = nullptr;
+    if ( !find(0, end, current_word) )
         return false;
     for ( ;; ) {
+        // Once Latin is established, an exact cache hit proves eligibility.
+        // On misses or overflow, let find() do the full checks in order.
+        if ( reuse_pixels && current_word == space_word && has_latin && cur_width >= 0 ) {
+            while ( end < len && text[end] != space ) {
+                unsigned int hash = 2166136261u;
+                int stop = end;
+                while ( stop < len && stop - end <= KW_MAX_LEN && text[stop] != space ) {
+                    hash = (hash ^ (unsigned int)text[stop]) * 16777619u;
+                    ++stop;
+                }
+                if ( stop == len || stop - end > KW_MAX_LEN )
+                    break;
+                const int * hit = _word_cache.lookup(text + end, stop - end, hash);
+                if ( !hit || !(hit[KW_USABLE] & pixelWidths) )
+                    break;
+                const int * bits = hit + KW_TEXT + 3;
+                // Only monotone widths qualify. On overflow the ordinary
+                // loop still finds the exact character where the run stops.
+                const int tail = cur_width + (bits[4 * (stop - end - 1)] >> 16);
+                if ( tail > max_width )
+                    break;
+                widths[start] = cur_width + (hit[KW_USABLE] >> 16);
+                flags[start] = (lUInt8)(hit[KW_USABLE] >> 8);
+                for ( int j = end; j < stop; ++j ) {
+                    const int packed = bits[4 * (j - end)];
+                    widths[j] = cur_width + (packed >> 16);
+                    flags[j] = (packed >> 2) & 63;
+                }
+                cur_width = tail;
+                start = stop;
+                end = start + 1;
+                last_fit = start;
+            }
+        }
         const bool more = end < len;
-        if ( more && !find(end, next_end, next_offset) )
+        if ( more && !find(end, next_end, next_word) )
             return false;
+        if ( reuse_pixels && current_word == space_word )
+            space_base = cur_width;
         // The kerning between this word and the next one.
         int kern = 0;
         if ( more ) {
-            const int * word = _word_cache.record(offset);
-            const int * next = _word_cache.record(next_offset);
+            const int * word = current_word;
+            const int * next = next_word;
             if ( text[end] == space ) {
                 if ( word[KW_KERN_AFTER] == KW_UNKNOWN ) {
                     const int kerned = koblazeWordKern(text + start + word[KW_LAST_CLUSTER], end - start - word[KW_LAST_CLUSTER],
                                                        word[KW_LAST_GLYPH], &space, 1, next[KW_FIRST_GLYPH], false);
-                    _word_cache.record(offset)[KW_KERN_AFTER] = kerned;
+                    current_word[KW_KERN_AFTER] = kerned;
                 }
-                kern = _word_cache.record(offset)[KW_KERN_AFTER];
+                kern = current_word[KW_KERN_AFTER];
             }
             else {
                 if ( next[KW_KERN_BEFORE] == KW_UNKNOWN ) {
                     const int kerned = koblazeWordKern(&space, 1, word[KW_LAST_GLYPH], text + end, next[KW_FIRST_END],
                                                        next[KW_FIRST_GLYPH], true);
-                    _word_cache.record(next_offset)[KW_KERN_BEFORE] = kerned;
+                    next_word[KW_KERN_BEFORE] = kerned;
                 }
-                kern = _word_cache.record(next_offset)[KW_KERN_BEFORE];
+                kern = next_word[KW_KERN_BEFORE];
             }
             if ( kern == KW_UNUSABLE )
                 return false;
         }
-        const int * word = _word_cache.record(offset);
+        const int * word = current_word;
         if ( kern && ( !word[KW_LAST_ADVANCE] || !(word[KW_LAST_ADVANCE] + kern) ) )
             return false;
         const int * record = word + KW_TEXT;
@@ -676,7 +810,7 @@ inline bool LVFreeTypeFace::koblazeMeasureWords( const lChar32 * text, int len, 
                 flags[t] = LCHAR_IS_CLUSTER_TAIL;
             }
             else {
-                flags[t] = GET_CHAR_FLAGS(text[t]);
+                flags[t] = (lUInt8)(record[3] >> KW_FLAGS_SHIFT);
                 if ( !has_advance ) {
                     flags[t] |= LCHAR_IS_CLUSTER_TAIL;
                 }
@@ -689,15 +823,38 @@ inline bool LVFreeTypeFace::koblazeMeasureWords( const lChar32 * text, int len, 
                 }
             }
             widths[t] = (lUInt16)cur_width;
-            if ( cur_width > max_width )
+            if ( cur_width > max_width ) {
+                last_fit = (lUInt16)t;
                 return has_latin; // measureText() stops here too
-            last_fit = (lUInt16)(t + 1);
+            }
         }
+        // KW_USABLE starts at 1. Set bit 1 only after packing the full
+        // word. Its upper bytes hold the space flags and pixel width.
+        // Each character already uses bits 0..1 for glyph information
+        // and 8..15 for character flags. Preserve them for other layouts.
+        if ( reuse_pixels && space_base >= 0 && current_word != space_word && more && word[KW_USABLE] == 1 ) {
+            int peak = widths[start-1];
+            if ( peak >= space_base && peak <= cur_width ) {
+                for ( int j = start; j < end; ++j ) {
+                    const int w = widths[j];
+                    // A flag outside the six spare bits needs the ordinary path.
+                    if ( w < peak || w > cur_width || flags[j] > 63 )
+                        break;
+                    peak = w;
+                    int & packed = current_word[KW_TEXT + 4 * (j - start) + 3];
+                    packed = (packed & 0xFF03) | (flags[j] << 2) | ((w - space_base) << 16);
+                    if ( j + 1 == end )
+                        current_word[KW_USABLE] |= pixelWidths | ((widths[start - 1] - space_base) << 16)
+                                                   | (flags[start - 1] << 8);
+                }
+            }
+        }
+        last_fit = (lUInt16)end;
         if ( !more )
             break;
         start = end;
         end = next_end;
-        offset = next_offset;
+        current_word = next_word;
     }
     // HarfBuzz shapes a run without a letter with other rules.
     return has_latin;

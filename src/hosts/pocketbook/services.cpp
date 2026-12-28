@@ -1,5 +1,6 @@
 #include "network.h"
 #include "services.h"
+#include "page_keys.h"
 #include "frame_handoff.h"
 #include "tap_trace.h"
 #include "platform/api/display_refresh.h"
@@ -8,7 +9,7 @@
 #include "associations.h"
 #include "storage/record_writer.h"
 #include "support/qt_compat.h"
-#include "app/reader/views/annotation_exporter.h"
+#include "app/reader/annotations/annotation_exporter.h"
 #include "dictionaries/stardict.h"
 #include "ui/controls/keyboard.h"
 #include "ui/style/fonts.h"
@@ -18,6 +19,7 @@
 #include <QScreen>
 #include <QTime>
 #include "frontlight.h"
+#include <dlfcn.h>
 #include <inkview.h>
 
 namespace kobalt::pocketbook {
@@ -39,8 +41,6 @@ public:
 } // namespace
 
 namespace {
-enum class PageKeys { Unknown, None, Side, Bottom };
-
 PageKeys pageKeys()
 {
     static const auto layout = [] {
@@ -66,7 +66,7 @@ PageKeys pageKeys()
 
 int physicalPageKey(int direction)
 {
-    return (direction > 0) == (pageKeys() == PageKeys::Side) ? Qt::Key_F23 : Qt::Key_F24;
+    return physicalPageKey(pageKeys(), direction);
 }
 
 QString userDictionaries(const QString &profile)
@@ -142,6 +142,15 @@ ReaderHostServices services(const QString &profile)
     host.display.colorSchemes = host.display.colorDisplay();
     host.lifecycle.clock = [] { return QTime::currentTime().toString("HH:mm"); };
     host.hardware.battery = [] { return BatteryStatus{ GetBatteryPower(), IsCharging() > 0 }; };
+    host.hardware.menuRadios = [] {
+        // Older InkView versions lack one or both queries. Never power up a
+        // radio to find out its state.
+        static const auto wifiPower =
+                reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "GetWiFiPowerStatus"));
+        static const auto bluetooth =
+                reinterpret_cast<bt_state (*)()>(dlsym(RTLD_DEFAULT, "GetBluetoothStatus"));
+        return menuRadios(wifiPower && wifiPower() > 0, bluetooth ? bluetooth() : BT_STATE_OFF);
+    };
     host.hardware.pageButtons = [] { return pageKeys() != PageKeys::None; };
     host.hardware.buttonControls = []() -> pageButtons::Buttons {
         switch (pageKeys()) {
@@ -165,17 +174,7 @@ ReaderHostServices services(const QString &profile)
         return angle == 180 || (pageKeys() == PageKeys::Side ? angle == 270 : angle == 90);
     };
     host.hardware.pageButtonDirection = [](QKeyEvent *key) {
-        switch (key->key()) {
-        case Qt::Key_PageDown:
-            return 1;
-        case Qt::Key_PageUp:
-            return -1;
-        case Qt::Key_F23:
-        case Qt::Key_F24:
-            return key->key() == physicalPageKey(1) ? 1 : -1;
-        default:
-            return 0;
-        }
+        return readerPageDirection(pageKeys(), key->key());
     };
     host.display.fontFamilies = [] { return QStringList{}; };
     host.display.uiFont = [] { return ui::interfaceFont(); };

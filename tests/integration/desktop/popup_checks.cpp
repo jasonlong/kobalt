@@ -1,3 +1,6 @@
+#include "ui/dialogs/modal_overlay.h"
+#include "ui/controls/paged_text.h"
+#include "ui/controls/options/radio_list.h"
 #include "fixture.h"
 
 namespace desktop_tests {
@@ -231,6 +234,7 @@ void checkReadingCards(int preset, bool dark, bool vertical, bool customFont)
     if (customFont) {
         auto preferences = storage::readJson(fixture.paths.preferences());
         preferences["dictionary_font_face"] = "Libron";
+        preferences["ui_added_weight"] = 4;
         preferences["dictionary_font_size"] = 140;
         preferences["dictionary_alignment"] = "center";
         QVERIFY(storage::writeJson(fixture.paths.preferences(), preferences));
@@ -305,6 +309,8 @@ void checkReadingCards(int preset, bool dark, bool vertical, bool customFont)
     QVERIFY(fixture.selectWord(page, readingPoint(0)));
     QTRY_VERIFY(dictionary->isVisible());
     const auto lookupFont = definition->textFont();
+    if (customFont)
+        QCOMPARE(definition->textWeight(), 4);
     if (customFont) {
         QCOMPARE(lookupFont.family(), QStringLiteral("Libron"));
         QCOMPARE(lookupFont.pixelSize(), ReadingCard::bodyFont("Libron", 140).pixelSize());
@@ -441,7 +447,15 @@ void checkReadingCards(int preset, bool dark, bool vertical, bool customFont)
     QVERIFY(selector && selector->isVisible());
     QVERIFY(fixture.press("dictionarySelect"));
     QTRY_VERIFY(fixture.visible("dictionaryChoices"));
-    QVERIFY(fixture.press("dictionaryChoice1"));
+    // A short landscape card fits one dictionary group per page. Row
+    // numbers start at zero on each page.
+    const bool paged = fixture.visible("dictionaryChoicesNext");
+    if (paged)
+        QVERIFY(fixture.press("dictionaryChoicesNext"));
+    const auto *choice = paged ? "dictionaryChoice0" : "dictionaryChoice1";
+    QTRY_VERIFY(fixture.visible(choice));
+    QCOMPARE(fixture.widget(choice)->toolTip(), QString("Other dictionary"));
+    QVERIFY(fixture.press(choice));
     QTRY_COMPARE(selector->toolTip(), QString("Other dictionary"));
     QVERIFY(dictionary->width() < reader->width());
     QVERIFY(fixture.visible("dictionaryActions"));
@@ -494,6 +508,7 @@ void checkReadingCards(int preset, bool dark, bool vertical, bool customFont)
     QTRY_VERIFY(footnote->isVisible());
     QCOMPARE(noteText->textFont().family(), lookupFont.family());
     QCOMPARE(noteText->textFont().pixelSize(), lookupFont.pixelSize());
+    QCOMPARE(noteText->textWeight(), definition->textWeight());
     QCOMPARE(footnote->width(), page->width());
     QVERIFY(fixture.visible("linkOpen"));
     QVERIFY(fixture.press("linkResize"));
@@ -502,7 +517,7 @@ void checkReadingCards(int preset, bool dark, bool vertical, bool customFont)
     else
         QVERIFY(footnote->width() < page->width());
     QVERIFY(!footnote->geometry().contains(page->mapTo(reader, referencePoint)));
-    QVERIFY(!fixture.visible("linkOpen"));
+    QVERIFY(fixture.visible("linkOpen"));
     QVERIFY(noteText->pages() > 1);
     QVERIFY(capture(fixture, name + (vertical ? "-footnotes-card-vertical" : "-footnotes-card")));
     QVERIFY(fixture.press("linkNext"));

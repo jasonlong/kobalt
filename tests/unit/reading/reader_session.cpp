@@ -1,9 +1,13 @@
 #include "reader_inputs.h"
+#include "model/native_progress.h"
+#include "reading/opening_job.h"
 #include "reading/reader_session.h"
 #include "reading/rendering_mode.h"
 #include "sync/kosync.h"
 #include "app/messages/opening_message.h"
 #include "publication/native_resources.h"
+#include "render/page_content.h"
+#include "render/preview_paint.h"
 #include "publication/local_resources.h"
 #include "plain_archive.h"
 #include "publication/resource_server.h"
@@ -30,6 +34,8 @@
 #include <QFile>
 #include <QUrl>
 #include <functional>
+#include <random>
+#include <utility>
 
 using namespace kobalt;
 
@@ -45,6 +51,62 @@ struct ReaderLocationProbe
     static void offer(ReaderSession &reader, quint64 job) { reader.showFullDocument(job); }
 
     static bool pending(const ReaderSession &reader) { return reader.fullDocumentPending_; }
+
+    static bool timed(const ReaderSession &reader) { return reader.layoutReadyMilliseconds_ >= 0; }
+
+    // Deliver the single-shot timeout without waiting for wall time.
+    static void expirePagination(ReaderSession &reader)
+    {
+        auto &timer = reader.openingPipeline.graceTimer_;
+        require(timer.isActive(), "Expected an armed pagination timer");
+        timer.stop();
+        require(QMetaObject::invokeMethod(&timer, "timeout"), "Cannot deliver the deadline");
+    }
+
+    static void checkPaginationTiming()
+    {
+        using renderingMode::Pagination;
+        ReaderSession reader(test::readerFonts(), test::readerPlaceholder());
+        auto &pipeline = reader.openingPipeline;
+        auto &timer = pipeline.graceTimer_;
+        const auto expire = [&] { expirePagination(reader); };
+        pipeline.appearanceChanged();
+        require(reader.paginationDeferred() && timer.interval() == 15000,
+                "Default must wait 15 seconds after a layout change");
+        reader.setEditingAppearance(true);
+        require(!timer.isActive(), "A preview must stop the grace timer");
+        reader.setEditingAppearance(false);
+        expire();
+        require(!reader.paginationDeferred(), "Default must count without a turn at the deadline");
+        pipeline.appearanceChanged();
+        pipeline.pageTurned();
+        require(!reader.paginationDeferred() && !timer.isActive(),
+                "A single turn must release Default and cancel the timer");
+
+        reader.setPaginationTiming(Pagination::BatteryEfficient);
+        pipeline.appearanceChanged();
+        require(timer.interval() == 60000, "Battery Efficient must wait a minute");
+        for (int i = 0; i < 3; ++i)
+            pipeline.pageTurned();
+        require(reader.paginationDeferred(), "Three quick turns cannot skip the minute");
+        expire();
+        require(!reader.paginationDeferred(), "Three turns and a minute must start the count");
+        pipeline.appearanceChanged();
+        pipeline.pageTurned();
+        pipeline.appearanceChanged();
+        expire();
+        pipeline.pageTurned();
+        pipeline.pageTurned();
+        require(reader.paginationDeferred() && !timer.isActive(),
+                "A new edit resets the turn count and the expired timer must not poll");
+        pipeline.pageTurned();
+        require(!reader.paginationDeferred(),
+                "The third turn after the deadline must start the count");
+        reader.setPaginationTiming(Pagination::Quick);
+        pipeline.appearanceChanged();
+        require(!reader.paginationDeferred() && !timer.isActive(),
+                "Quick must start without a timer or turn");
+    }
 
     static void checkChapterProgress()
     {
@@ -357,7 +419,7 @@ static void hybridFontEdits(const QString &path, quint16 port)
     QEventLoop ready;
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &ready, [&] {
-        if (ReaderLocationProbe::pending(hybrid))
+        if (ReaderLocationProbe::pending(hybrid) || hybrid.wholeBookMemoryLimited())
             ready.quit();
     });
     poll.start(10);
@@ -405,6 +467,43 @@ static void hybridFontEdits(const QString &path, quint16 port)
     compare();
     if (!wordLookupFinished)
         lookup.exec();
+
+    // A style edit requested during a mode switch starts its own layout clock.
+    const auto starts = hybrid.layoutStarts();
+    bool edited = false;
+    hybrid.renderProgressChanged = [&] {
+        if (edited)
+            return;
+        edited = true;
+        require(hybrid.layoutStarts() == starts, "Switching modes retimed the existing layout");
+        require(hybrid.style(hybrid.fontSize() + 1, hybrid.spacing()),
+                "Cannot edit during a mode switch");
+    };
+    hybrid.requestAppearance(hybrid.requestedAppearance(), {}, 1);
+    hybrid.renderProgressChanged = {};
+    require(edited && hybrid.layoutStarts() == starts + 1,
+            "The nested edit did not start a layout");
+    rendered(hybrid);
+
+    // Let a whole-book build fail, then change the font without turning a page.
+    setMemorySampleProvider([] { return MemorySample{ 512 * 1024, 100 * 1024, 300 * 1024 }; });
+    hybrid.setPaginationTiming(renderingMode::Pagination::Quick);
+    hybrid.editAppearance(appearance::Patch({ { "font_pixels", hybrid.fontSize() + 2 } }));
+    rendered(hybrid);
+    if (!hybrid.wholeBookMemoryLimited())
+        ready.exec();
+    setMemorySampleProvider({});
+    require(hybrid.wholeBookMemoryLimited(), "Low memory did not stop the whole-book build");
+    hybrid.setPaginationTiming(renderingMode::Pagination::Default);
+    hybrid.editAppearance(appearance::Patch({ { "font_pixels", hybrid.fontSize() + 2 } }));
+    rendered(hybrid);
+    require(!hybrid.wholeBookMemoryLimited() && hybrid.paginationPending(),
+            "The previous layout's refusal must not disable the new count");
+    ReaderLocationProbe::expirePagination(hybrid);
+    if (!ReaderLocationProbe::pending(hybrid))
+        ready.exec();
+    require(hybrid.state().value("whole_book_ready").toBool(),
+            "Hybrid did not retry the new layout at the deadline");
     renderingMode::setBuildQuietMilliseconds(quiet);
     renderingMode::setOverride(-1);
 }
@@ -441,10 +540,15 @@ static void mixedSpreadHandoff(const QDir &fixtures)
             frame.quit();
         });
         frame.exec();
-        reader.updated = [&reader, &frame] {
-            if (!reader.busy())
-                frame.quit();
-        };
+    };
+    // Background counts also call updated. They must not end the wait for
+    // an open, a prepared document, a preview or a different reader's turn.
+    const auto rendered = [](ReaderSession &reader) {
+        QEventLoop ready;
+        reader.updated = [&] { ready.quit(); };
+        while (reader.busy())
+            ready.exec();
+        reader.updated = {};
     };
     const auto prepare = [&](ReaderSession &hybrid) {
         qt::invoke(
@@ -469,7 +573,7 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         open(hybrid, true, path);
         if (direction < 0) {
             require(hybrid.turn(1), "Cannot open the title before a reverse handoff");
-            frame.exec();
+            rendered(hybrid);
         }
         prepare(hybrid);
         const QSize bounds(536, 379);
@@ -489,7 +593,7 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         const auto shown = hybrid.image();
         const auto layout = hybrid.layoutRevision();
         require(hybrid.turn(direction), "Cannot turn across the prepared two-column handoff");
-        frame.exec();
+        rendered(hybrid);
         require(hybrid.state().contains("book_fraction") && hybrid.image() != shown
                         && hybrid.turnDirection() == direction,
                 "A turn with shifted column pairs must stay in the chapter");
@@ -497,15 +601,13 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         require(hybrid.layoutRevision() == layout,
                 "A refused switch to the whole book discarded the chapter's lookups");
         require(bookmarked == (direction < 0), "Navigate showed the wrong bookmark at the handoff");
-        require(thumbnail
-                        == hybrid.image().scaled(bounds, Qt::KeepAspectRatio,
-                                                 Qt::SmoothTransformation),
+        require(thumbnail == render::scalePagePreview(hybrid.image(), bounds),
                 "Navigate showed another page than the turn at the handoff");
         if (direction < 0) {
             const auto cover = hybrid.image();
             ReaderLocationProbe::offer(hybrid, ReaderLocationProbe::revision(hybrid));
             require(hybrid.go(hybrid.page()), "Cannot select the chapter's cover by page number");
-            frame.exec();
+            rendered(hybrid);
             require(hybrid.state().contains("book_fraction") && hybrid.image() == cover
                             && hybrid.layoutRevision() == layout,
                     "A numbered jump to a one-column cover must keep the title off screen");
@@ -529,7 +631,7 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         ReaderLocationProbe::offer(hybrid, ReaderLocationProbe::revision(hybrid));
         require(hybrid.goTo(coverPosition), "Cannot jump to the cover");
         hybrid.bookmarkLocations({ coverPosition }, answer(&during));
-        frame.exec();
+        rendered(hybrid);
         if (answered < 2)
             lookups.exec();
         require(answered == 2, "A bookmark lookup across the adopting jump did not answer");
@@ -542,16 +644,16 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         require(hybrid.layoutRevision() != layout,
                 "Adopting the whole book kept lookups of the chapter layout");
         require(hybrid.turn(1) && whole.turn(1), "Cannot turn beyond the mixed cover spread");
-        while (hybrid.busy() || whole.busy())
-            frame.exec();
+        rendered(hybrid);
+        rendered(whole);
         require(hybrid.image() == whole.image(), "The turn after the handoff lost its next spread");
         // The rendering mode is global: each session resizes in its own.
         hybrid.resize(portrait);
         renderingMode::setOverride(0);
         whole.resize(portrait);
         renderingMode::setOverride(2);
-        while (hybrid.busy() || whole.busy())
-            frame.exec();
+        rendered(hybrid);
+        rendered(whole);
         require(hybrid.image() == whole.image(),
                 "Rotating after adoption lost the visible passage");
         require(hybrid.state().contains("book_fraction"),
@@ -559,9 +661,9 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         if (direction > 0) {
             renderingMode::setOverride(0);
             whole.resize(landscape);
-            frame.exec();
+            rendered(whole);
             require(whole.go(0), "Cannot restore the reference cover");
-            frame.exec();
+            rendered(whole);
         }
     }
     for (const auto &jump : { qMakePair(3, 2), qMakePair(4, 2), qMakePair(4, 3) }) {
@@ -571,9 +673,9 @@ static void mixedSpreadHandoff(const QDir &fixtures)
         open(hybrid, true, book);
         require(hybrid.goTo("/body/DocFragment[2]/body/p[1]/text().0"),
                 "Cannot open the second chapter of the column-pairs book");
-        frame.exec();
+        rendered(hybrid);
         require(hybrid.go(page), "Cannot select the requested spread of the chapter");
-        frame.exec();
+        rendered(hybrid);
         const QImage requested = hybrid.image();
         const auto position = hybrid.state().value("position");
         if (page == 3) {
@@ -581,7 +683,7 @@ static void mixedSpreadHandoff(const QDir &fixtures)
             open(reference, false, book);
             require(reference.goTo(position.toString()),
                     "Cannot locate the spread in the whole book");
-            frame.exec();
+            rendered(reference);
             const QRect first(0, 0, landscape.width() / 2, landscape.height());
             require(reference.image().copy(first) == requested.copy(first)
                             && reference.image() != requested,
@@ -589,10 +691,10 @@ static void mixedSpreadHandoff(const QDir &fixtures)
             renderingMode::setOverride(2);
         }
         require(hybrid.go(0), "Cannot return to the start of the chapter");
-        frame.exec();
+        rendered(hybrid);
         prepare(hybrid);
         require(hybrid.go(page), "Cannot jump to the requested spread during handoff");
-        frame.exec();
+        rendered(hybrid);
         require(hybrid.image() == requested, "A numbered jump changed the requested column pair");
         require(hybrid.state().value("position") == position,
                 "A numbered jump changed the saved passage");
@@ -611,9 +713,10 @@ static void replaceSearchInCallback(ReaderSession &session)
         require(!replaced, "A replaced search delivered another batch");
         require(first.reset && !first.done, "Expected an unfinished first search batch");
         replaced = true;
-        session.search("reader", [&](SearchBatch next) {
+        session.search("reader", [&, seen = 0](SearchBatch next) mutable {
             require(next.reset == (batches == 0), "Replacement search reset the wrong batch");
             ++batches;
+            require(++seen == batches, "Search lost callback state between batches");
             hits += next.hits.size();
             if (next.done)
                 loop.quit();
@@ -645,7 +748,7 @@ static void linkLookupEnds(const QString &path)
                     ++finished;
                     loop.quit();
                 },
-                {}, false, [&] { ++dropped; });
+                {}, {}, [&] { ++dropped; });
     };
     require(lookup(), "A link lookup did not start on an idle page");
     loop.exec();
@@ -745,21 +848,83 @@ static void appearancePageEnds(const QString &path)
     settle();
     require(pages == 0 && finished == 1 && dropped == 3,
             "An invalid page preview failed to supersede the appearance preview");
+
+    // A neighbour without a picture still answers, so Navigate can ask for the next page.
+    session.updated = [&] {
+        if (!session.busy())
+            loop.quit();
+    };
+    require(session.go(0), "Cannot return to the first page");
+    loop.exec();
+    session.updated = {};
+    int empty = 0;
+    session.previewAdjacentPage(-1, bounds, {}, [&](QImage image, bool) {
+        require(image.isNull(), "The first page had a page before it");
+        ++empty;
+    });
+    settle();
+    require(empty == 1, "A neighbour without a picture gave no answer");
 }
 
-static void chapterNavigation(const QString &path)
+// A cover-only chapter needs its neighbour before the first turn. Preparing
+// it must not change the displayed page or start whole-book pagination.
+static void prepareCoverTurn()
 {
-    const auto previous = qgetenv("KOBALT_CHAPTER_PAGES");
-    qputenv("KOBALT_CHAPTER_PAGES", "1");
-    renderingMode::setOverride(1);
-    QEventLoop loop;
-    ReaderSession hybrid(test::readerFonts(), test::readerPlaceholder());
+    const auto path = QStringLiteral(KOBALT_TEST_FIXTURES) + "/trevelyans-type-tester.kepub.epub";
+    renderingMode::setOverride(2);
+    ReaderSession reader(test::readerFonts(), test::readerPlaceholder());
     auto lease = std::make_shared<SourceLease>();
-    hybrid.open({ path, path, QSize(758, 900), {}, {}, lease, localResourceFactory(path, lease) },
-                [&](OpeningResult result) {
-                    require(result.ready(), qPrintable(openingMessage(result)));
-                    loop.quit();
-                });
+    OpenRequest request{
+        path, path, QSize(758, 1072), {}, {}, lease, localResourceFactory(path, lease)
+    };
+    request.waitForFirstPaint = true;
+    QEventLoop loop;
+    reader.open(std::move(request), [&](OpeningResult result) {
+        require(result.ready(), qPrintable(openingMessage(result)));
+        loop.quit();
+    });
+    loop.exec();
+    const auto cover = reader.image();
+    const auto position = reader.state().value("position");
+    std::atomic_int loads{ 0 };
+    setDiagnosticObserver([&](const QJsonObject &event) {
+        if (event.value("event") == "operation-start" && event.value("operation") == "chapter-load")
+            ++loads;
+    });
+    reader.prepareFirstTurn();
+    ReaderSession::drain([&] { loop.quit(); });
+    loop.exec();
+    require(loads == 1 && reader.image() == cover && reader.state().value("position") == position
+                    && !reader.state().contains("main_text_hints"),
+            "Cover preparation must load only the adjacent chapter and keep the opening frame");
+    reader.updated = [&] {
+        if (!reader.busy())
+            loop.quit();
+    };
+    require(reader.turn(1), "Cannot leave the prepared cover");
+    loop.exec();
+    reader.updated = {};
+    setDiagnosticObserver({});
+    require(loads == 1 && reader.image() != cover && reader.state().value("position") != position,
+            "First turn did not reuse the prepared chapter");
+    reader.cancelSource();
+    ReaderSession::drain([&] { loop.quit(); });
+    loop.exec();
+    renderingMode::setOverride(-1);
+}
+
+static std::pair<QImage, QJsonValue> firstPaint(const QString &path, ReaderSession &hybrid,
+                                                QEventLoop &loop, bool importPosition)
+{
+    auto lease = std::make_shared<SourceLease>();
+    OpenRequest firstOpen{
+        path, path, QSize(758, 900), {}, {}, lease, localResourceFactory(path, lease)
+    };
+    firstOpen.waitForFirstPaint = true;
+    hybrid.open(std::move(firstOpen), [&](OpeningResult result) {
+        require(result.ready(), qPrintable(openingMessage(result)));
+        loop.quit();
+    });
     loop.exec();
     hybrid.updated = [&] {
         if (!hybrid.busy())
@@ -769,6 +934,51 @@ static void chapterNavigation(const QString &path)
     const auto openingAnchor = hybrid.state().value("position");
     require(hybrid.turn(1), "Cannot leave the opening page");
     loop.exec();
+    const auto before = hybrid.image();
+    const auto anchor = hybrid.state().value("position");
+    require(hybrid.state().contains("book_fraction") && !hybrid.state().contains("main_text_hints"),
+            "A turn before first paint waited for the main text scan");
+    bool syncImported = false;
+    if (importPosition)
+        require(hybrid.goToSyncedPosition(anchor.toString(),
+                                          [&](QString error) {
+                                              require(error.isEmpty(),
+                                                      "Cannot import the current passage");
+                                              syncImported = true;
+                                          }),
+                "Cannot submit a synced position before first paint");
+    hybrid.readerPresented();
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(10000);
+    while (timeout.isActive() && !hybrid.state().contains("main_text_hints"))
+        loop.exec();
+    timeout.stop();
+    require(syncImported == importPosition, "The synced position did not finish loading");
+    require(!hybrid.state().value("main_text_hints").toObject().isEmpty()
+                    && hybrid.state().value("position") == anchor && hybrid.image() == before,
+            "The idle scan did not publish its result on the same page");
+    return { openingPage, openingAnchor };
+}
+
+static void chapterNavigation(const QString &path)
+{
+    const auto previous = qgetenv("KOBALT_CHAPTER_PAGES");
+    qputenv("KOBALT_CHAPTER_PAGES", "1");
+    renderingMode::setOverride(1);
+    QEventLoop loop;
+    {
+        ReaderSession importing(test::readerFonts(), test::readerPlaceholder());
+        firstPaint(path, importing, loop, true);
+        importing.cancelSource();
+        ReaderSession::drain([&] { loop.quit(); });
+        loop.exec();
+    }
+    ReaderSession hybrid(test::readerFonts(), test::readerPlaceholder());
+    const auto opening = firstPaint(path, hybrid, loop, false);
+    const auto &openingPage = opening.first;
+    const auto &openingAnchor = opening.second;
     const auto before = hybrid.image();
     const auto anchor = hybrid.state().value("position");
     const auto chapter = hybrid.chapterTitle();
@@ -852,6 +1062,36 @@ static void chapterNavigation(const QString &path)
     require(fallback->state().value("position") == openingAnchor
                     && fallback->image() == openingPage,
             "A missing native chapter must fall back to the first page of the book");
+    // Mark as unread can clear both positions while the last chapter is still in memory.
+    fallback->updated = [&] {
+        if (!fallback->busy())
+            loop.quit();
+    };
+    require(fallback->goToChapter(2), "Cannot leave the first chapter before marking unread");
+    loop.exec();
+    auto unread = fallback->state();
+    unread["book"] = path;
+    unread["fingerprint"] = QString::fromLatin1(fallback->sourceHash());
+    unread["nickel_progress"] = ReadingProgress{ path, "native", 1, 1, true }.json();
+    require(unread.value("position") != openingAnchor
+                    && resetNativeUnread(unread, { path, {}, 0, 0, true }),
+            "Mark a later chapter unread");
+    auto reopened = fallback->retained();
+    require(bool(reopened), "Cannot retain the book before marking unread");
+    access = std::make_shared<SourceLease>();
+    reused = false;
+    reopened->open(
+            { path, path, QSize(758, 900), unread, {}, access, localResourceFactory(path, access) },
+            [&](OpeningResult result) {
+                require(result.ready(), qPrintable(openingMessage(result)));
+                loop.quit();
+            },
+            {}, {}, [&] { reused = true; });
+    loop.exec();
+    require(reused && reopened->savedStateMatched(), "Unread check must reuse the retained book");
+    require(reopened->state().value("position") == openingAnchor
+                    && reopened->image() == openingPage,
+            "Mark as unread reopened the retained chapter instead of the first page");
     cold.updated = [&] {
         if (!cold.busy())
             loop.quit();
@@ -869,6 +1109,49 @@ static void chapterNavigation(const QString &path)
     require(cold.error().isEmpty() && cold.chapterTitle() != openingChapter,
             "A valid chapter jump must clear the passage error");
     cold.updated = {};
+    // The codec sees the initial window before it resolves the anchor. A
+    // matching path should already contain the second chapter's text.
+    const auto columns = QFileInfo(path).dir().filePath("column-pairs-3.epub");
+    ReaderSession native(test::readerFonts(), test::readerPlaceholder());
+    native.prepareFonts();
+    auto source = std::make_shared<SourceLease>();
+    OpenRequest imported{ columns,
+                          columns,
+                          QSize(758, 900),
+                          {},
+                          "second%2Exhtml#point",
+                          source,
+                          localResourceFactory(columns, source) };
+    imported.positions = { [](const Engine &engine, const QString &, QString *) {
+                              return engine.position().contains("DocFragment[2]")
+                                      ? engine.position()
+                                      : QString();
+                          },
+                           [](const Engine &model, QString *) { return model.position(); },
+                           [](const QString &location) { return location.section('#', 0, 0); } };
+    QImage firstBody;
+    native.open(std::move(imported), [&](OpeningResult result) {
+        require(result.ready() && !result.nativePositionFallback
+                        && native.state().value("position").toString().contains("DocFragment[2]"),
+                "The native chapter must be loaded before resolving its exact anchor");
+        firstBody = native.image();
+        require(!firstBody.isNull(), "The imported chapter must have a rendered page");
+        loop.quit();
+    });
+    loop.exec();
+    auto other = native.retained();
+    require(bool(other), "Cannot retain the imported book");
+    auto otherSource = std::make_shared<SourceLease>();
+    OpenRequest switched{
+        path, path, QSize(758, 900), {}, {}, otherSource, localResourceFactory(path, otherSource)
+    };
+    other->open(std::move(switched), [&](OpeningResult result) {
+        require(result.ready() && other->image() == openingPage && other->image() != firstBody
+                        && other->state().value("position") == openingAnchor,
+                "A different book inherited the native chapter or the first book's image");
+        loop.quit();
+    });
+    loop.exec();
     renderingMode::setOverride(-1);
     if (previous.isNull())
         qunsetenv("KOBALT_CHAPTER_PAGES");
@@ -1076,7 +1359,8 @@ static ResourceFactory trackedResourceFactory(const QString &path,
                                       },
                                        [lease] { return lease->revoked(); }, statistics,
                                        [](const QString &name) {
-                                           return name.endsWith(".png") ? QSize(128, 64) : QSize();
+                                           // Match image.png in the later-images fixture.
+                                           return name.endsWith(".png") ? QSize(64, 80) : QSize();
                                        } });
     };
 }
@@ -1141,11 +1425,155 @@ static void hybridDrainReleasesResources(const QString &path)
     renderingMode::setOverride(-1);
 }
 
+struct TurnPage
+{
+    QString start, chapter;
+    QImage image;
+
+    explicit TurnPage(const ReaderSession &reader)
+        : start(reader.pageStart()), chapter(reader.chapterTitle()), image(reader.image())
+    {
+        require(!start.isEmpty() && !image.isNull(), "Missing reference passage or page image");
+    }
+
+    bool matches(const ReaderSession &reader) const
+    {
+        return start == reader.pageStart() && chapter == reader.chapterTitle()
+                && image == reader.image();
+    }
+};
+
+enum class PendingTurn { Keep, Replace, Cancel };
+
+// Only the first and last directions in a burst survive. The first frame's
+// callback can still replace or cancel the last direction before dispatch.
+static int checkTurnBurst(ReaderSession &reader, const QVector<TurnPage> &pages, int start,
+                          const QVector<int> &burst, PendingTurn action, bool adopting)
+{
+    const auto layout = reader.layoutRevision();
+    const int first = start + burst.first();
+    const int pending = action == PendingTurn::Replace ? -burst.last() : burst.last();
+    const int expectedFrames = action == PendingTurn::Cancel ? 1 : 2;
+    const int last = action == PendingTurn::Cancel ? first : first + pending;
+    require(pages.at(start).matches(reader), "Burst started on the wrong page");
+    if (adopting)
+        require(reader.state().contains("book_fraction") && ReaderLocationProbe::pending(reader),
+                "The first turn must start in a chapter with the whole book ready");
+    QEventLoop finished;
+    auto render = reader.renderId();
+    int frames = 0;
+    reader.updated = [&] {
+        if (reader.busy() || reader.renderId() == render)
+            return;
+        render = reader.renderId();
+        ++frames;
+        require(frames <= expectedFrames && reader.error().isEmpty(),
+                "Unexpected buffered turn frame");
+        if (adopting) {
+            require(!reader.state().contains("book_fraction"),
+                    "Buffered turns must use the adopted whole book");
+            require(reader.layoutRevision() == layout + 1,
+                    "Buffered turns must adopt the whole book exactly once");
+        }
+        require(reader.turnDirection() == (frames == 1 ? burst.first() : pending),
+                "Buffered turn went in the wrong direction");
+        require(pages.at(frames == 1 ? first : last).matches(reader),
+                "Buffered turn changed the passage, chapter or pixels");
+        if (frames == 1) {
+            require(reader.hasPendingTurn(), "The first frame lost the buffered direction");
+            if (action == PendingTurn::Cancel)
+                reader.cancelPendingTurn();
+            else if (action == PendingTurn::Replace)
+                require(reader.turn(pending) && !reader.busy() && reader.hasPendingTurn(),
+                        "A replacement must stay buffered until the callback returns");
+        }
+        if (frames == expectedFrames) {
+            require(!reader.hasPendingTurn(), "The last frame left a turn pending");
+            finished.quit();
+        }
+    };
+    for (int direction : burst)
+        require(reader.turn(direction), "Cannot queue the turn burst");
+    finished.exec();
+    // Keep observing while the worker returns to the GUI so a stray turn
+    // cannot pass as a successful cancellation.
+    ReaderSession::drain([&] { finished.quit(); });
+    finished.exec();
+    reader.updated = {};
+    require(!reader.busy() && !reader.hasPendingTurn() && frames == expectedFrames,
+            "The turn burst did not settle on its last frame");
+    return last;
+}
+
+// Replay short bursts on the three pages visited by the whole-book reference.
+// The seed controls input order, including edits from the first frame callback.
+static void seededTurnBursts(ReaderSession &reader, const QVector<TurnPage> &pages)
+{
+    constexpr unsigned seed = 17391;
+    std::mt19937 random(seed);
+    const auto direction = [&] { return random() % 2 ? 1 : -1; };
+    int start = 2;
+    for (int round = 0; round < 8; ++round) {
+        // From either end, turn towards the middle so either pending direction fits.
+        // From the middle, cancel the pending turn on arrival at the end.
+        const int towardsMiddle = start == 0 ? 1 : -1;
+        QVector<int> burst{ start == 1 ? direction() : towardsMiddle };
+        const int queued = 1 + random() % 5;
+        for (int i = 0; i < queued; ++i)
+            burst.append(direction());
+        auto action = random() % 2 ? PendingTurn::Keep : PendingTurn::Replace;
+        if (start == 1 || random() % 4 == 0)
+            action = PendingTurn::Cancel;
+        QByteArray trace;
+        for (int step : burst)
+            trace += step > 0 ? '+' : '-';
+        const char *edit = action == PendingTurn::Keep ? "keep"
+                : action == PendingTurn::Replace       ? "replace"
+                                                       : "cancel";
+        std::printf("Turn seed %u, round %d: %s, %s\n", seed, round, trace.constData(), edit);
+        std::fflush(stdout);
+        start = checkTurnBurst(reader, pages, start, burst, action, false);
+    }
+}
+
+static void cancelColdOpening(const QString &path)
+{
+    QEventLoop done;
+    qt::invoke(
+            engineWorker(),
+            [&] {
+                OpeningJob job;
+                job.engine = createEngine(test::readerFonts());
+                job.path = path;
+                job.size = QSize(758, 900);
+                job.lease = std::make_shared<SourceLease>();
+                job.factory = localResourceFactory(path, job.lease);
+                // Stop inside the first layout, after the chapter bytes have arrived.
+                bool ready = false;
+                job.progress = [&](OpeningStage stage, int) {
+                    if (stage == OpeningStage::Pages)
+                        job.lease->cancel();
+                    if (stage == OpeningStage::Ready)
+                        ready = true;
+                };
+                const auto output = runOpening(job);
+                require(output.outcome.failure()
+                                && output.outcome.failure()->kind == OpeningFailureKind::Cancelled,
+                        "Cold layout did not report cancellation");
+                require(!ready && output.frame.image.isNull() && !job.engine->pages(),
+                        "Cancelled cold layout finished rendering the book");
+            },
+            Qt::QueuedConnection);
+    ReaderSession::drain([&] { done.quit(); });
+    done.exec();
+}
+
 int run(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
     require(argc == 3, "Expected text and non-linear synthetic EPUBs");
     ReaderLocationProbe::checkChapterProgress();
+    ReaderLocationProbe::checkPaginationTiming();
     const auto path = QFileInfo(QString::fromLocal8Bit(argv[1])).absoluteFilePath();
     const auto publisherPath = QFileInfo(QString::fromLocal8Bit(argv[2])).absoluteFilePath();
     QString servedPath = path;
@@ -1201,6 +1629,7 @@ int run(int argc, char **argv)
         QObject::connect(&timeout, &QTimer::timeout, &opened,
                          [] { require(false, "Session check timed out"); });
         timeout.start(60000);
+        cancelColdOpening(path);
         hybridDrainReleasesResources(path);
         QTemporaryDir malformed;
         require(malformed.isValid(), "Cannot create opening fixtures");
@@ -1415,6 +1844,7 @@ int run(int argc, char **argv)
             retainedWarning->cancelSource();
             ReaderSession::drain([&] { opened.quit(); });
             opened.exec();
+            prepareCoverTurn();
             servedPath = path;
         }
         mixedSpreadHandoff(QFileInfo(path).dir());
@@ -1426,11 +1856,28 @@ int run(int argc, char **argv)
         hybridFontEdits(path, server.serverPort());
         ReaderSession::drain([&] { opened.quit(); });
         opened.exec();
-        // A stale ready notification must not turn into a synchronous whole
-        // book load when its first frame is superseded by another request.
-        for (const int scenario : { 0, 1, 2, 3, 4, 5, 6, 7 }) {
-            const bool prepared = scenario != 0;
-            const bool refuse = scenario == 2;
+        // Exercise navigation and appearance changes as Hybrid adopts the whole book.
+        enum class Handoff {
+            Stale,
+            Supersede,
+            Refuse,
+            Edit,
+            Jump,
+            Reverse,
+            Replace,
+            Cancel,
+            Rotate,
+            RetryJump,
+            Faster,
+            FasterDuringAdoption
+        };
+        for (const auto scenario :
+             { Handoff::Stale, Handoff::Supersede, Handoff::Refuse, Handoff::Edit, Handoff::Jump,
+               Handoff::Reverse, Handoff::Replace, Handoff::Cancel, Handoff::Rotate,
+               Handoff::RetryJump, Handoff::Faster, Handoff::FasterDuringAdoption }) {
+            const bool prepared = scenario != Handoff::Stale;
+            const bool buffered = scenario == Handoff::Reverse || scenario == Handoff::Replace
+                    || scenario == Handoff::Cancel;
             auto fast =
                     std::make_unique<ReaderSession>(test::readerFonts(), test::readerPlaceholder());
             auto probePositions = firstPositions;
@@ -1445,7 +1892,7 @@ int run(int argc, char **argv)
             auto access = std::make_shared<SourceLease>();
             const int quiet = renderingMode::buildQuietMilliseconds();
             renderingMode::setBuildQuietMilliseconds(0);
-            renderingMode::setOverride(prepared ? 2 : 1);
+            renderingMode::setOverride(2);
             fast->open({ path,
                          path,
                          QSize(758, 900),
@@ -1475,18 +1922,30 @@ int run(int argc, char **argv)
                                                fast->state().value("font_pixels").toInt() + 2 } })),
                         {}, ReaderSession::hybridChapterMode);
                 rendered.exec();
-                if (scenario == 4 || scenario == 5 || scenario == 7) {
+                if (buffered || scenario == Handoff::Jump || scenario == Handoff::RetryJump) {
                     require(fast->goToChapter(1), "Cannot open a later chapter for the page jump");
                     rendered.exec();
                 }
-                const auto nextChapter = fast->chapterTitle();
-                const auto nextChapterImage = fast->image();
-                // Leave the last page of chapter one visible when the count finishes.
-                const QVector<int> directions =
-                        scenario == 5 ? QVector<int>{ -1, 1, -1 } : QVector<int>{ 1, 1, 1, 1 };
-                for (int direction : directions) {
+                const auto readPage = [&](int direction) {
                     require(fast->turn(direction), "Cannot read on before the full build");
                     rendered.exec();
+                };
+                QVector<TurnPage> pages;
+                if (buffered) {
+                    // Visit both possible destinations, then return to the last
+                    // page of the preceding chapter for the handoff.
+                    pages.append(TurnPage(*fast));
+                    readPage(1);
+                    pages.append(TurnPage(*fast));
+                    readPage(-1);
+                    readPage(-1);
+                    pages.prepend(TurnPage(*fast));
+                    require(pages[0].chapter != pages[1].chapter && pages[0].image != pages[1].image
+                                    && pages[1].start != pages[2].start,
+                            "The handoff needs three distinct pages across a chapter boundary");
+                } else {
+                    for (int i = 0; i < 4; ++i)
+                        readPage(1);
                 }
                 QEventLoop ready;
                 QTimer poll;
@@ -1498,7 +1957,37 @@ int run(int argc, char **argv)
                 if (!ReaderLocationProbe::pending(*fast))
                     ready.exec();
                 poll.stop();
-                if (refuse) {
+                if (scenario == Handoff::FasterDuringAdoption) {
+                    require(fast->go(0), "Cannot start a jump with a prepared layout");
+                    renderingMode::setOverride(1);
+                    fast->requestAppearance(fast->displayedAppearance().settings, {}, 1);
+                    rendered.exec();
+                    require(fast->error().isEmpty() && fast->state().contains("book_fraction"),
+                            "Choosing Faster must cancel an unpublished switch to the whole book");
+                    require(fast->go(0), "Cannot jump within Faster");
+                    const auto revision = ReaderLocationProbe::revision(*fast);
+                    fast->requestAppearance(fast->displayedAppearance().settings, {}, 1);
+                    require(ReaderLocationProbe::revision(*fast) == revision,
+                            "Keeping Faster must not supersede a chapter jump");
+                    rendered.exec();
+                } else if (scenario == Handoff::Faster) {
+                    renderingMode::setOverride(1);
+                    fast->requestAppearance(fast->displayedAppearance().settings, {}, 1);
+                    readPage(1);
+                    require(fast->state().contains("book_fraction"),
+                            "Choosing Faster must cancel the pending switch to the whole book");
+                    // Idle estimates can report the same prepared layout again after a turn.
+                    ReaderLocationProbe::offer(*fast, ReaderLocationProbe::revision(*fast));
+                    readPage(1);
+                    require(fast->state().contains("book_fraction"),
+                            "An estimate must not switch Faster to the whole book");
+                    renderingMode::setOverride(2);
+                    fast->requestAppearance(fast->displayedAppearance().settings, {},
+                                            ReaderSession::hybridChapterMode);
+                    readPage(1);
+                    require(!fast->state().contains("book_fraction"),
+                            "Returning to Hybrid must allow the prepared layout on the next turn");
+                } else if (scenario == Handoff::Refuse) {
                     QEventLoop damaged;
                     kobalt::qt::invoke(
                             engineWorker(),
@@ -1522,7 +2011,7 @@ int run(int argc, char **argv)
                         require(fast->layoutRevision() == layout,
                                 "Refusing the prepared document must keep chapter lookups valid");
                     }
-                } else if (scenario == 6) {
+                } else if (scenario == Handoff::Rotate) {
                     const auto anchor = fast->state().value("position");
                     const QSize landscape(900, 758);
                     fast->resize(landscape);
@@ -1531,37 +2020,14 @@ int run(int argc, char **argv)
                                     && fast->state().value("position") == anchor
                                     && fast->state().contains("book_fraction"),
                             "Rotating with a prepared count must keep the chapter at the new viewport");
-                } else if (scenario == 5) {
-                    const auto chapterLayout = fast->layoutRevision();
-                    const auto previousChapter = fast->chapterTitle();
-                    const auto previousImage = fast->image();
-                    require(previousChapter != nextChapter && previousImage != nextChapterImage,
-                            "The handoff must start on the preceding chapter's last page");
-                    QStringList titles;
-                    QVector<QImage> images;
-                    QVector<int> turns;
-                    fast->updated = [&] {
-                        if (fast->busy())
-                            return;
-                        require(!fast->state().contains("book_fraction") && fast->error().isEmpty(),
-                                "Both buffered frames must use the adopted whole book");
-                        require(fast->layoutRevision() == chapterLayout + 1,
-                                "Adoption and the buffered reversal must change the layout only once");
-                        titles.append(fast->chapterTitle());
-                        images.append(fast->image());
-                        turns.append(fast->turnDirection());
-                        if (titles.size() == 2)
-                            rendered.quit();
-                    };
-                    require(fast->turn(1) && fast->turn(-1),
-                            "Cannot buffer a reverse turn while the whole book is being adopted");
-                    rendered.exec();
-                    require((titles == QStringList{ nextChapter, previousChapter }
-                             && images == QVector<QImage>{ nextChapterImage, previousImage }
-                             && turns == QVector<int>{ 1, -1 }),
-                            "A buffered reversal must cross the chapter boundary and return to the same page");
-                    fast->updated = {};
-                } else if (scenario == 7) {
+                } else if (buffered) {
+                    auto action = PendingTurn::Keep;
+                    if (scenario == Handoff::Cancel)
+                        action = PendingTurn::Cancel;
+                    else if (scenario == Handoff::Replace)
+                        action = PendingTurn::Replace;
+                    checkTurnBurst(*fast, pages, 0, { 1, -1 }, action, true);
+                } else if (scenario == Handoff::RetryJump) {
                     const int localPage = fast->page() - 1;
                     const auto expected = fast->state().value("position");
                     require(fast->go(fast->page()) && !fast->go(localPage),
@@ -1576,7 +2042,7 @@ int run(int argc, char **argv)
                     rendered.exec();
                     require(fast->page() == wholePage,
                             "The retried page jump must reach its target");
-                } else if (scenario == 4) {
+                } else if (scenario == Handoff::Jump) {
                     const int target = fast->page() - 1;
                     QImage expectedImage;
                     QString expected;
@@ -1602,7 +2068,7 @@ int run(int argc, char **argv)
                     require(!fast->state().contains("book_fraction") && actual == expected
                                     && fast->image() == expectedImage,
                             "A page jump during adoption must resolve the chapter-local page");
-                } else if (scenario == 3) {
+                } else if (scenario == Handoff::Edit) {
                     const int pixels = fast->state().value("font_pixels").toInt() + 2;
                     const auto preparedRevision = ReaderLocationProbe::revision(*fast);
                     adoptingDocument = [&] {
@@ -1658,7 +2124,21 @@ int run(int argc, char **argv)
                             "A superseded full frame reopened a chapter after an appearance edit");
                 }
             } else {
+                // Superseding the first frame after a stale ready notification
+                // must not force a synchronous whole-book load.
+                require(!fast->state().value("whole_book_ready").toBool()
+                                && !ReaderLocationProbe::pending(*fast),
+                        "The stale notification needs a chapter without a prepared layout");
+                // If the first notification arrives in Faster, Book status still needs
+                // the completion time when the reader returns to Hybrid.
+                renderingMode::setOverride(1);
                 ReaderLocationProbe::offer(*fast, ReaderLocationProbe::revision(*fast));
+                require(ReaderLocationProbe::timed(*fast) && !ReaderLocationProbe::pending(*fast),
+                        "Faster must stop the layout clock without scheduling a switch");
+                renderingMode::setOverride(2);
+                ReaderLocationProbe::offer(*fast, ReaderLocationProbe::revision(*fast));
+                require(ReaderLocationProbe::pending(*fast),
+                        "Hybrid must receive the stale notification before the jump");
                 require(fast->go(0) && fast->goTo(fast->chapters().first().position),
                         "Cannot supersede the stale-ready frame");
                 rendered.exec();
@@ -2010,7 +2490,7 @@ int run(int argc, char **argv)
             session->updated = {};
         }
         strings::showKeys(false);
-        const int smallest = halfPointPixels(minimumHalfPoints);
+        const int smallest = quarterPointPixels(minimumQuarterPoints);
         QEventLoop rendered;
         session->updated = [&] {
             if (!session->busy())
@@ -2080,15 +2560,26 @@ int run(int argc, char **argv)
         require(session->style(smallest, 120, QString(), 0),
                 "Cannot restore text after progress relayout");
         rendered.exec();
+        const int maximumMargin = readingPixels(session->marginLimit());
         require(!session->style(minimumFontPixels() - 1, 120, QString(), 0)
                         && !session->style(maximumFontPixels() + 1, 120, QString(), 0)
-                        && !session->style(smallest, 120, QString(), maximumMarginPixels() + 1),
+                        && !session->style(smallest, 120, QString(), maximumMargin + 1)
+                        && !session->setVerticalMargins(maximumMargin + 1),
                 "Session accepted settings outside this display's limits");
-        require(session->style(smallest, 140, QString(), maximumMarginPixels()),
+        const int previousVertical = session->topMargin();
+        require(session->setVerticalMargins(maximumMargin),
+                "Cannot select the largest vertical margin");
+        rendered.exec();
+        require(session->error().isEmpty() && session->topMargin() == maximumMargin
+                        && session->bottomMargin() == maximumMargin,
+                "The session lost the largest vertical margin");
+        require(session->setVerticalMargins(previousVertical), "Cannot restore vertical margins");
+        rendered.exec();
+        require(session->style(smallest, 140, QString(), maximumMargin),
                 "Small text prevented later spacing and margin changes");
         rendered.exec();
         require(session->error().isEmpty() && session->spacing() == 140
-                        && session->margin() == maximumMarginPixels(),
+                        && session->margin() == maximumMargin,
                 "The session lost the later typography changes");
         // Turns must keep applied appearance, but a viewport or pending
         // settings change must still reach the worker without a menu.
@@ -2276,7 +2767,12 @@ int run(int argc, char **argv)
             };
             step(-1);
             const auto before = step(-1);
-            const QStringList expected{ step(1), step(1) };
+            QVector<TurnPage> pages{ TurnPage(reference) };
+            QStringList expected;
+            for (int i = 0; i < 2; ++i) {
+                expected.append(step(1));
+                pages.append(TurnPage(reference));
+            }
             require(!before.isEmpty() && before != expected.first()
                             && expected.first() != expected.last()
                             && reference.page() == nextChapterPage,
@@ -2288,13 +2784,22 @@ int run(int argc, char **argv)
             QStringList shown;
             boundaryCalls = 0;
             session->updated = [&] {
-                if (!session->busy())
+                if (!session->busy()) {
                     shown.append(session->state().value("position").toString());
+                    // Finish on the second turn as recordTurn does above.
+                    // Waiting for the poll can also collect a pagination
+                    // update for the same passage in Hybrid mode.
+                    if (checkBurstCompletion)
+                        checkBurstCompletion();
+                }
             };
             require(session->turn(1) && session->turn(1), "Cannot buffer a cross-chapter turn");
             finishBurst([&] { return shown.size() >= 2; });
             require(shown == expected && boundaryCalls == 0,
                     "Buffered turns did not display both passages across the chapter boundary");
+            seededTurnBursts(*session, pages);
+            require(boundaryCalls == 0,
+                    "A turn inside the reference pages reported a book boundary");
             session->updated = [&] {
                 if (!session->busy())
                     rendered.quit();
@@ -2360,15 +2865,24 @@ int run(int argc, char **argv)
                                     nativeResourceFactory(path, server.serverPort(), lease),
                                     secondPositions };
         renamedRequest.syncFilename = "Original book.epub";
-        session->open(std::move(renamedRequest), [&](OpeningResult result) {
-            require(result.ready(), qPrintable(openingMessage(result)));
-            opened.quit();
-        });
+        QVector<int> retainedCapture;
+        session->open(
+                std::move(renamedRequest),
+                [&](OpeningResult result) {
+                    require(result.ready(), qPrintable(openingMessage(result)));
+                    opened.quit();
+                },
+                [&](OpeningStage stage, int percent) {
+                    if (stage == OpeningStage::Ready)
+                        retainedCapture.append(percent);
+                });
         opened.exec();
+        require(retainedCapture == QVector<int>({ 0, 100 }),
+                "A retained book must announce first-page capture before completion");
         require(session->syncFilenameDigest() == kosync::filenameDigest("Original book.epub"),
                 "A materialized archive uses its supplied original filename");
         require(!session->image().isNull() && session->spacing() == 140
-                        && session->margin() == maximumMarginPixels(),
+                        && session->margin() == maximumMargin,
                 "Retained reopen through fresh access lost the readable layout");
         auto preview =
                 std::make_unique<ReaderSession>(test::readerFonts(), test::readerPlaceholder());
@@ -2525,6 +3039,61 @@ int run(int argc, char **argv)
                 require(!delivered && idle.image().cacheKey() == key
                                 && idle.resourceStats() == stats && idle.cachedPages() == cached,
                         "An ended source published an idle image or neighbouring pages");
+            }
+            {
+                ReaderSession retry(test::readerFonts(), test::readerPlaceholder());
+                const auto access = std::make_shared<SourceLease>();
+                const auto source = trackedResourceFactory(colorPath, access, resourceOwner);
+                const auto attempts = std::make_shared<std::atomic_int>(0);
+                ResourceFactory failing = [source,
+                                           attempts](const QMap<QString, qint64> &sizes,
+                                                     const QString &font,
+                                                     std::shared_ptr<std::atomic_bool> rejected) {
+                    auto cache = source(sizes, font, rejected);
+                    cache->setImageLoader([attempts](const QString &, const ResourceCache::Sink &,
+                                                     QString *error, QImage &pixels,
+                                                     const ResourceCache::Transfer &request) {
+                        const int count = ++*attempts;
+                        require(request.timeoutMs == 5000 * count, "Wrong image retry deadline");
+                        if (count == 1) {
+                            *error = "Synthetic image timeout";
+                            return false;
+                        }
+                        pixels = QImage(64, 80, QImage::Format_RGB32);
+                        pixels.fill(Qt::red);
+                        return true;
+                    });
+                    return cache;
+                };
+                retry.open({ colorPath, colorPath, QSize(758, 900), {}, {}, access, failing },
+                           [&](OpeningResult result) {
+                               require(result.ready(), qPrintable(openingMessage(result)));
+                               opened.quit();
+                           });
+                opened.exec();
+                QEventLoop finished;
+                bool failed = false, loadingAgain = false, recovered = false;
+                retry.updated = [&] {
+                    if (retry.busy())
+                        return;
+                    const auto regions = pagePlaceholders(retry.image());
+                    if (!regions.isEmpty() && regions.first().failedResource >= 0 && !failed) {
+                        failed = true;
+                        retry.retryImage(regions.first().failedResource);
+                    } else if (failed && !regions.isEmpty() && regions.first().failedResource < 0) {
+                        loadingAgain = true;
+                    } else if (loadingAgain && regions.isEmpty()) {
+                        recovered = true;
+                        finished.quit();
+                    }
+                };
+                require(retry.goTo(beforeImage.first()), "Cannot jump to the failed image");
+                QTimer::singleShot(10000, &finished, &QEventLoop::quit);
+                finished.exec();
+                retry.updated = {};
+                require(recovered && attempts->load() == 2 && retry.error().isEmpty()
+                                && retry.resourceStats().value("image_error").toString().isEmpty(),
+                        "Retry did not publish loading and then replace the failed image once");
             }
             auto images = trackedResourceFactory(colorPath, imageLease, resourceOwner);
             auto illustrated =

@@ -33,6 +33,8 @@ public:
     void cancel();
     // Reject future writes and drop queued writes without waiting. False means a write is still running.
     bool discardQueued();
+    // Drop queued writes without closing a shared writer. False while a write runs.
+    bool discardPending();
     // Posts using this writer's delivery rule and waits for its result.
     bool writeNow(Write write);
     // Waits for this writer's pending and running write. False when
@@ -47,6 +49,8 @@ private:
     bool running = false, stopped = false;
 };
 
+// Start the profile worker without queueing work or waiting for the database.
+bool tryStartWriterThread();
 // Runs `operation` on the writer thread and waits for it. On the writer
 // thread itself it runs at once. An exception from `operation` reaches the
 // caller.

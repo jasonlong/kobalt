@@ -10,10 +10,11 @@ class OpeningCallback : public LVDocViewCallback
 {
 public:
     OpeningCallback(std::unique_ptr<ColumnView> &engine, OpeningProgress progress,
-                    std::function<bool()> interrupt = {})
+                    std::function<bool()> interrupt = {}, bool relativeFontSizes = false)
         : target(engine->callbackTarget()),
           progress(std::move(progress)),
-          interrupt(std::move(interrupt))
+          interrupt(std::move(interrupt)),
+          relativeFontSizes(relativeFontSizes)
     {
         previous = engine->setCallback(this);
     }
@@ -27,13 +28,30 @@ public:
     OpeningCallback(const OpeningCallback &) = delete;
     OpeningCallback &operator=(const OpeningCallback &) = delete;
 
+    void OnLoadFileFormatDetected(doc_format_t) override
+    {
+        // LoadDocument has created the document but has not styled any text yet.
+        if (relativeFontSizes && target->view)
+            target->view->getDocument()->setKoblazeRelativeFontSizes(true);
+    }
+
     void OnLoadFileProgress(int percent) override { report(OpeningStage::Text, percent); }
+
+    bool CanReuseCachedPages(CRPropRef props) override;
 
     void OnNodeStylesUpdateStart() override { report(OpeningStage::Styles, 0); }
 
     void OnNodeStylesUpdateProgress(int percent) override { report(OpeningStage::Styles, percent); }
 
-    void OnFormatStart() override { report(OpeningStage::Pages, 0); }
+    // Loading a cached DOM can still require pagination. Blaze calls this
+    // only when it actually formats the document, even without progress UI.
+    void OnFormatStart() override
+    {
+        paginated = true;
+        report(OpeningStage::Pages, 0);
+    }
+
+    bool didPaginate() const { return paginated; }
 
     void OnFormatProgress(int percent) override
     {
@@ -63,7 +81,9 @@ private:
     LVDocViewCallback *previous = nullptr;
     OpeningProgress progress;
     int lastPagePercent = -1;
+    bool paginated = false;
     std::function<bool()> interrupt;
+    bool relativeFontSizes;
 
     void report(OpeningStage stage, int percent)
     {

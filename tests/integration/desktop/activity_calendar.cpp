@@ -1,9 +1,38 @@
+#include "app/reader/activity/charts/month_grid.h"
 #include "suite.h"
 #include "ui/style/widget_theme.h"
 
 #include "fixture.h"
 
 using namespace desktop_tests;
+
+// The last row of a six-week month leaves room below the reading time at large text.
+void DesktopTests::activityCalendarPadding()
+{
+    const auto previous = ui::textScale();
+    const auto restore = qScopeGuard([previous] { ui::setTextScale(previous); });
+    ui::setTextScale(1.25);
+    activity_ui::MonthGrid grid(nullptr, false);
+    const QDate monday(2026, 11, 30);
+    grid.setMonth(QDate(2026, 11, 1), { { monday, 24 * 60000 } }, monday.addDays(1), monday);
+    grid.resize(1072, grid.minimumHeight());
+    const auto image = grid.grab().toImage();
+    const int right = ui::metrics::chrome::inset
+            + (grid.width() - 2 * ui::metrics::chrome::inset) / 7
+            - ui::metrics::activity::dayGap / 2 - ui::metrics::activity::dayPadding;
+    const int bottom =
+            grid.height() - ui::metrics::activity::dayGap / 2 - ui::metrics::control::border;
+    int gap = 0;
+    for (; gap < ui::px(30); ++gap) {
+        bool ink = false;
+        for (int x = right - ui::px(48); x < right; ++x)
+            ink |= qGray(image.pixel(x, bottom - gap - 1)) < 128;
+        if (ink)
+            break;
+    }
+    QVERIFY(gap >= ui::px(6));
+    QVERIFY(gap < ui::px(30));
+}
 
 void DesktopTests::activityCalendarDisplay()
 {
@@ -158,6 +187,11 @@ void DesktopTests::activityCopyNavigation()
         session.book = QString::number(i);
         session.identity = "native-" + session.book;
         session.sourceKey = "/books/" + session.book + "/Book.epub";
+        if (i == 2) {
+            // Nickel uses a literal path after file://, including URL delimiters.
+            session.sourceKey = "/books/2/Book%20#1?.epub";
+            session.identity = "file://" + session.sourceKey;
+        }
         session.title = "Book";
         session.author = "Author";
         session.started = QDateTime(today, QTime(9 + i, 0)).toMSecsSinceEpoch();
@@ -175,7 +209,7 @@ void DesktopTests::activityCopyNavigation()
     group->click();
     auto *newest = view.findChild<QPushButton *>("activityCopy1");
     QVERIFY(newest && newest->isVisible());
-    QVERIFY(newest->accessibleDescription().startsWith("1 · /books/2/Book.epub"));
+    QVERIFY(newest->accessibleDescription().startsWith("1 · /books/2/Book%20#1?.epub"));
     newest->click();
     records.hidden.insert("2");
     view.setRecords(records, activity::summarize(records, today));
@@ -311,6 +345,17 @@ void DesktopTests::activityChartLabels()
         todayVisible = plot.copy(left, top, todayLabel.width(), lineHeight) == todayLabel;
     QVERIFY2(todayVisible, "Today must fit before the projected finish date.");
 
+    // A page mapping arrives separately from the estimate. The chart must
+    // switch back to progress without losing the projected date.
+    QCOMPARE(view.bookSessions(key, today).size(), 2);
+    QCOMPARE(view.bookSessions(key, today.addDays(-1)).size(), 1);
+    auto unmapped = open;
+    unmapped.ranges.clear();
+    view.setOpenBook(unmapped);
+    QVERIFY(!chart->accessibleDescription().contains("23 Nov 2026"));
+    view.setOpenBook(open);
+    QVERIFY(chart->accessibleDescription().contains("23 Nov 2026"));
+
     // A sparse history keeps the duration and offers a hint until the progress threshold.
     auto *timeLeft = view.findChild<QLabel *>("activityBookLastFigure");
     QVERIFY(timeLeft);
@@ -329,6 +374,7 @@ void DesktopTests::activityChartLabels()
     QVERIFY(!chart->accessibleDescription().contains("Projected finish"));
     records.sessions.removeFirst();
     view.setRecords(records, activity::summarize(records, today));
+    QCOMPARE(view.bookSessions(key, today).size(), 1);
     QCOMPARE(chart->accessibleDescription().count("22 Nov"), 1);
     view.resize(1100, 720);
     QVERIFY(chart->accessibleDescription().contains(hint));
@@ -351,6 +397,30 @@ void DesktopTests::activityChartLabels()
     QCOMPARE(laterPlot.copy(laterRight - laterLabel.width(), laterTop, laterLabel.width(),
                             lineHeight),
              laterLabel);
+
+    // Keep the session page across a delayed mapping and a same-book reload.
+    for (int i = 1; i < 32; ++i) {
+        auto extra = records.sessions.first();
+        extra.started =
+                QDateTime(today.addDays(-1), QTime(0, 0)).toMSecsSinceEpoch() + i * sessionTime;
+        extra.observed = extra.started + sessionTime;
+        records.sessions.insert(i - 1, extra);
+    }
+    view.setRecords(records, activity::summarize(records, today));
+    view.setOpenBook(unmapped);
+    auto *counter = view.findChild<QLabel *>("activitySessionsPage");
+    auto *next = view.findChild<QAbstractButton *>("activitySessionsNext");
+    QVERIFY(counter && next && next->isEnabled());
+    const auto firstPage = counter->text();
+    next->click();
+    const auto secondPage = counter->text();
+    QVERIFY(secondPage != firstPage);
+    view.setOpenBook(open);
+    QCOMPARE(counter->text(), secondPage);
+    view.setRecords(records, activity::summarize(records, today));
+    QCOMPARE(counter->text(), secondPage);
+    view.openBook(key);
+    QCOMPARE(counter->text(), firstPage);
 }
 
 // Deleting a book's activity removes it from Books and its time from the
@@ -462,6 +532,67 @@ void DesktopTests::activityDelete()
     QVERIFY(fixture.press("activityOverviewTab"));
     QTRY_VERIFY(fixture.visible("activityOverview"));
     QTRY_VERIFY(labelText(fixture, "activityReadingFigure") != hours);
+
+    // Two copies share a path and title. Only the older copy's sessions may be deleted.
+    const auto selectTitle = [&] {
+        if (!fixture.press("activityBooksTab"))
+            return false;
+        if (!QTest::qWaitFor([&] { return fixture.visible("activityBooks"); }))
+            return false;
+        for (int page = 0; page < 6 && fixture.visible("activityBooksPrevious")
+             && fixture.widget("activityBooksPrevious")->isEnabled();
+             ++page)
+            if (!fixture.press("activityBooksPrevious"))
+                return false;
+        for (int page = 0; page < 6; ++page) {
+            for (auto *row : fixture.widget("activityBooks")->findChildren<QPushButton *>())
+                if (row->isVisible() && row->accessibleName() == "Trevelyan's Type Tester")
+                    return fixture.click(row);
+            if (!fixture.press("activityBooksNext"))
+                return false;
+        }
+        return false;
+    };
+    const auto read = [&](ActivityRecords &records) {
+        bool ready = false;
+        ActivityRecordStore store(fixture.paths.directory);
+        store.load({}, activityToday, {}, [&](bool ok, ActivityRecords snapshot) {
+            records = std::move(snapshot);
+            ready = ok;
+        });
+        return QTest::qWaitFor([&] { return ready; });
+    };
+    ActivityRecords before, after;
+    QVERIFY(read(before));
+    const auto older = std::find_if(
+            before.sessions.cbegin(), before.sessions.cend(),
+            [](const ActivitySession &session) { return session.book == "previous-type-tester"; });
+    QVERIFY(older != before.sessions.cend() && older->milliseconds > 0);
+    const auto day = QDateTime::fromMSecsSinceEpoch(older->started).date();
+    QVERIFY(selectTitle());
+    QTRY_VERIFY(fixture.visible("activityCopy2"));
+    QVERIFY(fixture.press("activityCopy2"));
+    QTRY_VERIFY(fixture.visible("activityDeleteBook"));
+    QVERIFY(fixture.press("activityDeleteBook"));
+    QTRY_VERIFY(fixture.visible("activityConfirmDelete"));
+    QVERIFY(fixture.press("activityConfirmDelete"));
+    QTRY_VERIFY(!fixture.visible("activityBookPage"));
+    QVERIFY(fixture.press("activityClose"));
+    QTRY_VERIFY(!fixture.visible("activity"));
+    reopen();
+    QTRY_VERIFY(fixture.visible("activityOverview"));
+    QVERIFY(selectTitle());
+    QTRY_VERIFY(fixture.visible("activityBookPage"));
+    QVERIFY(!fixture.visible("activityCopies") && !fixture.visible("activityDeleteBook"));
+    QVERIFY(read(after));
+    QCOMPARE(after.days.value(day), before.days.value(day) - older->milliseconds);
+    QVERIFY(std::none_of(
+            after.sessions.cbegin(), after.sessions.cend(),
+            [&](const ActivitySession &session) { return session.book == older->book; }));
+    QVERIFY(std::any_of(after.sessions.cbegin(), after.sessions.cend(),
+                        [&](const ActivitySession &session) {
+                            return session.identity == older->identity && session.milliseconds > 0;
+                        }));
 }
 
 void DesktopTests::graphMode_data()

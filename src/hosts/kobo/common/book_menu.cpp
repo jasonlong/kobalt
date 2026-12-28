@@ -1,8 +1,9 @@
+#include "app/reader/panels/choice.h"
 #include "book_menu.h"
-#include "hosts/kobo/common/native_symbol.h"
-#include "book_protection.h"
+#include "native_symbol.h"
+#include "book_access.h"
 #include "local_book_path.h"
-#include "publication/publication.h"
+#include "publication/local_resources.h"
 #include "support/strings.h"
 #include "support/diagnostics.h"
 #include <QAction>
@@ -10,13 +11,12 @@
 #include <QLabel>
 #include <QWidgetAction>
 #include <QFile>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QFileInfo>
 #include <QDateTime>
 #include <QHash>
 #include <QApplication>
 #include <QEvent>
+#include <QInputEvent>
 #include <memory>
 #include <QMenu>
 #include <QPointer>
@@ -43,6 +43,11 @@ struct NativeBook
     qint64 size;
     QDateTime modified;
     ReaderBookRoute route;
+
+    bool matches(const QFileInfo &file) const
+    {
+        return path == file.filePath() && size == file.size() && modified == file.lastModified();
+    }
 };
 
 // Process-local only. A file replacement invalidates its remembered route.
@@ -50,7 +55,9 @@ QHash<QString, NativeBook> nativeBooks;
 
 struct MenuCallbacks
 {
+    OpeningTap tap;
     std::function<bool()> ready, defaultReader;
+    const BookProviders *providers = &BookProviders::builtIn();
 };
 
 MenuCallbacks &menuCallbacks()
@@ -63,25 +70,58 @@ MenuCallbacks &menuCallbacks()
 
 void addReaderChoice(void *controller, const void *volume, QMenu *menu);
 
-struct Choice
+struct OpeningChoice
 {
     QString identity;
     bool kobalt;
+    LibraryOpening opening{};
 };
 
-std::unique_ptr<Choice> pendingChoice;
+std::unique_ptr<OpeningChoice> pendingChoice;
 
 // A new user action abandons any opening that never reached Nickel's reader
 // handoff. The release which selected the action has already been delivered.
 class ChoiceLifetime final : public QObject
 {
+    static void abandonChoice()
+    {
+        // A modal confirmation can be part of Nickel's authorization.
+        if (pendingChoice && pendingChoice->opening.reader == RecentReader::Nickel
+            && QApplication::activeModalWidget())
+            return;
+        pendingChoice.reset();
+    }
+
     bool eventFilter(QObject *, QEvent *event) override
     {
         switch (event->type()) {
         case QEvent::TouchBegin:
-        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonPress: {
+            // Qt delivers one press to the window and then to the widget.
+            // Home can already paint the highlight between those deliveries.
+            const auto stamp = static_cast<QInputEvent *>(event)->timestamp();
+            auto &tap = menuCallbacks().tap;
+            if (!stamp || stamp != lastStamp || !tap.press.isValid()) {
+                tap.press.start();
+                tap.release.invalidate();
+            }
+            lastStamp = stamp;
+            abandonChoice();
+            break;
+        }
+        case QEvent::TouchEnd:
+        case QEvent::MouseButtonRelease: {
+            auto &tap = menuCallbacks().tap;
+            if (tap.press.isValid() && !tap.release.isValid())
+                tap.release.start();
+            break;
+        }
+        case QEvent::TouchCancel:
+            menuCallbacks().tap = {};
+            break;
         case QEvent::KeyPress:
-            pendingChoice.reset();
+            menuCallbacks().tap = {};
+            abandonChoice();
             break;
         default:
             break;
@@ -89,10 +129,17 @@ class ChoiceLifetime final : public QObject
         return false;
     }
 
+    unsigned long lastStamp = 0;
+
 public:
     explicit ChoiceLifetime(QObject *parent) : QObject(parent) { }
 };
 } // namespace
+
+const BookProviders &bookProviders()
+{
+    return *menuCallbacks().providers;
+}
 
 bool previewBook(const void *volume)
 {
@@ -117,6 +164,14 @@ bool isKoboCloudBook(const void *volume)
 #endif
 }
 
+RememberedBooks rememberedBooks()
+{
+    return [books = nativeBooks](const QString &id, const QFileInfo &file) {
+        const auto book = books.constFind(id);
+        return book != books.constEnd() && book->matches(file);
+    };
+}
+
 void rememberNativeBook(const QString &identity, const QString &path, bool protectedBook)
 {
     const QFileInfo file(path);
@@ -136,13 +191,17 @@ bool readerBookFormatSupported(const void *volume)
     if (!values)
         return false;
     const auto mime = values(volume).value("MimeType").toString();
-    return (mime == "application/epub+zip" || mime == "application/x-kobo-epub+zip")
-            && !bookIdentity(volume).endsWith(QLatin1String(".txt.epub"), Qt::CaseInsensitive);
+    const auto id = bookIdentity(volume);
+    return !mime.isEmpty() && !id.endsWith(QLatin1String(".txt.epub"), Qt::CaseInsensitive)
+            && menuCallbacks().providers->resolve({ id, id, mime });
 }
 
 static ReaderBookRoute bookRoute(const void *volume, QString *identity, QString *path,
-                                 bool inspectPublication)
+                                 bool inspectPublication, const BookProvider **provider,
+                                 BookInspection *inspection, bool *missingNative = nullptr)
 {
+    if (provider)
+        *provider = nullptr;
     using Route = ReaderBookRoute;
     if (!readerBookFormatSupported(volume))
         return Route::Unsupported;
@@ -177,75 +236,118 @@ static ReaderBookRoute bookRoute(const void *volume, QString *identity, QString 
     }
     if (path)
         *path = filename;
-    static const auto device = symbol<void *(*)()>("_ZN6Device16getCurrentDeviceEv");
-    static const auto dbName = symbol<const QString &(*)(const void *)>("_ZNK6Device9getDbNameEv");
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-    static const auto connection =
-            symbol<QSqlDatabase (*)(QString, bool)>("_ZN15DatabaseAdapter12dbConnectionE7QStringb");
-#else
-    static const auto connection = symbol<QSqlDatabase (*)(const QString &, bool)>(
-            "_ZN15DatabaseAdapter12dbConnectionERK7QStringb");
-#endif
-    const auto current = device ? device() : nullptr;
-    const auto database =
-            current && dbName && connection ? connection(dbName(current), false) : QSqlDatabase();
-    const auto protection = bookProtection(database, id);
-    if (protection == BookProtection::Unavailable)
-        return Route::Unsupported;
-    if (protection != BookProtection::None)
-        return Route::Protected;
+    BookRequest request{ filename, id, fields.value("MimeType").toString() };
+    const auto route = nickel::classifyBookAccess(id, request.access);
+    if (route != Route::Direct)
+        return route;
+    const auto *selected = menuCallbacks().providers->resolve(request);
+    if (!selected) {
+        if (missingNative)
+            *missingNative = request.access == BookAccess::Native;
+        return request.access == BookAccess::Native ? Route::Protected : Route::Unsupported;
+    }
     const QFileInfo fileInfo(filename);
     const auto cached = nativeBooks.constFind(id);
     if (cached != nativeBooks.constEnd()) {
-        if (cached->path == filename && cached->size == fileInfo.size()
-            && cached->modified == fileInfo.lastModified())
+        if (cached->matches(fileInfo))
             return cached->route;
         nativeBooks.remove(id);
     }
     if (!inspectPublication)
         return Route::Direct;
+    // A local document is validated by its provider at open. Archive
+    // providers still require the complete EPUB inspection below.
+    if (selected->input == BookProvider::Input::Document && request.access == BookAccess::Local) {
+        if (provider)
+            *provider = selected;
+        return Route::Direct;
+    }
     QFile file(filename);
-    Publication publication;
+    BookInspection checked;
     QString error;
     if (!file.open(QIODevice::ReadOnly))
         return Route::Failed;
-    if (!publication.inspect(file, &error)) {
+    const bool accepted =
+            inspection ? checked.inspect(file, &error) : checked.publication.inspect(file, &error);
+    if (!accepted) {
         diagnostic("native-resource-failed",
                    { { "stage", "publication-inspection" },
                      { "error_code", diagnosticErrorCode(error) } },
                    kobalt::DiagnosticSeverity::Error);
-        if (publication.protectedBook()) {
+        if (checked.publication.protectedBook()) {
             rememberNativeBook(id, filename, true);
             return Route::Protected;
         }
         return Route::Failed;
     }
+    if (inspection)
+        *inspection = std::move(checked);
+    if (provider)
+        *provider = selected;
     return Route::Direct;
 }
 
-ReaderBookRoute readerBookRoute(const void *volume, QString *identity, QString *path)
+ReaderBookRoute readerBookRoute(const void *volume, QString *identity, QString *path,
+                                const BookProvider **provider, BookInspection *inspection)
 {
-    return bookRoute(volume, identity, path, true);
+    return bookRoute(volume, identity, path, true, provider, inspection);
 }
 
 ReaderBookRoute readerBookCandidateRoute(const void *volume, QString *identity, QString *path)
 {
-    return bookRoute(volume, identity, path, false);
+    return bookRoute(volume, identity, path, false, nullptr, nullptr);
 }
 
-void configureBookMenu(std::function<bool()> available, std::function<bool()> preferred)
+bool matchesRecentBook(const void *volume, const QString &identity, RecentReader reader)
+{
+    QString found;
+    bool missingNative = false;
+    const auto route = bookRoute(volume, &found, nullptr, false, nullptr, nullptr, &missingNative);
+    return found == identity
+            && (reader == RecentReader::Nickel ? missingNative : route == ReaderBookRoute::Direct);
+}
+
+void configureBookMenu(std::function<bool()> available, std::function<bool()> preferred,
+                       const BookProviders &providers)
 {
     auto &callbacks = menuCallbacks();
+    callbacks.providers = &providers;
     callbacks.ready = std::move(available);
     callbacks.defaultReader = std::move(preferred);
     static auto *lifetime = new ChoiceLifetime(qApp);
     qApp->installEventFilter(lifetime);
 }
 
-bool readerChoice(const void *volume, bool preferred)
+void chooseReaderForOpening(const QString &identity, LibraryOpening opening)
+{
+    pendingChoice = std::make_unique<OpeningChoice>(
+            OpeningChoice{ identity, opening.reader == RecentReader::Kobalt, opening });
+}
+
+OpeningTap takeOpeningTap()
+{
+    auto tap = menuCallbacks().tap;
+    menuCallbacks().tap = {};
+    // A held press can be too old for highlight feedback while its release is fresh.
+    if (tap.press.isValid() && tap.press.hasExpired(1000))
+        tap.press.invalidate();
+    if (tap.release.isValid() && tap.release.hasExpired(1000))
+        tap.release.invalidate();
+    return tap;
+}
+
+bool readerChoice(const void *volume, bool preferred, LibraryOpening *opening)
 {
     auto choice = std::move(pendingChoice);
-    if (!choice || choice->identity != bookIdentity(volume))
+    const auto tap = takeOpeningTap();
+    const bool matches = choice && choice->identity == bookIdentity(volume);
+    if (opening) {
+        *opening = matches ? choice->opening : LibraryOpening{};
+        // A later automatic open must not inherit an old gesture.
+        if (!opening->tap.press.isValid() && !opening->tap.release.isValid())
+            opening->tap = tap;
+    }
+    if (!matches)
         return preferred;
     diagnostic("reader-choice-consumed", { { "kobalt", choice->kobalt } });
     return choice->kobalt;
@@ -313,7 +415,7 @@ void addReaderChoice(void *controller, const void *volume, QMenu *menu)
             "_ZN22AbstractMenuController12createActionEP5QMenuP7QWidgetbbb");
     if (!item || !action)
         return;
-    const Choice choice{ identity, useKobalt };
+    const OpeningChoice choice{ identity, useKobalt };
     auto *widget = item(controller, menu,
                         (choice.kobalt ? strings::get("native_ui.read_with_kobalt")
                                        : strings::get("native_ui.read_with_nickel")),
@@ -339,7 +441,7 @@ void addReaderChoice(void *controller, const void *volume, QMenu *menu)
             return;
         // Nickel may finish authorization asynchronously. Consume this once at
         // its reader handoff, or discard it before another user action.
-        pendingChoice = std::make_unique<Choice>(choice);
+        pendingChoice = std::make_unique<OpeningChoice>(choice);
         original->trigger();
     });
 }

@@ -31,6 +31,7 @@
 #include <textlang.h>
 #include <QFile>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QXmlStreamReader>
 #include <QUrl>
 #include <QXmlStreamWriter>
@@ -41,6 +42,12 @@
 #endif
 
 namespace kobalt {
+bool OpeningCallback::CanReuseCachedPages(CRPropRef props)
+{
+    return props->getStringDef("kobalt.rendering.policy", "")
+            == Utf8ToUnicode(lString8(KOBALT_RENDERING_POLICY));
+}
+
 namespace {
 QString qstring(const lString32 &s)
 {
@@ -310,49 +317,66 @@ public:
                 return replay(*pixels, width, height, callback);
         }
         if (resources->imageReady(name)) {
-            const auto length = resources->size(name);
-            if (length < 0)
-                return false;
-            auto image = LVCreateStreamImageSource(
-                    LVStreamRef(new ResourceStream(resources, name, length)), doc, node);
-            if (image.isNull() || image->GetWidth() != size.width()
-                || image->GetHeight() != size.height())
-                return LVCreateDummyImageSource(node, size.width(), size.height())
-                        ->Decode(callback);
+            const auto raster = resources->nativeRaster(name);
+            LVImageSourceRef image;
+            if (raster.isNull()) {
+                const auto length = resources->size(name);
+                if (length < 0) {
+                    resources->imageDecodeFailed(name);
+                    return false;
+                }
+                image = LVCreateStreamImageSource(
+                        LVStreamRef(new ResourceStream(resources, name, length)), doc, node);
+                if (image.isNull() || image->GetWidth() != size.width()
+                    || image->GetHeight() != size.height()) {
+                    resources->imageDecodeFailed(name);
+                    return false;
+                }
+            }
+            auto decode = [&](LVImageDecoderCallback *target) {
+                if (raster.isNull())
+                    return image->Decode(target);
+                return drawRaster(raster, target);
+            };
             if (cacheable) {
                 ResourceCache::DecodedPixels pixels;
                 bool failed = false;
                 {
                     // The capture's buffers go before the replay makes its own.
                     ScaledCapture capture(width, height);
-                    const bool decoded = image->Decode(&capture);
+                    const bool decoded = decode(&capture);
                     pixels = decoded ? capture.take() : ResourceCache::DecodedPixels();
                     failed = !decoded || capture.failed();
                 }
                 if (pixels) {
+                    resources->imageDecoded(name);
                     resources->setDecodedMemoryLimit(decodedMemoryLimit(*resources));
                     resources->keepDecodedImage(name, QSize(width, height), pixels,
                                                 imageSpineItem(node));
                     return replay(*pixels, width, height, callback);
                 }
-                // A draw of an image that failed to decode shows nothing.
-                // Decoding it again would show nothing either.
-                if (failed)
+                if (failed) {
+                    resources->imageDecodeFailed(name);
                     return false;
+                }
             }
-            return image->Decode(callback);
+            const bool decoded = decode(callback);
+            if (!decoded)
+                resources->imageDecodeFailed(name);
+            else
+                resources->imageDecoded(name);
+            return decoded;
         }
-        // A neutral rectangle stands in for the image. A flat colour is the
-        // same at every size, so a painter that takes reduced rows gets them
-        // at the size it draws. Rows of the source size would make its
-        // scaler hold a bitmap as large as the decoded image.
+        // Leave the paper untouched. The reader draws the loading indicator
+        // in the clipped image bounds. Use reduced rows so the scaler never
+        // allocates a source-sized bitmap for a placeholder.
         width = height = 0;
         if (!callback->GetRasterTargetSize(width, height) || width <= 0 || height <= 0
             || width > size.width() || height > size.height()) {
             width = size.width();
             height = size.height();
         }
-        std::vector<lUInt32> row(width, 0x00eeeeee);
+        std::vector<lUInt32> row(width, 0xff000000);
         callback->OnStartRasterDecode(this, width, height);
         for (int y = 0; y < height; ++y)
             callback->OnLineDecoded(this, y, row.data());
@@ -361,6 +385,27 @@ public:
     }
 
 private:
+    bool drawRaster(const QImage &pixels, LVImageDecoderCallback *callback)
+    {
+        if (pixels.size() != size)
+            return false;
+        callback->OnStartRasterDecode(this, pixels.width(), pixels.height());
+        std::vector<lUInt32> row(pixels.width());
+        for (int y = 0; y < pixels.height(); ++y) {
+            // Blaze stores transparency where Qt stores opacity. Give the
+            // callback a writable row without detaching the whole bitmap.
+            const auto *source = reinterpret_cast<const QRgb *>(pixels.constScanLine(y));
+            for (int x = 0; x < pixels.width(); ++x)
+                row[x] = source[x] ^ 0xff000000u;
+            if (!callback->OnLineDecoded(this, y, row.data())) {
+                callback->OnEndDecode(this, true);
+                return false;
+            }
+        }
+        callback->OnEndDecode(this, false);
+        return true;
+    }
+
     // Hands the callback rows at the drawn size, as a decoder that scaled
     // while decoding would.
     bool replay(const std::vector<quint32> &pixels, int width, int height,
@@ -399,7 +444,8 @@ public:
     ResourceContainer(std::shared_ptr<ResourceCache> resources, const QMap<QString, qint64> &sizes)
         : resources(std::move(resources)), sizes(sizes)
     {
-        SetName(U"publication.epub");
+        if (this->resources->format() == ResourceCache::Format::Epub)
+            SetName(U"publication.epub");
         for (const auto &name : this->resources->names()) {
             auto *item = new LVCommonContainerItemInfo;
             item->SetItemInfo(cre(name), lvsize_t(sizes.value(name)), 0);
@@ -726,14 +772,47 @@ bool EngineDocument::openResources(std::shared_ptr<ResourceCache> resources,
                                    const QJsonObject &saved, QString *error,
                                    OpeningProgress progress, OpeningResult *result,
                                    std::function<void()> coverReady,
-                                   std::function<void()> cacheReady)
+                                   std::function<void()> cacheReady,
+                                   std::function<bool()> cancelled)
 {
     auto source = std::make_shared<ReaderSource>();
+    source->deferChapterImages = deferOpeningScans;
     source->resources = std::move(resources);
     source->sizes = sizes;
     source->container = LVContainerRef(new ResourceContainer(source->resources, sizes));
-    return openSource(std::move(source), size, saved, error, std::move(progress), result,
-                      std::move(coverReady), {}, std::move(cacheReady));
+    const auto load = [&] {
+        if (!openSource(std::move(source), size, saved, error, std::move(progress), result,
+                        std::move(coverReady), {}, std::move(cacheReady)))
+            return false;
+        restoreMainTextHints(saved.value("main_text_hints").toObject());
+        return true;
+    };
+#ifdef KOBLAZE_CANCEL_CHECK
+    // Background builds and chapter switches install their own stop checks.
+    // A cold opening must also stop after the last resource has been read.
+    if (cancelled) {
+        try {
+            const QScopedValueRollback<decltype(openInterrupt_)> restore(openInterrupt_);
+            openInterrupt_ = cancelled;
+            const StopCheck check([&] { return !cancelled(); });
+            return load();
+        } catch (const KoblazeRenderCancelled &) {
+            koblazeSetSpineWindow(-1, -1);
+            opened_ = false;
+            engine_.reset();
+            source_.reset();
+            if (result)
+                *result = OpeningResult::failed(OpeningFailureKind::Cancelled,
+                                                strings::key("error.opening_interrupted"));
+            if (error)
+                *error = strings::get("error.opening_interrupted");
+            return false;
+        }
+    }
+#else
+    Q_UNUSED(cancelled);
+#endif
+    return load();
 }
 
 bool EngineDocument::rebindResources(const std::shared_ptr<ResourceCache> &resources,
@@ -747,6 +826,15 @@ bool EngineDocument::rebindResources(const std::shared_ptr<ResourceCache> &resou
     if (!source_ || source_.use_count() != 1 || !source_->resources || source_->sizes != sizes
         || !resources || !source_->resources->rebind(*resources))
         return false;
+    // Rebinding retires all decoded resources. The one complete raster from
+    // close is independent of them. Normal page and layout changes still
+    // invalidate it, and the opening job has already checked fresh access.
+    if (retainedPageKey_ && cache_.size() == 1 && cache_.first().cacheKey() == retainedPageKey_
+        && imageReleases_ + 1 == source_->resources->imageReleases()) {
+        imageRevision_ = source_->resources->imageRevision();
+        imageReleases_ = source_->resources->imageReleases();
+    }
+    retainedPageKey_ = 0;
     // A whole-book build that stopped when the last session closed may
     // have counted as failed. With new access, try it again, as a cold
     // opening would.
@@ -792,7 +880,7 @@ void EngineDocument::applyBodyFont()
     engine_->setFontSize(rootFontPixels());
 }
 
-void EngineDocument::measureBodyFont()
+void EngineDocument::measureBodyFont(bool relativeStylesReady)
 {
     bodyFontSize_ = 0;
     if (!normalizeBodyFontSize_)
@@ -813,11 +901,15 @@ void EngineDocument::measureBodyFont()
     if (measured < 0) {
         // Measure styles with relative font sizes. Nested em sizes then keep
         // fractions of a pixel, the same as when the book is laid out.
-        document->setKoblazeRelativeFontSizes(true);
-        auto *stylesheet = document->getStyleSheet();
-        stylesheet->push();
-        document->getRootNode()->initNodeStyleRecursive(nullptr);
-        stylesheet->pop();
+        // User rules can select attributes added after parsing. Measure
+        // their effect only once those markers are on the document.
+        if (!relativeStylesReady || userStyleSheet_.contains("data-kobalt-")) {
+            document->setKoblazeRelativeFontSizes(true);
+            auto *stylesheet = document->getStyleSheet();
+            stylesheet->push();
+            document->getRootNode()->initNodeStyleRecursive(nullptr);
+            stylesheet->pop();
+        }
         measured = bodyFontSize(document);
         document->getProps()->setInt(bodyFontProperty, measured);
         document->setCacheFileStale(true);
@@ -845,6 +937,9 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
             *error = detail.isEmpty() ? strings::get(reason) : detail;
         return false;
     };
+    // An earlier chapter that could not be read must not keep this one closed.
+    if (source->resources)
+        source->resources->retryAfterFailure();
 #if __has_include(<koblaze.h>)
     // The engine has room for 16 documents. A load makes its own and, one
     // at a time, short-lived ones for the package files. A document made
@@ -860,20 +955,32 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     shapingOverride_ = shaping == "0" ? 0 : shaping == "1" ? 1 : -1;
     QElapsedTimer phase;
     phase.start();
-    // Supplying a container skips format detection in the engine. Keep the
-    // EPUB media-type check at this boundary for every resource provider.
-    const QByteArray expectedType("application/epub+zip");
-    auto mime = source->container->OpenStream(U"mimetype", LVOM_READ);
-    QByteArray mediaType(expectedType.size(), '\0');
-    lvsize_t read = 0;
-    if (mime.isNull() || mime->GetSize() != lvsize_t(mediaType.size())
-        || mime->Read(mediaType.data(), mediaType.size(), &read) != LVERR_OK
-        || read != lvsize_t(mediaType.size()) || mediaType != expectedType) {
+    LVStreamRef stream;
+    if (source->markdown()) {
+        const auto &names = source->resources->names();
+        if (names.size() == 1)
+            stream = source->container->OpenStream(cre(names.first()).c_str(), LVOM_READ);
+        if (stream.isNull())
+            return fail(OpeningFailureKind::Io, strings::key("error.cannot_read_the_publication"));
+    } else {
+        // Supplying a container skips format detection in the engine. Keep the
+        // EPUB media-type check at this boundary for every resource provider. Some
+        // tools leave out the file, so only another type is refused.
+        const QByteArray expectedType("application/epub+zip");
+        auto mime = source->container->OpenStream(U"mimetype", LVOM_READ);
+        QByteArray mediaType(expectedType.size(), '\0');
+        lvsize_t read = 0;
+        const bool otherType = !mime.isNull()
+                && (mime->GetSize() != lvsize_t(mediaType.size())
+                    || mime->Read(mediaType.data(), mediaType.size(), &read) != LVERR_OK
+                    || read != lvsize_t(mediaType.size()) || mediaType != expectedType);
         if (source->resources && !source->resources->error().isEmpty())
             return fail(OpeningFailureKind::Io, "opening.resource-read",
                         source->resources->error());
-        return fail(OpeningFailureKind::Unsupported,
-                    strings::key("error.the_publication_is_not_an_epub"));
+        if (otherType) {
+            return fail(OpeningFailureKind::Unsupported,
+                        strings::key("error.the_publication_is_not_an_epub"));
+        }
     }
     if (!initializeFonts())
         return fail(OpeningFailureKind::HostUnavailable,
@@ -898,7 +1005,8 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     // book, so a window does not use it.
     int firstSpineItem = saved.value("koblaze_first_spine_item").toInt(-1);
     int lastSpineItem = saved.value("koblaze_last_spine_item").toInt(firstSpineItem);
-    const qint64 markupBytes = uncompressedMarkupBytes(source->sizes);
+    const qint64 markupBytes =
+            source->markdown() ? qint64(stream->GetSize()) : uncompressedMarkupBytes(source->sizes);
     const auto openMemory = currentMemorySample();
     const auto openBudget = wholeBookMemoryBudget(openMemory.totalKib, openMemory.availableKib);
     // A retry of a cold opening that already declined the whole book keeps
@@ -911,8 +1019,14 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     // the spine item of the saved position and its two neighbors only.
     // A book whose markup exceeds the device's whole-book memory budget also
     // opens in chapter mode so it stays responsive and avoids OOM.
-    if ((chapterMode() || !wholeBookAllowed) && !saved.contains("koblaze_first_spine_item")
-        && !source->parent) {
+    if (source->markdown()) {
+        // A single stream has no independent chapters to page in on demand.
+        if (!wholeBookAllowed)
+            return fail(OpeningFailureKind::InvalidContent,
+                        strings::key("error.cannot_read_the_publication"));
+        firstSpineItem = lastSpineItem = -1;
+    } else if ((chapterMode() || !wholeBookAllowed) && !saved.contains("koblaze_first_spine_item")
+               && !source->parent) {
         wholeBookDeclinedOnOpen = !chapterMode() && !wholeBookAllowed;
         const int item = qMax(0, spineItemIndex(saved.value("position").toString()));
         slicePages_ = chapterSlicePages();
@@ -929,32 +1043,33 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     windowFirst_ = firstSpineItem < 0 ? -1 : firstSpineItem;
     windowLast_ = firstSpineItem < 0 ? -1 : lastSpineItem;
     sliceFirst_ = sliceEnd_ = visiblePages_ = sliceForcedEnd_ = sliceExtra_ = 0;
+    sliceTarget_ = -1;
     sliceTop_ = sliceEndTop_ = -1;
     sliceKeepsMargin_ = true;
     sliceHistory_.clear();
+    slicePlaces_.clear();
+    lastTurn_ = 0;
     const bool keyed =
             !cacheDirectory_.isEmpty() && !cacheFingerprint_.isEmpty() && firstSpineItem < 0;
     if (keyed) {
         properties->setString(
                 DOC_PROP_FILE_NAME,
                 Utf8ToUnicode(lString8(documentCacheName(cacheFingerprint_).toUtf8().constData())));
-        properties->setHex(
-                DOC_PROP_FILE_CRC32,
-                documentCacheChecksum(documentCachePolicy() + ":bionic-v3:" + bionic_.toUtf8(),
-                                      domVersion_));
         properties->setString(DOC_PROP_FILE_SIZE,
                               lString32::itoa(int(cacheBytes_ < 0                 ? 0
                                                           : cacheBytes_ > INT_MAX ? INT_MAX
                                                                                   : cacheBytes_)));
     } else
-        properties->setString(DOC_PROP_FILE_NAME, lString32(U"publication.epub"));
+        properties->setString(DOC_PROP_FILE_NAME,
+                              source->markdown() ? lString32(stream->GetName())
+                                                 : lString32(U"publication.epub"));
     // Once for a source: showSpineItems() opens the same source again.
-    if (!source->parent && !source->contentContainer) {
+    if (!source->markdown() && !source->parent && !source->contentContainer) {
         source->container =
                 LVContainerRef(new ContentContainer(source->container, std::move(skippedFonts)));
         source->contentContainer = true;
     }
-    OpeningCallback callback(engine_, progress, openInterrupt_);
+    OpeningCallback callback(engine_, progress, openInterrupt_, normalizeBodyFontSize_);
     if (openingFontSource_)
         source->fontIdentity = std::exchange(openingFontSource_, 0);
     source_ = std::move(source);
@@ -962,6 +1077,8 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     bool loaded;
     {
         DocumentCacheScope cache(keyed && !bypassDocumentCache_ ? cacheDirectory_ : QString());
+        if (keyed)
+            properties->setHex(DOC_PROP_FILE_CRC32, parsedBookChecksum(parserFormat()));
 #if __has_include(<koblaze.h>)
 #  ifdef KOBLAZE_SKIP_DOCUMENT_FONTS
         // With a reading font, no element uses a font of the book. The
@@ -982,11 +1099,21 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
 #  endif
         // Experimental, with the koblaze fork only: load the text of a
         // window of spine items. The others stay empty.
-        koblazeSetSpineWindow(firstSpineItem, lastSpineItem);
+        const auto path = cre(saved.value("initial_chapter_path").toString());
+        KoblazeSpineTarget target{ path, -1 };
+        const bool selectChapter = firstSpineItem == 0 && lastSpineItem == 0
+                && !saved.contains("koblaze_first_spine_item") && !path.empty();
+        koblazeSetSpineWindow(firstSpineItem, lastSpineItem, selectChapter ? &target : nullptr);
 #endif
-        loaded = engine_->LoadDocument(LVCreateMemoryStream(), false, source_->container);
+        loaded = source_->markdown()
+                ? engine_->LoadDocument(stream, false, LVContainerRef(), doc_format_md)
+                : engine_->LoadDocument(LVCreateMemoryStream(), false, source_->container);
 #if __has_include(<koblaze.h>)
         koblazeSetSpineWindow(-1, -1);
+        if (target.index >= 0) {
+            windowFirst_ = firstSpineItem = target.index;
+            windowLast_ = lastSpineItem = target.index;
+        }
 #endif
         // A parsed document is rendered only after Render(); one restored
         // from the cache arrives rendered.
@@ -1012,7 +1139,9 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
         engine_.reset();
         return resourceFailure.isEmpty()
                 ? fail(OpeningFailureKind::InvalidContent,
-                       strings::key("error.the_reading_engine_could_not_open_this_epub"))
+                       source_->markdown()
+                               ? strings::key("error.cannot_read_the_publication")
+                               : strings::key("error.the_reading_engine_could_not_open_this_epub"))
                 : fail(OpeningFailureKind::Io, "opening.resource-read", resourceFailure);
     }
     // A saved chapter may have disappeared. Start the first window at the book
@@ -1037,9 +1166,7 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     source_->embeddedFonts = source_->parent ? source_->parent->embeddedFonts : embeddedFontCount();
     applyPublisherFontFallbacks();
     auto *document = engine_->getDocument();
-    const auto renderingPolicy = Utf8ToUnicode(lString8(KOBALT_RENDERING_POLICY));
-    const bool sameRenderingPolicy =
-            document->getProps()->getStringDef("kobalt.rendering.policy", "") == renderingPolicy;
+    const bool sameRenderingPolicy = callback.CanReuseCachedPages(document->getProps());
     // A compatible engine update keeps the parsed DOM and Kobalt's markers.
     // Rebuild only its layout when shaping or hyphenation rules have changed.
     if (openedFromCache_ && !sameRenderingPolicy) {
@@ -1047,7 +1174,8 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
         engine_->requestRender();
         document->setCacheFileStale(true);
     }
-    document->getProps()->setString("kobalt.rendering.policy", renderingPolicy);
+    document->getProps()->setString("kobalt.rendering.policy",
+                                    Utf8ToUnicode(lString8(KOBALT_RENDERING_POLICY)));
     document->getProps()->setInt("kobalt.bionic.mode", bionic_ == "bold" ? 1 : 0);
     openingTimes_["model_parse_ms"] = double(phase.restart());
     // The package language selects hyphenation patterns and line-breaking
@@ -1066,7 +1194,6 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
     // A cached book was saved with these markers and its styles. Marking it
     // again would discard the cached pages.
     if (!openedFromCache_) {
-        auto *document = engine_->getDocument();
         auto *root = document->getRootNode();
         if (root->getStyle().isNull()) {
             // Structural CSS selectors can invalidate styles after parsing.
@@ -1086,9 +1213,8 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
             markBeautifierContent(document);
         markChapterLeadingImages(engine_.get());
         markKoboLinkDecorations();
-        // Last, because its style pass would change the styles that the
-        // markers above read.
-        measureBodyFont();
+        // Use the relative styles from the parser or the structural CSS pass.
+        measureBodyFont(document->koblazeRelativeFontSizes());
         // Loading computed styles before the body markers existed, including in previews.
         engine_->getDocument()->forceReinitStyles();
     }
@@ -1121,11 +1247,16 @@ bool EngineDocument::openSource(std::shared_ptr<ReaderSource> source, QSize size
             document->setCacheFileStale(true);
         }
     }
+    // The first layout reaches the saved place in a long spine item. The
+    // choice of the shaping depends on how much text that is.
+    if (slices())
+        sliceTarget_ = textBefore(saved.value("position").toString());
     activateFastShaping();
     applySlice();
     engine_->Render();
     engine_->groupColumns(hideNonlinearFragments_, chapterStartsSpread_);
     openingTimes_["model_paginate_ms"] = double(phase.restart());
+    openingTimes_["model_layout_reused"] = openedFromCache_ && !callback.didPaginate();
     cutSlice();
 #if __has_include(<koblaze.h>)
     // The first slice also ends at a page that starts a block.
@@ -1251,7 +1382,7 @@ bool EngineDocument::hasPageAt(const QString &position) const
     const auto pointer = engine_->getDocument()->createXPointer(cre(position));
     // CREngine maps a hidden node to page zero. Only a laid-out position
     // can carry the reader between layouts.
-    return !pointer.isNull() && pointer.toPoint().y >= 0;
+    return hasLayout(pointer);
 }
 
 // Both prepared and freshly opened layouts must prove they can display the
@@ -1274,6 +1405,21 @@ bool EngineDocument::adoptLayout(EngineDocument &next, const std::function<bool(
     return true;
 }
 
+void EngineDocument::carryBoundaries(EngineDocument &next) const
+{
+    if (!source_ || !next.source_ || source_ == next.source_)
+        return;
+    const auto &from = *source_;
+    auto &to = *next.source_;
+    // The scan records source paths, including TOC anchors still awaiting resolution.
+    // A new layout of the same spine can use them without rereading its chapters.
+    if (from.boundaries.status == ReaderSource::Boundaries::Complete
+        && to.boundaries.status == ReaderSource::Boundaries::Unchecked && !from.parent && !to.parent
+        && from.fontIdentity == to.fontIdentity && spineItems() == next.spineItems()
+        && nonLinearSpineItems() == next.nonLinearSpineItems())
+        to.boundaries = from.boundaries;
+}
+
 void EngineDocument::carryTextKnowledge(EngineDocument &next) const
 {
     // A new layout of the book reads it through new resources. The images
@@ -1285,13 +1431,7 @@ void EngineDocument::carryTextKnowledge(EngineDocument &next) const
         return;
     const auto &from = *source_;
     auto &to = *next.source_;
-    // The scan records source paths, including TOC anchors still awaiting resolution.
-    // A new layout of the same spine can use them without rereading its chapters.
-    if (from.boundaries.status == ReaderSource::Boundaries::Complete
-        && to.boundaries.status == ReaderSource::Boundaries::Unchecked && !from.parent && !to.parent
-        && from.fontIdentity == to.fontIdentity && spineItems() == next.spineItems()
-        && nonLinearSpineItems() == next.nonLinearSpineItems())
-        to.boundaries = from.boundaries;
+    carryBoundaries(next);
     // Reuse wrapper results in this layout's TOC order and with its own probe limit.
     if (!from.parent && !to.parent && from.fontIdentity == to.fontIdentity
         && !from.chapterImageReadFailed && to.chapterImages.isEmpty())
@@ -1355,6 +1495,14 @@ void EngineDocument::retire(std::unique_ptr<EngineDocument> old)
 void EngineDocument::releaseRetired()
 {
     retired_.clear();
+    // The next whole-book build can wait indefinitely after a font edit.
+    // Release the old layout and parked worker during ordinary idle cleanup.
+    if (full_ && !fullDocumentReady())
+        full_.reset();
+    if (building_ && !fullDocumentStarted())
+        building_.reset();
+    if (resized_ && resizedKey_ != fullDocumentKey(settingsState()))
+        resized_.reset();
 }
 
 bool EngineDocument::setChapterMode(bool fast, const appearance::Patch &patch, QSize size,
@@ -1363,6 +1511,8 @@ bool EngineDocument::setChapterMode(bool fast, const appearance::Patch &patch, Q
 #if __has_include(<koblaze.h>)
     if (!source_ || !engine_ || (current && !current()))
         return false;
+    if (source_->markdown())
+        return applyAppearance(patch, size, std::move(progress));
     // Hybrid rendering prepared the whole book for this appearance: show
     // that document. Nothing is loaded and nothing moves on the page. The
     // appearance compares without the page estimate, which costs more to
@@ -1476,8 +1626,8 @@ bool EngineDocument::setChapterMode(bool fast, const appearance::Patch &patch, Q
     QString error;
     // Keep the displayed document usable until the replacement is complete.
 #  ifdef KOBLAZE_CANCEL_CHECK
-    const StopCheck check(current);
     try {
+        const StopCheck check(current);
 #  endif
         const auto viewport = size.isValid() ? size : size_;
         const bool opened = source_->resources
@@ -1486,26 +1636,26 @@ bool EngineDocument::setChapterMode(bool fast, const appearance::Patch &patch, Q
                 : next.open(source_->bytes, viewport, saved, &error, std::move(progress));
         if (!opened || (current && !current()))
             return false;
+        next.openInterrupt_ = nullptr;
+        next.bypassDocumentCache_ = false;
+        carryTextKnowledge(next);
+        if (fast) {
+            next.setChapters(contents_, graph_);
+            next.externalChapters_ = externalChapters_;
+            next.totalWords_ = totalWords_;
+        } else {
+            next.wordCounts(current);
+            if (externalChapters_) {
+                next.setChapters(contents_, graph_);
+                next.externalChapters_ = true;
+            }
+        }
 #  ifdef KOBLAZE_CANCEL_CHECK
     } catch (const KoblazeRenderCancelled &) {
         koblazeSetSpineWindow(-1, -1);
         return false;
     }
 #  endif
-    next.openInterrupt_ = nullptr;
-    next.bypassDocumentCache_ = false;
-    carryTextKnowledge(next);
-    if (fast) {
-        next.setChapters(contents_, graph_);
-        next.externalChapters_ = externalChapters_;
-        next.totalWords_ = totalWords_;
-    } else {
-        next.wordCounts(current);
-        if (externalChapters_) {
-            next.setChapters(contents_, graph_);
-            next.externalChapters_ = true;
-        }
-    }
     if (!adoptLayout(next, current))
         return false;
     if (resizeOnly && !retired_.empty()) {
@@ -1636,13 +1786,9 @@ QPair<int, int> EngineDocument::neighbouringUnit(int item, int direction) const
 
     // Forward and backward grouping can choose different ranges of short
     // items. Keep the actual adjacent range when it is already available.
-    if (ahead_ && (direction > 0 ? ahead_->windowFirst_ == item : ahead_->windowLast_ == item)) {
-        auto settings = windowSettings(ahead_->windowFirst_, ahead_->windowLast_);
-        settings.remove("position");
-        if (settings == aheadSettings_ && size_ == aheadSize_
-            && userStyleSheet_ == ahead_->userStyleSheet_ && slicePages_ == ahead_->slicePages_)
-            return { ahead_->windowFirst_, ahead_->windowLast_ };
-    }
+    if (ahead_ && (direction > 0 ? ahead_->windowFirst_ == item : ahead_->windowLast_ == item)
+        && matchesAhead(ahead_->windowFirst_, ahead_->windowLast_))
+        return { ahead_->windowFirst_, ahead_->windowLast_ };
     return direction > 0 ? unitFrom(item) : unitUntil(item);
 }
 
@@ -1751,11 +1897,10 @@ EngineDocument *EngineDocument::openAhead(int item, const std::function<bool()> 
     if (windowFirst_ < 0 || !source_ || !engine_ || item < 0 || item >= spineItemCount_)
         return nullptr;
     const auto unit = last >= item ? qMakePair(item, last) : unitFrom(item);
+    if (matchesAhead(unit.first, unit.second))
+        return ahead_.get();
     auto settings = windowSettings(unit.first, unit.second);
     settings.remove("position");
-    if (ahead_ && aheadItem_ == item && aheadSettings_ == settings && aheadSize_ == size_
-        && ahead_->userStyleSheet_ == userStyleSheet_ && ahead_->slicePages_ == slicePages_)
-        return ahead_.get();
     // The document that was here stays in memory while there is room.
     keepUnit(std::move(ahead_), aheadSettings_, aheadSize_);
     // Following a previewed link can adopt the unit that supplied the preview.
@@ -1934,6 +2079,7 @@ struct EngineDocument::FullBuild
     std::unique_ptr<EngineDocument> document;
     QString key;
     QSize size;
+    QVector<ChapterLink> contents, graph;
     // The build lays out a whole book that was shown before, for another
     // page size.
     bool resize = false;
@@ -2082,9 +2228,10 @@ bool EngineDocument::prepareMatchingSpread()
     // saved a passage on the requested spread's first column.
     const auto place = position();
     const auto anchor = engine_->getDocument()->createXPointer(cre(place));
-    const int y = anchor.isNull() ? -1 : anchor.toPoint().y;
     const int screen = page();
-    if (y < 0 || engine_->getPageList()->FindNearestPage(y, 0) != engine_->firstColumn(screen)
+    if (!hasLayout(anchor)
+        || engine_->getPageList()->FindNearestPage(anchor.toPoint().y, 0)
+                != engine_->firstColumn(screen)
         || !full_->goTo(place))
         return false;
     auto &whole = *full_->engine_;
@@ -2112,7 +2259,7 @@ int EngineDocument::preparedSpreadTurn(int direction, bool *continues) const
         return -1;
     auto &whole = *full_->engine_;
     const auto pointer = whole.getDocument()->createXPointer(anchor.toString());
-    if (pointer.isNull() || pointer.toPoint().y < 0 || !full_->hasPageAt(position()))
+    if (!hasLayout(pointer) || !full_->hasPageAt(position()))
         return -1;
     // On a column containing only decoration, the bookmark can point to
     // nearby text. Keep the distance from that text to the displayed column.
@@ -2178,10 +2325,20 @@ void EngineDocument::prepareFullDocumentTurn(const std::function<bool()> &curren
     }
     if (stopped())
         return;
-    whole.chapters();
-    if (stopped())
-        return;
-    whole.chapterGraph();
+#ifdef KOBLAZE_CANCEL_CHECK
+    // The chapter lists may have changed while the build was parked.
+    const StopCheck check(current);
+    try {
+#endif
+        whole.chapters();
+        if (stopped())
+            return;
+        whole.chapterGraph();
+#ifdef KOBLAZE_CANCEL_CHECK
+    } catch (const KoblazeRenderCancelled &) {
+        // A later turn can use any index that finished.
+    }
+#endif
 }
 
 bool EngineDocument::fullDocumentStarted() const
@@ -2203,11 +2360,11 @@ bool EngineDocument::hasParsedCopy() const
     // A parsed cache for another policy cannot supply this layout.
     const QString name = documentCacheName(cacheFingerprint_);
     const auto stem = name.size() > 25 ? name.left(12) + '-' + name.right(12) : name;
-    const auto checksum = documentCacheChecksum(
-            documentCachePolicy() + ":bionic-v3:" + bionic_.toUtf8(), domVersion_);
-    const QString pattern = stem + '.' + QStringLiteral("%1").arg(checksum, 8, 16, QChar('0'))
+    const auto current = stem + '.'
+            + QStringLiteral("%1").arg(parsedBookChecksum(parserFormat()), 8, 16, QChar('0'))
             + QStringLiteral(".*.cr3");
-    return !QDir(cacheDirectory_).entryList({ pattern, pattern + ".keep" }, QDir::Files).isEmpty();
+    const QStringList filters{ current, current + ".keep" };
+    return !QDir(cacheDirectory_).entryList(filters, QDir::Files).isEmpty();
 }
 
 bool EngineDocument::wholeBookCached()
@@ -2229,6 +2386,13 @@ bool EngineDocument::wholeBookCached()
 
 Engine::FullDocument EngineDocument::prepareFullDocument(const std::function<bool()> &current,
                                                          bool cachedOnly)
+{
+    return prepareFullDocumentWith(current, cachedOnly, [](QThread *thread) { thread->start(); });
+}
+
+Engine::FullDocument EngineDocument::prepareFullDocumentWith(const std::function<bool()> &current,
+                                                             bool cachedOnly,
+                                                             void (*start)(QThread *))
 {
 #if __has_include(<koblaze.h>) && defined(KOBLAZE_CANCEL_CHECK)
     if (slicePages_ <= 0 || windowFirst_ < 0 || !source_ || source_->parent || !engine_)
@@ -2300,6 +2464,10 @@ Engine::FullDocument EngineDocument::prepareFullDocument(const std::function<boo
         fullMemoryLimited_ = false;
         progress->setBuildProgress(0);
         build->size = size_;
+        if (externalChapters_) {
+            build->contents = contents_;
+            build->graph = graph_;
+        }
         // What the build reads is copied here: this document goes on with
         // other work between the runs of the build.
         // The whole book of another page size is laid out again. It is
@@ -2362,6 +2530,14 @@ Engine::FullDocument EngineDocument::prepareFullDocument(const std::function<boo
                     if (opened && document->pages() > 0) {
                         bookProgress->setBuildProgress(99);
                         document->wordCounts(wanted);
+                        // Word counts use the EPUB contents. Resolve native destinations
+                        // here too, where a turn can park the build and resume it in place.
+                        // The caller supplies the latest lists when the build finishes.
+                        if (!state->contents.isEmpty())
+                            document->chapterIndex(document->contentsIndex_, state->contents,
+                                                   false);
+                        if (!state->graph.isEmpty())
+                            document->chapterIndex(document->graphIndex_, state->graph, false);
                         // The record for the next opening needs them. The
                         // page turn that shows this document must not.
                         document->findWholeBookStarts(wanted);
@@ -2407,7 +2583,17 @@ Engine::FullDocument EngineDocument::prepareFullDocument(const std::function<boo
             state->finish(std::move(document));
         });
         build->thread->setStackSize(engineThreadStackBytes);
-        build->thread->start();
+        start(build->thread);
+        // The build waits for run() before it can exit. If Qt could not start
+        // it, nobody will signal completion to run() or the destructor.
+        if (!build->thread->isRunning()) {
+            build->finish(nullptr);
+            fullFailed_ = key;
+            diagnostic("whole-book-failed",
+                       { { "step", "build" }, { "reason", "thread-unavailable" } },
+                       DiagnosticSeverity::Warning);
+            return FullDocument::None;
+        }
         building_ = std::move(build);
     }
     // The build makes short-lived documents for the package files, also
@@ -2456,10 +2642,13 @@ Engine::FullDocument EngineDocument::prepareFullDocument(const std::function<boo
         diagnostic("full-document-ready",
                    { { "pages", next->pages() },
                      { "from_cache", next->openedFromCache() },
+                     { "layout_reused",
+                       !resize && next->openingTimes_.value("model_layout_reused").toBool() },
                      { "parks", parks } },
                    false);
     if (externalChapters_)
         next->setChapters(contents_, graph_);
+    carryBoundaries(*next);
     full_ = std::move(next);
     fullKey_ = key;
     fullSize_ = size_;
@@ -2477,6 +2666,8 @@ Engine::FullDocument EngineDocument::prepareFullDocument(const std::function<boo
     progress->setBuildProgress(100);
     return FullDocument::Ready;
 #else
+    Q_UNUSED(start);
+    Q_UNUSED(cachedOnly);
     Q_UNUSED(current);
     return FullDocument::None;
 #endif
@@ -2558,15 +2749,20 @@ void EngineDocument::dropSideDocuments()
     kept_.clear();
 }
 
-bool EngineDocument::adoptAhead(int first, int last)
+bool EngineDocument::matchesAhead(int first, int last) const
 {
-    if (!ahead_ || aheadItem_ != first)
+    if (!ahead_ || aheadItem_ != first || size_ != aheadSize_
+        || ahead_->userStyleSheet_ != userStyleSheet_ || ahead_->slicePages_ != slicePages_)
         return false;
     // The settings hold the unit: another range does not match.
     auto settings = windowSettings(first, last);
     settings.remove("position");
-    if (settings != aheadSettings_ || size_ != aheadSize_
-        || ahead_->userStyleSheet_ != userStyleSheet_ || ahead_->slicePages_ != slicePages_)
+    return settings == aheadSettings_;
+}
+
+bool EngineDocument::adoptAhead(int first, int last)
+{
+    if (!matchesAhead(first, last))
         return false;
     lookupUnit_ = {};
     auto next = std::move(ahead_);
@@ -2576,6 +2772,7 @@ bool EngineDocument::adoptAhead(int first, int last)
     next->interrupt_ = interrupt_;
     next->nativeLocation_ = nativeLocation_;
     next->emptyUnitDirection_ = emptyUnitDirection_;
+    next->lastTurn_ = 0;
     // The reader did not wait for this spine item.
     next->windowLoadMs_ = 0;
     // Move the departed unit into the same spare slot. Neither document
@@ -2638,6 +2835,7 @@ bool EngineDocument::showPreviousUnit()
 {
     DiagnosticOperation turning("chapter-turn", engineCancellationRequested);
     EngineSlowdownScope slowdown;
+    const int first = windowFirst_;
     const int item = adjacentSpineItem(-1);
     if (item < 0)
         return false;
@@ -2649,6 +2847,13 @@ bool EngineDocument::showPreviousUnit()
     emptyUnitDirection_ = 1;
     if (!shown)
         return false;
+    // The book has no pages before this unit. The window then holds the
+    // spine item that was shown too: stay on its first page.
+    if (windowLast_ >= first) {
+        if (!slices() || sliceFirst_ == 0 || showSliceAt(0))
+            go(0);
+        return false;
+    }
     // A spine item with slices opens with its first slice. Its last page
     // is in its last slice.
     if (slices()) {
@@ -2663,16 +2868,24 @@ bool EngineDocument::turnInWindow(int delta)
 {
     if (!engine_ || !delta)
         return false;
+    // The moves of the turn itself forget the direction. It comes back at the
+    // end of the turn.
+    lastTurn_ = delta;
+    const QScopedValueRollback<int> turned(lastTurn_);
     // On the extra pages after the end of a slice, the next slice is due.
     // prepareAhead() usually did this already.
-    if (delta > 0 && pastSliceEnd() && !enterNextSlice())
+    if (delta > 0
+        && (pastSliceEnd()
+            || (slices() && !sliceCut_ && visiblePages_ > 0 && page() + 1 == visiblePages_))
+        && !enterNextSlice())
         return false;
     // The last page that has a layout stops where the layout stops, so it
-    // is not a whole page while the slice continues. With one extra page
-    // only, the next page is that one: lay out the next slice first.
-    const bool nextSlice = delta > 0 && slices() && visiblePages_ > 0 && sliceEnd_ < spineItemText()
-            && page() + 1 == visiblePages_ && visiblePages_ + 1 >= pages();
+    // is not a whole page while the slice continues. A turn can land there
+    // with one extra page only, or when it passes hidden pages: lay out the
+    // next slice first.
     const int target = turnTarget(page(), delta);
+    const bool nextSlice = delta > 0 && slices() && visiblePages_ > 0 && sliceEnd_ < spineItemText()
+            && target >= visiblePages_ && target + 1 >= pages();
     if (!nextSlice && target != page())
         return go(target);
     if (windowFirst_ < 0)
@@ -2684,19 +2897,26 @@ bool EngineDocument::turnInWindow(int delta)
         bool passedHiddenPages = false;
         for (;;) {
             bool moved = false;
+            int edge = -1;
             if (direction > 0) {
                 if (slices() && sliceEnd_ < spineItemText()) {
-                    sliceHistory_.append({ sliceFirst_, sliceForcedEnd_, sliceExtra_, sliceTop_ });
-                    moved = layoutSlice(sliceEnd_, 0, 0, sliceEndTop_);
+                    moved = advanceSlice();
                 } else
                     moved = showNextUnit();
             } else if (slices() && sliceFirst_ > 0) {
                 // A recorded start gives the same pages as before. Without
                 // one, the slice before must stop where this one starts.
-                const auto slice = sliceHistory_.isEmpty()
-                        ? SliceStart{ qMax(0, sliceFirst_ - sliceSize()), sliceFirst_, 0 }
-                        : sliceHistory_.takeLast();
-                moved = layoutSlice(slice.first, slice.forcedEnd, slice.extra, slice.top);
+                const auto first = roughPlace(0);
+                const auto stopHere = [this, start = sliceFirst_] {
+                    return layoutSlice(qMax(0, start - sliceSize()), start);
+                };
+                // The last page of a longer slice can come after the page that
+                // the reader leaves, so that page has to be in it.
+                moved = sliceHistory_.isEmpty()
+                        ? stopHere()
+                        : layoutSliceBefore(0, &edge) && (edge > 0 || stopHere());
+                if (moved && edge > 0)
+                    movePlace(first, edge);
             } else
                 moved = showPreviousUnit();
             if (!moved) {
@@ -2706,7 +2926,7 @@ bool EngineDocument::turnInWindow(int delta)
             }
             // Look-ahead pages after the cut will occur in the following slice.
             // The first or last physical page can itself be a footnote.
-            const int end = visiblePages_ > 0 ? visiblePages_ : pages();
+            const int end = edge > 0 ? edge : visiblePages_ > 0 ? visiblePages_ : pages();
             for (int p = direction > 0 ? 0 : end - 1; p >= 0 && p < end; p += direction)
                 if (!linear || engine_->getPageFlow(p) == 0)
                     return go(p);
@@ -2731,6 +2951,25 @@ bool EngineDocument::turnInWindow(int delta)
     return next > 0 && go(next - 1);
 }
 
+bool EngineDocument::canPreviewAhead(int direction) const
+{
+    // Hidden sections can make a turn skip the edge page or an entire unit.
+    if (!ahead_ || slicePages_ <= 0 || hideNonlinearFragments_)
+        return false;
+    // Both documents must already show the two sides of the same boundary.
+    // A turn within a long spine item needs another slice of that item.
+    const auto &other = *ahead_;
+    const auto &before = direction > 0 ? *this : other;
+    const auto &after = direction > 0 ? other : *this;
+    if (before.windowLast_ + 1 != after.windowFirst_ || after.page() != 0
+        || before.page() != before.pages() - 1 || (after.slices() && after.sliceFirst_ != 0)
+        || (before.slices() && before.sliceEnd_ < before.spineItemText()))
+        return false;
+    // A previous visit may have grouped the same short chapters differently.
+    const auto unit = neighbouringUnit(adjacentSpineItem(direction), direction);
+    return matchesAhead(unit.first, unit.second);
+}
+
 PagePreview EngineDocument::previewTurn(int direction,
                                         const QVector<QPair<QString, QString>> &ranges,
                                         const std::function<bool()> &current,
@@ -2742,18 +2981,21 @@ PagePreview EngineDocument::previewTurn(int direction,
     const int spread = adoptingFullDocument ? preparedSpreadTurn(direction) : -1;
     const int target = spread >= 0 ? spread : turnTarget(page(), direction);
     const bool tail = direction > 0 && slices() && visiblePages_ > 0 && target >= visiblePages_;
-    if (spread >= 0 || ((!direction || target != page()) && !tail)) {
-        auto &document = spread >= 0 ? *full_ : *this;
+    const auto capture = [&](EngineDocument &document, int page) {
         PagePreview result;
-        result.image = document.image(target);
-        result.position = document.pageStart(target);
-        result.ranges = document.pageRangeRects(target, ranges);
-        result.bookmarked = !bookmarkPositions.isEmpty()
-                && document.pagesOf(bookmarkPositions).contains(target);
+        result.image = document.image(page);
+        result.position = document.pageStart(page);
+        result.ranges = document.pageRangeRects(page, ranges);
+        result.bookmarked =
+                !bookmarkPositions.isEmpty() && document.pagesOf(bookmarkPositions).contains(page);
         return current && !current() ? PagePreview{} : result;
-    }
+    };
+    if (spread >= 0 || ((!direction || target != page()) && !tail))
+        return capture(spread >= 0 ? *full_ : *this, target);
     if (windowFirst_ < 0 || !source_)
         return {};
+    if (!tail && canPreviewAhead(direction))
+        return capture(*ahead_, ahead_->page());
     auto preview = std::make_unique<EngineDocument>(fonts_);
     preview->slicePages_ = slicePages_;
     preview->visitedUnits_ = visitedUnits_;
@@ -2776,13 +3018,7 @@ PagePreview EngineDocument::previewTurn(int direction,
         if (!preview->openSource(source_, size_, settings, &error) || (current && !current())
             || !preview->turnInWindow(direction))
             return {};
-        PagePreview result;
-        result.image = preview->image(preview->page());
-        result.position = preview->pageStart(preview->page());
-        result.ranges = preview->pageRangeRects(preview->page(), ranges);
-        result.bookmarked = !bookmarkPositions.isEmpty()
-                && preview->pagesOf(bookmarkPositions).contains(preview->page());
-        return current && !current() ? PagePreview{} : result;
+        return capture(*preview, preview->page());
 #ifdef KOBLAZE_CANCEL_CHECK
     } catch (const KoblazeRenderCancelled &) {
         koblazeSetSpineWindow(-1, -1);
@@ -2812,6 +3048,23 @@ bool EngineDocument::openPreview(Engine &other, QSize size, QString *error,
             || fields.value("font_face").toString() == "KF Libron"
             || !source.updateAppearance(fontEdit, size, {}, AppearanceAction::Validate)))
         return fail(strings::get("error.could_not_update_text"));
+    // Previews retain the source resources but lay out a separate document.
+    auto container = source.source_ ? source.source_->container : LVContainerRef();
+    if (container.isNull())
+        return fail(strings::get("error.the_section_resources_are_unavailable"));
+    auto preview = std::make_shared<ReaderSource>();
+    preview->parent = source.source_;
+    preview->resources = source.source_->resources;
+    auto settings = source.state();
+    if (!fields.isEmpty())
+        settings.insert(fields.begin().key(), fields.begin().value());
+    userStyleSheet_ = source.userStyleSheet_;
+    if (preview->markdown()) {
+        // Markdown has one stream and one fragment. Its position already
+        // refers to that fragment and there is no EPUB spine to shorten.
+        preview->container = container;
+        return openSource(std::move(preview), size, settings, error);
+    }
     auto *document = source.engine_->getDocument();
     auto pointer = document->createXPointer(cre(source.position()));
     auto *fragment = pointer.isNull() ? nullptr : pointer.getNode();
@@ -2823,9 +3076,6 @@ bool EngineDocument::openPreview(Engine &other, QSize size, QString *error,
     // The document container already decodes obfuscated fonts. Loading it as
     // another EPUB would apply that transformation twice. Previews must start
     // from the original resource container, like the main document.
-    auto container = source.source_ ? source.source_->container : LVContainerRef();
-    if (container.isNull())
-        return fail(strings::get("error.the_section_resources_are_unavailable"));
     bool resourceError = false;
     auto read = [&](const QString &name) -> QByteArray {
         auto stream = container->OpenStream(cre(name).c_str(), LVOM_READ);
@@ -2921,18 +3171,11 @@ bool EngineDocument::openPreview(Engine &other, QSize size, QString *error,
         return fail(strings::get("error.could_not_read_the_section_metadata"));
     // Change only the package metadata. Every other stream comes from the original
     // container, so opening a preview never copies the book's assets.
-    auto preview = std::make_shared<ReaderSource>();
-    preview->parent = source.source_;
-    preview->resources = source.source_->resources;
     preview->container = LVContainerRef(
             new SectionContainer(container, cre(packagePath), std::move(previewPackage)));
-    auto settings = source.state();
-    if (!fields.isEmpty())
-        settings.insert(fields.begin().key(), fields.begin().value());
     QString anchor = source.position();
     anchor.replace(QRegularExpression("/DocFragment(?:\\[\\d+\\])?"), "/DocFragment[1]");
     settings["position"] = anchor;
-    userStyleSheet_ = source.userStyleSheet_;
     return openSource(std::move(preview), size, settings, error);
 }
 } // namespace kobalt

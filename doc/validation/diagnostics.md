@@ -7,7 +7,8 @@ These checks cover the diagnostic log, its batches and limits, descriptor-exhaus
 - Hosts install providers for process measurements, descriptor summaries, boot time and startup metadata before logging starts.
   - Shared diagnostics retain app counters, batching and pressure reporting. An absent measurement stays absent.
   - The model checks cover supplied and unavailable measurements, worker-thread sampling and boot-clock fields.
-  - Kobo owns firmware parsing and descriptor naming for its folders.
+  - Kobo reads the firmware and model UUID from `.kobo/version` and omits the serial number. Diagnostics record `hardware_family` alongside a valid `hardware_uuid`. The [model list](../../src/hosts/kobo/common/device_version.h) groups the Clara BW, Clara Colour and Libra Colour as `recent`. Older Kobo models with up to 256 MiB of RAM are `vintage`. Other listed models are `legacy`. Unlisted IDs are `unknown`.
+  - Kobo owns descriptor naming for its folders.
 
 ## Asking a contributor for Kobo diagnostics
 
@@ -23,18 +24,37 @@ Use this reply when a contributor can try to reproduce a problem on their Kobo:
 >
 > Afterwards, you can turn Detailed diagnostics and Debug mode back off if you enabled them for this report.
 
+## Kobo startup
+
+- `startup-failsafe-failed` means NickelHook could not move the library before registration. Kobalt reports a storage problem. A temporary wait for a portrait screen does not trigger a compatibility warning.
+- `startup-hooks-failed` means NickelHook could not initialize Kobalt. The `hook` field names the required Kobalt function if registration failed. Check `firmware-rejected`, `hardware-rejected` and `native-api-unavailable` for failures after hook installation.
+- For `startup-deferred` with `reason=lifecycle`, check the preceding `screensaver-power-hook` events. `sleep-only` identifies the older sleep hooks. `wrapped` means Kobalt calls Screensaver. `chained` means Screensaver calls Kobalt. These values describe the hooks, not an installed version.
+- If `ready=false`, `reason` identifies a missing table, symbol or descriptor, a replacement from another library, an invalid descriptor, an unknown callback chain or multiple instances. Kobalt leaves the callbacks unchanged.
+- `startup-alert` records whether Nickel showed the dialog (`native=true`) or Kobalt used a Qt message box. A pending alert waits for the main window and clears if the reader recovers before it appears.
+
 ## Setting changes
 
 - Normal logging, as in release builds, writes one `setting-changed` event for each reader setting that a user changes.
   - `setting` names the preference key. `previous` and `value` hold the old and new values when they are true/false, numbers or short lowercase choice tokens such as `bold` or `smart`. Other text values, such as font names, are logged by key only, so the log keeps no input text.
   - `restore_defaults` marks changes made by Restore defaults.
   - The open-books-in-Kobalt choice in `config.json` is logged as `open_books_in_kobalt`, with `source` set to `kobalt` for Kobalt's Settings > System or `nickel` for Nickel's settings.
-  - The Standalone Mode choice is logged as `standalone_mode`. Standalone Mode also logs `standalone-tab-added`, `standalone-tab-tapped`, `standalone-open-requested` and `standalone-library-opened`, and `standalone-tab-unavailable`, `standalone-tab-no-layout` or `standalone-library-assets-unavailable` when it cannot add the tab or open the library.
+  - The Kobalt Library choice is logged as `standalone_mode`. Kobalt Library also logs `library-tab-added`, `library-tab-tapped`, `library-open-requested` and `library-opened`, and `library-tab-unavailable`, `library-tab-no-layout` or `library-assets-unavailable` when it cannot add the tab or open the library.
   - Manage Kobalt in Nickel's More > Settings logs `kobalt-settings-installed` when it replaces the About row and `kobalt-settings-opened` when it opens. `kobalt-settings-unavailable` names the missing part in `reason`: `row`, `symbols`, `signal`, `dialog` or `factory`.
   - A key that the preferences file did not hold yet is not logged, because the first save of Settings writes every key. A value that Settings corrects while it saves, such as an unavailable font, is logged as a change.
   - While the reader accepts input, it queues events without waiting for the logging worker. When Qt quits, the reader stops accepting input even if the host keeps it visible. The worker finishes pending events before Qt destroys the application.
 
 `desktop.settingChangesLogged` turns on Zen mode, the Zen reading stats and, after a held press leaves Zen mode, Bold reading, and checks that each one is logged once with its old and new value, that unchanged keys are not logged and that no logged value is free text. The Kobo reader-choice event needs a device.
+
+## Filesystem recovery
+
+At startup on Kobo, Kobalt checks the top level of `/mnt/onboard` for `FSCKnnnn.REC`, `FSCKnnnn.nnn` and `FILEnnnn.CHK` files. Each `n` is a digit. Matching ignores case, directories and symbolic links. If any match, `fat-recovery-files` logs one warning with the count, even with detailed diagnostics off. Kobalt does not open or change the files. A file can remain from an earlier repair, so the warning alone cannot date the repair or identify an affected book.
+
+## Reading position
+
+- On Kobo, `opening-native-progress` compares Nickel’s bookmark with the native baseline from the last local save. Check `same_position`, `newer`, `unread` and `retry_legacy_cfi` to see why Kobalt set `use_native`.
+- `opening-position` records the source used for the first frame. A native lookup can fall back to a chapter, the start of the book or the saved local passage (`local-fallback`). Check `recovered` and `saved_matches` before assuming the saved passage still exists in this copy.
+- `finish-checkpoint-start` records whether closing the book triggered the question. Compare its one-based `book_page` and `book_pages` with the next `reader-shown`. The latter reports the page on the first paint if the count is available. Both events flag estimated counts. A layout change can move the same passage to another page.
+- `finish-checkpoint-end` reports the result of the local save. Kobalt shows the question only after a successful save. `finish-choice` records the answer and the per-book checkbox. Neither event confirms a write to Nickel.
 
 ## Crash reports
 
@@ -64,9 +84,13 @@ Native position export and save events include a safe `error_code`; native saves
   - CPU frequency, when available, is sampled on the logging worker with its own `sample_monotonic_ms`; it is not the frequency at the original tap.
 
 - Opening spans separate setup, waiting and first paint.
+  - Normal and detailed logs use the [opening batch policy](../validation.md#main-thread-guard) until `reader-shown`. `opening-first-frame` marks the first paint of the loading screen. On Kobo, `opening-logo` records a Hybrid or Fast logo request. Check `release_ms` against the [350 ms deadline](../reader/opening.md). It counts from the first release event in Qt or from handoff if there was no release. The logo event also reports `tap_ms` from the press, or -1 without a recent press. `opening-controls-late` selects the Accurate progress screen after 700 ms from handoff. `opening-slow` selects the progress bar after three seconds in any mode. Measure from the first `input-acquired` of the opening tap through `reader-shown` and verify that the reader accepts a page turn. Neither event measures how long the panel takes to refresh.
+  - On Kobo, the `opening-step` values `interface-fonts`, `route`, `publication` and `book-state` mark completed steps before the native progress read. The engine worker logs `open-start` when it starts the opening job. `opening-phases.capture` breaks out page rendering, markup, links, state, position, chapters and page start within `model_load_ms`. It can start before the loading screen paints.
+  - In `reader-shown`, `theme_reused` indicates a match with the prepared theme. `theme_root_reset` records whether the root needed its palette applied again. `theme_root_ms` is part of `theme_ms`. `themed_widgets` counts children that needed their theme applied. `build_navigation_ms` covers navigation setup. `build_panels_ms` covers panel attachment. `build_appearance_ms` and `build_settings_ms` cover binding the two panels. `build_refresh_ms` includes polishing new widgets and setting the refresh policy.
   - Opening diagnostics split synchronous presentation setup (`reader-presentation-setup`) from its total asynchronous wait (`reader-presentation-wait`).
   - A nested span, `reader-annotation-presentation`, covers annotation preparation.
   - After the wait, `reader-show` covers the first show with its polish and layout, and `reader-first-paints` covers the deferred paints just before the opening view closes. Where Nickel shows the reader as a page, the page is pushed empty before the reader window is built (`nickel-page-opened`), and the reader is built as its child: a reader that moved into the page after it was built had every widget polished again at each move. That push is part of `window_ms`. `reader-presentation-wait` ends after the annotations are prepared.
+  - On a first chapter opening with no saved boundaries or marks, compare `reader-shown`, `neighbours-end`, `main-text-scan` and the first estimate. An immediate menu can release this work before the page paint callback. A turn can stop a scan. Check that the next opening of the same EPUB reuses a completed scan. `retained-layout-release` measures the time to drop secondary layouts at close.
   - `page-estimate-words` and `page-estimate-chapters` separate word counting and chapter-page publication from the estimate steps.
   - These spans use the existing detailed `operation-start` and `operation-end` records. Their durations can overlap; do not add nested durations together.
 
@@ -92,8 +116,24 @@ Native position export and save events include a safe `error_code`; native saves
 - Display events distinguish flush return from driver completion.
   - On firmware 4, `rotation-blank-skipped` records when the display hook skips the empty mxcfb v2 frame during a quarter turn. It does not measure the physical panel.
   - Display-flush spans end when the native flush returns. This does not establish universal physical panel completion.
-  - A successful supported animation emits `display-complete` after its final driver completion wait. Ordinary and passthrough refreshes keep their native behavior.
+  - At either strength, a successful sweep emits `page-animation` after the last send on i.MX or the last submission wait on MediaTek. Neither path waits for the panel to finish.
   - Input delivery timestamps are not physical sensor timestamps unless the platform supplies them.
+
+- With detailed diagnostics on Kobo, `sleep-start`, `sleep-end` and `shutdown-save-start` include `battery_usage`. It contains session totals (`ms` and possibly fractional `points` per activity), `mixed_points`, `charging_ms`, `percent` (−1 when unavailable), `charging` and `fully_charged`. Standby time is part of the foreground activity. Exclude it when adding activity durations. `battery-history-save-failed` reports a failed shutdown save to [battery.sqlite](../storage.md#battery-history).
+- The same events and `shutdown-save-complete` include `battery_writes` for the current Nickel process. `attempts`, `failed` and `at_least_100_ms` count completed storage attempts, failures and attempts that took at least 100 ms. `last_us`, `max_us` and `total_us` measure elapsed microseconds on the worker, including opening, committing and closing the database. They include failures and exclude queue time and skipped jobs. Use `shutdown-save-complete` to see the final save. No timer or separate log entry runs for a write.
+  - Compare the same device with and without tracking under the same lighting and radio settings. Include idle Home, reading with pauses, explicit sleep and charging. Check suspend entry times and wake sources on MediaTek and i.MX. A simulated clock cannot establish actual power use or wake frequency.
+
+- Normal Kobo logs include Wi-Fi and sleep events even with detailed diagnostics off.
+  - `wifi-state` reports the initial radio state and changes to `wifi_enabled` or `wifi_connected`. A connection that predates the observer can be unknown (`null`) until Nickel signals a change. Signal strength updates only affect the indicator.
+  - `library-sync-deferred` means Kobalt Library declined a scheduled sync before Nickel requested Wi-Fi. Check that the normal Kobo reader never logs this event.
+  - `wifi-request` identifies requests from the Connections switch, KOSync and Nickel's silent connection routine. A request can fail. The silent routine has several callers, so its presence alone cannot identify a sync.
+  - On firmware 4, `bluetooth-power` records adapter power from startup across book changes. `power` is 0 for off, 1 for on and 2 for unknown. Unknown keeps Wi-Fi on when a book opens.
+  - `wifi-power-saver` records the decision at `sleep`. A true `turned_off` means Kobalt called Nickel. Check `wifi-state` for the actual result. Nickel can report the state change before the call returns. An interactive `wifi-off` wait has no allowance. In the regular firmware 4 reader, `nickel-connection` with `held` true identifies a skipped wake reconnect. Kobalt Library uses this event for its separate Library policy.
+  - On [supported firmware 4 builds](kobo.md#pewter-the-fake-nickel), `wifi-idle` reports the ages of Nickel's Wi-Fi and Bluetooth timestamps when a timer crosses its threshold or the reason for skipping a retry changes. `correction_eligible` means Kobalt can check Bluetooth power. A `wifi-retained` event with scope `idle-correction` explains why Kobalt skipped a retry. Nickel can still shut down Wi-Fi on its own. These events require Kobalt to own the correction.
+  - `sleep-radio-state` records Wi-Fi, Bluetooth, battery and Nickel sync at sleep and wake. The sleep sample follows the reader's sleep callback so `final_sync_pending` includes the upload it just started. Both samples use the current book's reader, including in Kobalt Library. Bluetooth is unknown without a confirmed reading from that reader's observer. The snapshots do not query the Bluetooth service or start a network connection.
+  - On firmware 4, `sleep-wifi-scheduled` marks a late Wi-Fi activation. Kobalt checks after 20 seconds. A `wifi-retained` event with scope `sleep` explains a skipped request. For `nickel-sync`, look for `sleep-wifi-check` after sync finishes. This marks the request for Nickel's permission. Wake, Wi-Fi shutdown, Bluetooth activation or Nickel's own check can cancel the retry. A following `wifi-state` with `wifi_enabled` false confirms radio shutdown. The reason `ota` indicates an update job in either the sleep or idle check.
+  - `sleep-summary` pairs a sleep start with the reader's return. Where clocks permit, `elapsed_ms` measures the interval on the boot clock and `suspended_ms` subtracts time on the monotonic clock. A USB return without a sleep start emits `reader-resumed` instead.
+  - `nickel_refusals` and `kobalt_refusals` count rejected standby checks. `observed_suspend_writes` counts intercepted `mem` writes in the native power state helper. When there are any, `failed_suspend_writes` counts errors and short writes. Zero observed writes can also mean the optional hook missed the write. Use the clocks to check whether the device suspended.
 
 - Standby events observe the native power manager.
   - `standby-request` and `standby-resumed` observe Nickel's power-manager signals, separately from the sleep-screen workflow's `sleep-start` and `sleep-end`.
@@ -170,6 +210,11 @@ Native position export and save events include a safe `error_code`; native saves
     - `input-acquired.power_write_attempt` identifies a write active at the mapping hook; zero means no observed write was active. It does not identify a physical sensor timestamp.
     - The Qt5 mitigation keeps the native wakeup-count handshake and navigation filter. Qt6 diagnostics do not install this mitigation.
 
+- The reading power prototype adds `reading-power` to the existing startup, standby preparation and return samples. Compare the attempt, phase, sample clocks and elapsed time. The worker can run after a transition.
+  - Online CPUs, CPU 0 policy and frequency requests, residency counters, CPU 0 idle counters and process I/O come from sysfs and procfs. Missing or truncated files leave fields absent. Frequency requests do not measure energy.
+  - `reading-tasks` records the task scan time. Its `task_ticks` field maps up to 64 thread IDs to cumulative user plus system ticks. Compare matching IDs within one process. Task names and paths stay out of the log.
+  - `wake-reconnect` records the verified firmware 4 caller decision. `wake-retries` reports blocked checks on recovery. `chapter-count-deferred` and `status-poll` identify footer and Book status work.
+
 - Device inventory survives event rotation.
   - At startup, `standby-input-device` records each input event device’s name, event/absolute capabilities, parent driver and wakeup setting when available. It excludes serial, `phys` and `uniq` fields.
   - `session-context.json` retains the driver inventory, hook capabilities and source commit/modified state across event rotation.
@@ -226,7 +271,7 @@ Include one deliberate sleep/wake check and a later quiet reading interval in th
 
 ## Native tile cover capture
 
-The integrated Kobo reader skips the cover lookup for a book already prepared in memory. For other books it can share an image that Nickel has already decoded for a visible tile. All capture and invalidation hooks must be available. The image can have any aspect ratio, up to 786,432 pixels. The book and image identities must match exactly one visible tile. With no match, a generated placeholder, missing hooks or an ambiguous match, Kobalt tries the book’s `N3_LIBRARY_GRID` file. It rejects files over 128 KiB and images wider or taller than 512 pixels before decoding. A missing, invalid or oversized thumbnail leaves the logo in place. The loading screen never requests `N3_FULL`.
+The integrated Kobo reader skips the loading cover in Hybrid and Fast. In Accurate it can share an image that Nickel has already decoded for a visible tile. All capture and invalidation hooks must be available. The image can have any aspect ratio, up to 786,432 pixels. The book and image identities must match exactly one visible tile. With no match, a generated placeholder, missing hooks or an ambiguous match, Kobalt tries the book’s `N3_LIBRARY_GRID` file. It rejects files over 128 KiB and images wider or taller than 512 pixels before decoding. A missing, invalid or oversized thumbnail leaves the logo in place. The loading screen never requests `N3_FULL`.
 
 `tile-cover-probe-ready` reports the available hooks. Compare the dimensions and process-local image keys in `tile-cover-probe-assigned` and `tile-cover-probe-snapshot` to check reuse. Neither event identifies the book. A snapshot does not measure a physical refresh.
 
@@ -234,12 +279,13 @@ The integrated Kobo reader skips the cover lookup for a book already prepared in
 
 - Hybrid reports when a whole-book layout is ready or refused.
   - `full-document-ready` reports that Hybrid has prepared the whole book, with its page count, cache status and number of pauses. It does not mean that the reader has adopted it.
+  - `opening-phases.document_cache_hit` and `full-document-ready.from_cache` describe the parsed document. In both events, `layout_reused` is true only when the opening used cached pages without formatting the text again. A change of typography can keep the parsed document and require new pages. A retained book or a resize does not count as a new disk layout hit. The opening resource counters call these fields `model_cache_hit` and `model_layout_reused`.
   - `full-document-refused` is a warning with the render ID when that document cannot restore the current position. The reader discards it, keeps chapter mode and continues the requested navigation. It does not retry the same build for the same appearance.
 
 Build `kobalt-desktop-tests` and run `ctest --preset mac -R '^desktop.engineMonitor'`. The focused checks cover event pairing, interruption labels, queue and paint timings, memory values, bounded history, pause/clear/close behavior, safe observer lifetime, timeline zoom, rendering slowdown, nested scopes and cancellation during the artificial wait. A Type Tester reading check verifies that real renderer and background events reach the window.
 
 Set `KOBALT_MONITOR_CAPTURE` to an absolute directory under the worktree's `build/screenshots/` when running `desktop.engineMonitorReading` to retain the desktop monitor and reader captures. This development window uses desktop geometry, separate from the reader's e-reader and phone captures. The checks do not establish timing equivalence with Kobo hardware.
 
-Run `desktop.fastConsecutiveChapterJumps` to check that chapter jumps cancel adjacent-page previews during the simulated slowdown. It uses Type Tester and keeps the Navigate panel open across repeated chapter jumps.
+Run `desktop.fastConsecutiveChapterJumps` to check that chapter jumps cancel adjacent-page previews during the simulated slowdown. A one-page chapter sits between two long chapters. Only one neighbor can be ready, so Navigate must load at least one preview separately. The test waits for that load to start and checks that the next jump cancels it and keeps Navigate open.
 
 `page-formatting-warning` records the displayed page index and canonical source `position` when its image contains unsupported writing-mode content. It replaces the opening-wide formatting warning and carries no book-text excerpt. The opening phase event no longer reports a layout scan or inspection-cache result.

@@ -1,9 +1,10 @@
 #include "annotation_export.h"
-#include "app/reader/views/annotation_exporter.h"
+#include "app/reader/annotations/annotation_exporter.h"
 #include "services.h"
 #include "update_url.h"
 #include "updates.h"
 #include "dictionaries/stardict.h"
+#include "keyboard.h"
 #include <QStandardPaths>
 #include "runtime.h"
 #include "light.h"
@@ -12,35 +13,12 @@
 #include <QGuiApplication>
 #include <QDesktopServices>
 #include <QKeyEvent>
-#include <QLineEdit>
-#include <QPointer>
 #include <QJniObject>
 #include <QJsonDocument>
+#include <QJsonObject>
 
 namespace kobalt::android {
 namespace {
-class Keyboard final : public KeyboardController
-{
-public:
-    explicit Keyboard(QWidget *editor) : editor(editor) { }
-
-    bool show() override
-    {
-        if (!editor)
-            return false;
-        editor->setFocus();
-        showKeyboard();
-        return true;
-    }
-
-    void hide() override { hideKeyboard(); }
-
-    void place() override { }
-
-private:
-    QPointer<QWidget> editor;
-};
-
 class Presentation final : public WindowPresentation
 {
 public:
@@ -113,13 +91,19 @@ ReaderHostServices readerHostServices()
     };
     result.display.fontFamilies = [] { return QStringList{}; };
     result.display.uiFont = [] { return ui::interfaceFont(); };
-    result.integrations.deferKosync = [](const QJsonObject &job) {
-        const auto text = QString::fromUtf8(QJsonDocument(job).toJson(QJsonDocument::Compact));
-        QJniObject::callStaticMethod<void>(
+    result.integrations.deferKosync = [](QJsonObject job) {
+        const auto json = [](const QJsonObject &object) {
+            return QJniObject::fromString(
+                    QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact)));
+        };
+        // Keep optional book details separate so a long title cannot displace progress.
+        const auto metadata = json(job.take("metadata").toObject());
+        const auto snapshot = json(job);
+        return QJniObject::callStaticMethod<jboolean>(
                 "org/kobalt/android/KosyncWork", "enqueue",
-                "(Landroid/content/Context;Ljava/lang/String;)V",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
                 QNativeInterface::QAndroidApplication::context().object(),
-                QJniObject::fromString(text).object<jstring>());
+                snapshot.object<jstring>(), metadata.object<jstring>());
     };
     result.lifecycle.suspended = [] {
         return QGuiApplication::applicationState() != Qt::ApplicationActive;
@@ -158,6 +142,14 @@ ReaderHostServices readerHostServices()
     }
     result.display.colorDisplay = [colorDisplay] { return colorDisplay; };
     result.display.colorSchemes = colorDisplay;
+    result.display.setReadingTimeout = [](int minutes) {
+        QNativeInterface::QAndroidApplication::context().callMethod<void>("setReadingTimeout",
+                                                                          jint(minutes));
+    };
+    result.lifecycle.readerVisible = [](bool visible, bool pageVisible) {
+        QNativeInterface::QAndroidApplication::context().callMethod<void>(
+                "setReadingPageVisible", jboolean(visible && pageVisible));
+    };
     if (boox) {
         result.display.screenRefreshSupported = refreshAvailable;
         result.display.strongPageTurnRefreshSupported = refreshAvailable;

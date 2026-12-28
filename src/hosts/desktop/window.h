@@ -1,5 +1,6 @@
 #pragma once
-#include "hosts/standalone/reader.h"
+#include "hosts/shared/reader_lifecycle_controller.h"
+#include "hosts/shared/start_screen.h"
 #include "library/library_store.h"
 #include <QMainWindow>
 #include <QTimer>
@@ -18,10 +19,9 @@ class QCheckBox;
 class QScrollArea;
 class QSlider;
 
-namespace kobalt::standalone {
+namespace kobalt::shell {
 class WidgetCanvas;
-class StartScreen;
-} // namespace kobalt::standalone
+} // namespace kobalt::shell
 
 namespace kobalt::desktop {
 class DeviceFrame;
@@ -35,12 +35,20 @@ public:
            std::function<QString()> clock = {},
            std::function<void(ReaderHostServices &)> configureServices = {});
     ~Window() override;
-    void openBook(const QString &path, const QString &position = {});
+    void openBook(const QString &path, const QString &position = {},
+                  const QString &fingerprint = {});
     // Saves the visible preview without Mac chrome. Device surroundings remain transparent.
     // Returns the new PNG path, or an empty string and an error. Existing files are never replaced.
     QString saveScreenshot(const QString &directory, QString *error = nullptr);
 
     ReaderWindow *readerWindow() const { return controller.window(); }
+
+    void discardPreparedFonts() { controller.discardPreparedFonts(); }
+
+    void setReadingClock(ReadingTimer::Clock clock)
+    {
+        controller.setReadingClock(std::move(clock));
+    }
 
     QWidget *libraryWidget();
 
@@ -62,6 +70,8 @@ protected:
     void dropEvent(QDropEvent *) override;
 
 private:
+    void openSelection(shell::StartScreen::Origin origin, const QString &path,
+                       const QString &position = {}, const QString &fingerprint = {});
     const std::function<QString()> clockSource;
     // A test's changes to the desktop services, applied last.
     const std::function<void(ReaderHostServices &)> configureServices;
@@ -69,7 +79,7 @@ private:
     ReaderHostServices hostServices();
     // This controller and canvas contain no Android API calls. Reuse their
     // publication lifetime and physical-pixel rendering on the desktop.
-    standalone::ReaderController controller;
+    ReaderLifecycleController controller;
     library::Store store;
     // The library entry of the book being read.
     QString openedKey;
@@ -79,8 +89,8 @@ private:
     QScrollArea *scroller;
     QStackedWidget *stack;
     DeviceFrame *deviceFrame;
-    standalone::StartScreen *start;
-    standalone::WidgetCanvas *canvas;
+    shell::StartScreen *start;
+    shell::WidgetCanvas *canvas;
     QComboBox *screenPicker, *resolutionPicker, *textSizePicker;
     QActionGroup *screenActions, *resolutionActions, *textSizeActions;
     QAction *rotateAction;

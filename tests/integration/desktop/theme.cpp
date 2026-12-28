@@ -1,3 +1,6 @@
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/options/described_option.h"
+#include "ui/controls/options/radio_list.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -211,9 +214,9 @@ void DesktopTests::androidColorSchemes()
     reader->close();
     QTRY_VERIFY(fixture.window.idle());
 
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     QVERIFY(start && start->libraryShown());
-    start->applyLibraryTheme(saved, engineFontInputs(*assets, {}, {}).sources, true);
+    start->applyLibraryTheme(saved, engineFontInputs(*assets, {}, {}), true);
     const auto paper = ui::themeColors(dark, QStringLiteral("sepia")).paper;
     QCOMPARE(start->library()->palette().color(QPalette::Window), paper);
     start->showOpening();
@@ -257,7 +260,7 @@ void DesktopTests::zenToolbarIconStyle()
         checkTile(fixture.widget(name));
     fixture.window.readerWindow()->close();
     QTRY_VERIFY(fixture.window.idle());
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     QVERIFY(start && start->libraryShown());
     for (const auto *name : { "librarySearch", "libraryMore", "libraryViewHome", "libraryViewList",
                               "libraryViewGrid" })

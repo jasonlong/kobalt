@@ -38,7 +38,8 @@ endfunction()
 
 # Finds the lines in SOURCES that match PATTERN, outside line comments. Each
 # hit in OUT is `path|function|line|capture`: the enclosing function, the line
-# number and the first group of PATTERN. A function definition starts in the
+# number and the first group of PATTERN. ALL_QUOTED records every matching
+# quoted name on a line without its quotes. A function definition starts in the
 # first column, as the checked-in .clang-format lays it out.
 function(kobalt_scan root sources pattern out)
     set(hits)
@@ -50,7 +51,7 @@ function(kobalt_scan root sources pattern out)
         # One list item per line. Backslashes, semicolons and square brackets
         # would escape, split or group CMake list items, so replace them first.
         string(REPLACE "\\" "<backslash>" text "${text}")
-        string(REPLACE ";" "<semicolon>" text "${text}")
+        string(REPLACE ";" "@semicolon@" text "${text}")
         string(REPLACE "[" "<bracket>" text "${text}")
         string(REPLACE "]" "<bracket>" text "${text}")
         string(REPLACE "\n" ";" lines "${text}")
@@ -58,7 +59,12 @@ function(kobalt_scan root sources pattern out)
         set(number 0)
         foreach(line IN LISTS lines)
             math(EXPR number "${number} + 1")
-            if(line MATCHES "^[A-Za-z_~]" AND line MATCHES "\\(" AND NOT line MATCHES "<semicolon>[ \t]*$"
+            # A quoted URL can also contain //. Only strip an unambiguous comment.
+            if(line MATCHES "^[^\"']*//")
+                string(FIND "${line}" "//" comment)
+                string(SUBSTRING "${line}" 0 ${comment} line)
+            endif()
+            if(line MATCHES "^[A-Za-z_~]" AND line MATCHES "\\(" AND NOT line MATCHES "@semicolon@[ \t]*$"
                AND NOT line MATCHES "^(namespace|using|typedef|template|class|struct|enum|extern)[ \t]")
                 string(REGEX MATCH "[A-Za-z_~][A-Za-z0-9_:~]*[ \t]*\\(" name "${line}")
                 string(REGEX REPLACE "[ \t]*\\($" "" function "${name}")
@@ -66,7 +72,15 @@ function(kobalt_scan root sources pattern out)
             if(line MATCHES "^[ \t]*(//|\\*|/\\*)" OR NOT line MATCHES "${pattern}")
                 continue()
             endif()
-            list(APPEND hits "${source}|${function}|${number}|${CMAKE_MATCH_1}")
+            if("ALL_QUOTED" IN_LIST ARGN)
+                string(REGEX MATCHALL "${pattern}" names "${line}")
+                foreach(name IN LISTS names)
+                    string(REPLACE "\"" "" name "${name}")
+                    list(APPEND hits "${source}|${function}|${number}|${name}")
+                endforeach()
+            else()
+                list(APPEND hits "${source}|${function}|${number}|${CMAKE_MATCH_1}")
+            endif()
         endforeach()
     endforeach()
     set(${out} "${hits}" PARENT_SCOPE)

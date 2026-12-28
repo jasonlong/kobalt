@@ -432,6 +432,38 @@ void inlineVerseBreaks()
     }
 }
 
+void longVerse()
+{
+    kobalt::readingPpi.store(96);
+    const auto read = [&](const QByteArray &style, int count) {
+        const auto body = "<section><blockquote>" + QByteArray("<p>Verse</p>").repeated(count - 1)
+                + "<p>Kingfisher</p></blockquote></section>";
+        kobalt::EngineDocument doc(kobalt::test::readerFonts());
+        open(doc, body, "blockquote{display:" + style + ";margin:0}p{line-height:40px}", {},
+             QSize(500, 800));
+        const int last = doc.pages() - 1;
+        require(last >= 0 && doc.go(last), "Cannot reach the last page of verse");
+        const auto hits = doc.searchPage("Kingfisher", last).hits;
+        require(hits.size() == 1, "The last verse is missing from the final page");
+        const auto rects = doc.rangeRects(hits.first().start, hits.first().end);
+        require(!rects.isEmpty() && !ink(doc.image(last).copy(rects.first())).isEmpty(),
+                "The last verse must remain visible on the final page");
+        return doc.pages();
+    };
+    // At 40px per line, these cross the signed and unsigned 16-bit limits.
+    for (int count : { 900, 1800 }) {
+        const int reference = read("block", count);
+        require(reference > 40 && read("inline-block", count) == reference,
+                "An inline block must keep the full height of a long poem");
+        if (count == 1800) {
+            for (const auto *align : { "top", "bottom" })
+                require(read(QByteArray("inline-block;vertical-align:") + align, count)
+                                == reference,
+                        "A vertical alignment must not truncate a long poem");
+        }
+    }
+}
+
 void tallTableBreaks()
 {
     kobalt::readingPpi.store(96);
@@ -455,6 +487,8 @@ void tallTableBreaks()
         { "wrapped-table", "<div>" + table + "</div>", "div{display:inline-block}" },
         { "two-columns", "<table><tr><td>" + lines + "</td><td>" + lines + "</td></tr></table>",
           "" },
+        { "offset-columns", "<table><tr><td>" + lines + "</td><td>" + lines + "</td></tr></table>",
+          "td{vertical-align:top;padding:0}td+td{padding-top:1px}" },
         { "short-cell", "<table><tr><td>" + lines + "</td><td>Header</td></tr></table>", "" },
         // Without page notes, links must not keep the row from breaking between lines.
         { "linked-columns",
@@ -479,6 +513,45 @@ void tallTableBreaks()
             }
         }
     }
+}
+
+// The taller cell sets the line positions. The other starts on its first or second line.
+void staggeredTableColumns(bool longerLeft)
+{
+    kobalt::readingPpi.store(96);
+    QByteArray body = "<table><tr>";
+    for (int column = 0; column < 2; ++column) {
+        body += "<td>";
+        const auto name = column == 0 ? "Left" : "Right";
+        const int lines = longerLeft && column == 0 ? 25 : 24;
+        for (int i = 0; i < lines; ++i)
+            body += QByteArray("<p>") + name + QByteArray::number(i) + " Egypq</p>";
+        body += "</td>";
+    }
+    body += "</tr></table>";
+    const QByteArray css = "table{width:100%;border-spacing:0}td{width:50%;vertical-align:top;"
+                           "padding:0}td+td{padding-top:.75em}";
+    const QJsonObject settings{ { "line_spacing", 150 }, { "line_spacing_version", 1 } };
+    kobalt::EngineDocument whole(kobalt::test::readerFonts()), paged(kobalt::test::readerFonts());
+    const auto aligned = longerLeft ? "td+td{padding-top:1.5em}" : "td{padding-top:.75em}";
+    open(whole, body, css + aligned, settings, { 500, 1800 });
+    open(paged, body, css, settings, { 500, 264 });
+    require(whole.pages() == 1 && paged.pages() > 2, "Expected a multi-page row");
+    QVector<QImage> pages;
+    for (int page = 0; page < paged.pages(); ++page) {
+        pages.append(paged.image(page));
+        const auto bounds = ink(pages.last());
+        require(!bounds.isEmpty() && bounds.top() > 0
+                        && bounds.bottom() < pages.last().height() - 1,
+                "A page cut through a letter in a staggered column");
+    }
+    require(paintedRows(paged) == paintedRows(whole), "Staggered table lost or repeated text");
+    paged.setChapterSlices(1);
+    QString error;
+    require(paged.showSpineItems(0, 0, &error), qPrintable(error));
+    require(paged.pages() == pages.size(), "Chapter layout moved a table break");
+    for (int page = 0; page < paged.pages(); ++page)
+        require(paged.image(page) == pages[page], "Chapter layout changed a table page");
 }
 
 void flexRows()
@@ -738,10 +811,20 @@ void bodyTextKeepsTheReadingSize()
         require(doc.image(0) == expected,
                 "Fixed px sizes did not follow the reading size in proportion");
     }
+    const QByteArray paragraphs = body.mid(body.indexOf("<p>"));
+    {
+        kobalt::EngineDocument plain(kobalt::test::readerFonts());
+        plain.setUserStyleSheet("p { font-size:1.5em !important; }");
+        open(plain, paragraphs, {}, on);
+        kobalt::EngineDocument marked(kobalt::test::readerFonts());
+        marked.setUserStyleSheet("p[data-kobalt-paragraph=\"1\"] { font-size:1.5em !important; }");
+        open(marked, paragraphs, {}, on);
+        require(marked.image(0) == plain.image(0),
+                "Body size ignored a user style that selects marked paragraphs");
+    }
     // Nested em sizes, such as 0.9em on the body and again on paragraphs,
     // must not round to a pixel at each level: at every reading size, the
     // body text matches a book whose body text is at 100%.
-    const QByteArray paragraphs = body.mid(body.indexOf("<p>"));
     for (int pixels = 20; pixels <= 60; pixels += 3) {
         auto sized = on;
         sized["font_pixels"] = pixels;
@@ -760,6 +843,43 @@ void bodyTextKeepsTheReadingSize()
             std::printf("rem sizes at %d px differ from the plain book\n", pixels);
         require(rem.image(0) == plain.image(0),
                 "rem sizes under a sized html element did not give the reading size");
+    }
+    // The first size leads by over a thousand characters before a second
+    // size appears. A late tie must still pick the smaller size.
+    {
+        const auto first = paragraphs + paragraphs;
+        const auto second = QByteArray(first).replace("<p>", "<p class='small'>");
+        const auto css = "p{font-size:1.25em}p.small{font-size:1em}";
+        kobalt::EngineDocument large(kobalt::test::readerFonts());
+        open(large, first, css, off);
+        kobalt::EngineDocument normal(kobalt::test::readerFonts());
+        open(normal, first, {}, off);
+        require(large.image(0) != normal.image(0), "Body size fixtures look the same");
+        kobalt::EngineDocument tied(kobalt::test::readerFonts());
+        open(tied, first + second, css, on);
+        require(tied.image(0) == large.image(0), "A late tie ignored the smaller body size");
+        kobalt::EngineDocument ahead(kobalt::test::readerFonts());
+        open(ahead, first + "<p>x</p>" + second, css, on);
+        require(ahead.image(0) == normal.image(0),
+                "A one-character majority did not scale the body");
+        kobalt::EngineDocument note(kobalt::test::readerFonts());
+        open(note, first + "<div class='koboSpan footnote'>" + second + "</div>", css, on);
+        require(note.image(0) == normal.image(0), "A KePub marker hid a footnote class");
+        for (const QByteArray classes :
+             { "body  EnDNoTe", "_idFootnote", "_idFootnotes", "été FOOTNOTE" }) {
+            kobalt::EngineDocument markedNote(kobalt::test::readerFonts());
+            open(markedNote, first + "<div class='" + classes + "'>" + second + "</div>", css, on);
+            require(markedNote.image(0) == normal.image(0), "Note text changed the body size");
+        }
+        for (const QByteArray classes : { "ordinary", "noteworthy", "footnoted" }) {
+            kobalt::EngineDocument prose(kobalt::test::readerFonts());
+            open(prose, first + "<div class='" + classes + "'>" + second + "</div>", css, on);
+            require(prose.image(0) == large.image(0), "A prose class excluded body text");
+        }
+        kobalt::EngineDocument semantic(kobalt::test::readerFonts());
+        open(semantic, first + "<div class='koboSpan' role='doc-footnote'>" + second + "</div>",
+             css, on);
+        require(semantic.image(0) == normal.image(0), "A KePub marker hid a footnote role");
     }
     // Too little paragraph text gives no body size, so nothing scales, fixed
     // sizes included.
@@ -897,6 +1017,24 @@ void tallLinesFitOnAPage()
             "A list marker left the baseline of a tall first line");
 }
 
+// Polish repeats a hyphen at a line break. A hyphen on a line by itself must
+// still advance to the next letter, even when it barely fits the first line.
+void hyphenAlone()
+{
+    kobalt::readingPpi.store(96);
+    const auto render = [](const QByteArray &lang, const QByteArray &text = "-WWW",
+                           const QByteArray &indent = "790px") {
+        kobalt::EngineDocument doc(kobalt::test::readerFonts());
+        open(doc, "<p lang='" + lang + "'>" + text + "</p>", "p{text-indent:" + indent + "}");
+        return doc.image(0);
+    };
+    const auto english = render("en");
+    require(ink(english).width() > 750, "The hyphen and the letters must be on separate lines");
+    require(render("pl") == english, "A lone hyphen must not repeat on the next line");
+    require(render("pl", "A-WWW", "755px") != render("en", "A-WWW", "755px"),
+            "Polish must still repeat the hyphen after a letter");
+}
+
 // In a box narrower than one letter, every letter gets a line of its own.
 // The space between two words must not get one too: a line of only a space
 // shows blank and has no position of its own.
@@ -978,11 +1116,15 @@ int main(int argc, char **argv)
     noBlankPagesFromWhitespace();
     tallLinesFitOnAPage();
     noLineOfOnlyASpace();
+    hyphenAlone();
     wrapperMargins();
     pageExcerptsKeepTheirLastLine();
     inlineBoxAcrossPages();
     inlineVerseBreaks();
+    longVerse();
     tallTableBreaks();
+    staggeredTableColumns(false);
+    staggeredTableColumns(true);
     flexRows();
     const QByteArray svg =
             "<svg xmlns='http://www.w3.org/2000/svg' width='100%' height='100%' viewBox='0 0 200 100' preserveAspectRatio='xMidYMid meet'><rect width='200' height='100' fill='red'/></svg>";

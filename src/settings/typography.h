@@ -1,5 +1,6 @@
 #pragma once
 #include "model/appearance.h"
+#include <QStringList>
 
 namespace kobalt::appearance {
 inline constexpr std::array<const char *, 3> beautifierKeys{ "beautifier_initials",
@@ -40,6 +41,41 @@ inline QString verticalSpacingMode(const QJsonValue &value)
 inline QString verticalSpacingScope(const QJsonValue &value)
 {
     return value.toString() == "protection" ? QStringLiteral("protection") : QStringLiteral("all");
+}
+
+// Rules below the lines of text: "off", "solid" or "dotted".
+inline QString ruledLines(const QJsonValue &value)
+{
+    const auto style = value.toString();
+    return style == "solid" || style == "dotted" ? style : QStringLiteral("off");
+}
+
+// From light to dark, in the order of render::RuledLines::Shade.
+inline QStringList ruledLinesShades()
+{
+    return { "lightest", "light", "medium", "dark", "black" };
+}
+
+inline QString ruledLinesShade(const QJsonValue &value)
+{
+    const auto shade = value.toString();
+    return ruledLinesShades().contains(shade) ? shade : QStringLiteral("medium");
+}
+
+// The words of each line, the column between the margins, or the whole page.
+inline QString ruledLinesWidth(const QJsonValue &value)
+{
+    const auto width = value.toString();
+    return width == "text" || width == "page" ? width : QStringLiteral("column");
+}
+
+inline constexpr int maximumRuledLinesOffset = 3;
+
+// How far ruled lines move away from the text, in points.
+inline int ruledLinesOffset(const QJsonValue &value)
+{
+    const int points = value.toInt();
+    return points >= 0 && points <= maximumRuledLinesOffset ? points : 0;
 }
 
 inline constexpr int minimumWordSpacing = 80;

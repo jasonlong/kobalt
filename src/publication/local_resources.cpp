@@ -8,6 +8,7 @@
 
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QXmlStreamReader>
 
 namespace kobalt {
@@ -35,12 +36,13 @@ public:
     }
 
     bool read(const QString &name, const ResourceCache::Sink &sink, QString *error,
-              QSize *dimensions = nullptr, ResourceCache::MemberCrc *member = nullptr)
+              QSize *dimensions = nullptr, ResourceCache::MemberCrc *member = nullptr,
+              const ResourceCache::Transfer *request = nullptr)
     {
         QElapsedTimer timer;
         timer.start();
         ++requests;
-        const bool ok = transfer(name, sink, error, dimensions, member);
+        const bool ok = transfer(name, sink, error, dimensions, member, request);
         readNs += timer.nsecsElapsed();
         if (!ok) {
             ++failures;
@@ -50,7 +52,8 @@ public:
 
 private:
     bool transfer(const QString &name, const ResourceCache::Sink &sink, QString *error,
-                  QSize *dimensions, ResourceCache::MemberCrc *member)
+                  QSize *dimensions, ResourceCache::MemberCrc *member,
+                  const ResourceCache::Transfer *request)
     {
         auto fail = [&](const char *reason) {
             if (error && error->isEmpty()) {
@@ -70,7 +73,23 @@ private:
             return !cancelled() && sink(placeholder.constData(), placeholder.size());
         }
         ZipResource stream;
-        if (!stream.open(path, name, index, ResourceCache::budgetBytes)) {
+        if (request && request->batch) {
+            auto &file = request->batch->archive;
+            const bool reused = file.isOpen();
+            if (!reused) {
+                file.setFileName(path);
+                if (!file.open(QIODevice::ReadOnly)) {
+                    reportDescriptorExhaustion("book-open");
+                    return fail("error.could_not_load_a_book_resource");
+                }
+            }
+            // ZipResource still checks the inspected file identity and
+            // validates each member's local header, size and CRC.
+            if (file.fileName() != path
+                || !stream.open(file, name, index, ResourceCache::budgetBytes)
+                || (reused && !index.matchesPath(path)))
+                return fail("error.could_not_load_a_book_resource");
+        } else if (!stream.open(path, name, index, ResourceCache::budgetBytes)) {
             return fail("error.could_not_load_a_book_resource");
         }
         if (stream.size() != sizes.value(name)) {
@@ -123,7 +142,10 @@ private:
             if (cancelled()) {
                 return fail("error.reading_session_closed");
             }
-            if (deadline.elapsed() >= 5000) {
+            if (request && request->current && !request->current())
+                return false;
+            if (deadline.elapsed()
+                >= (request ? request->timeoutMs : ResourceCache::initialTimeoutMs)) {
                 return fail("error.native_publication_transfer_timed_out");
             }
             const auto bytes = stream.next();
@@ -178,20 +200,39 @@ private:
 };
 } // namespace
 
-ResourceFactory localResourceFactory(QString path, std::shared_ptr<SourceLease> lease)
+bool BookInspection::inspect(QFile &file, QString *error)
 {
-    return [path = std::move(path),
+    const QFileInfo info(file);
+    path = file.fileName();
+    modified = info.lastModified();
+    size = info.size();
+    return publication.inspect(file, error, &result, &index);
+}
+
+bool BookInspection::matches(QFile &file) const
+{
+    const QFileInfo current(file);
+    return path == file.fileName() && size == current.size() && modified == current.lastModified()
+            && (index.empty() || index.matches(file));
+}
+
+ResourceFactory localResourceFactory(QString path, std::shared_ptr<SourceLease> lease,
+                                     ZipResourceIndex index)
+{
+    return [path = std::move(path), index = std::move(index),
             lease = std::move(lease)](const QMap<QString, qint64> &sizes, const QString &systemFont,
                                       std::shared_ptr<std::atomic_bool> contentRejected) {
         auto access = std::make_shared<LocalResources>();
         access->path = path;
+        access->index = index;
         access->systemFont = systemFont;
         access->sizes = sizes;
         access->lease = lease;
         access->contentRejected = std::move(contentRejected);
         auto load = [access](const QString &name, const ResourceCache::Sink &sink, QString *error,
-                             ResourceCache::MemberCrc *member) {
-            return access->read(name, sink, error, nullptr, member);
+                             ResourceCache::MemberCrc *member,
+                             const ResourceCache::Transfer &request) {
+            return access->read(name, sink, error, nullptr, member, &request);
         };
         auto probe = [access](const QString &name) {
             if (!imageFileName(name) || name.endsWith(".svg", Qt::CaseInsensitive)
@@ -220,7 +261,10 @@ namespace {
 class LocalPublication final : public PublicationEndpoint
 {
 public:
-    explicit LocalPublication(QString path) : path_(std::move(path)) { }
+    explicit LocalPublication(const BookInspection &inspection)
+        : path_(inspection.path), index_(inspection.index)
+    {
+    }
 
     int port() const override { return 0; }
 
@@ -228,25 +272,34 @@ public:
 
     ResourceFactory resources(std::shared_ptr<SourceLease> lease) const override
     {
-        return localResourceFactory(path_, std::move(lease));
+        return localResourceFactory(path_, std::move(lease), index_);
     }
 
 private:
     QString path_;
+    ZipResourceIndex index_;
 };
 } // namespace
 
-std::unique_ptr<PublicationEndpoint> openLocalPublication(const QString &path, QString *error)
+std::unique_ptr<PublicationEndpoint> openLocalPublication(const QString &path, QString *error,
+                                                          BookInspection *inspection)
 {
     QFile file(path);
-    Publication publication;
     if (!file.open(QIODevice::ReadOnly)) {
         reportDescriptorExhaustion("book-open");
         return {};
     }
-    if (!publication.inspect(file, error))
+    BookInspection local;
+    auto &checked = inspection ? *inspection : local;
+    if (checked.index.empty()) {
+        if (!checked.inspect(file, error))
+            return {};
+    } else if (!checked.matches(file)) {
+        if (error)
+            *error = strings::get("error.cannot_read_the_publication");
         return {};
-    return std::make_unique<LocalPublication>(path);
+    }
+    return std::make_unique<LocalPublication>(checked);
 }
 } // namespace native
 } // namespace kobalt

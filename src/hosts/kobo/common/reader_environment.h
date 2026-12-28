@@ -2,7 +2,11 @@
 #include "app/reader_interface.h"
 #ifdef KOBALT_PACKAGE_READER
 #  include "hosts/kobo/update/transaction.h"
+#  include "build_info.h"
+#  include "installation.h"
+#  include "native_fallback.h"
 #  include "native_lifecycle.h"
+#  include "update_wifi.h"
 #  include <QRunnable>
 #  include <QThreadPool>
 #endif
@@ -11,9 +15,14 @@
 #include "assets/system_fonts.h"
 #include "diagnostics.h"
 #include "last_boot.h"
+#include "settings/preferences.h"
+#include "publication/native_resources.h"
+#include "storage/preview_store.h"
+#include "storage/profile_database.h"
 #include "storage/reader_storage.h"
 #include "storage/record_writer.h"
 #include "support/diagnostics.h"
+#include "support/strings.h"
 #include "support/main_thread.h"
 #include "engine/engine_worker.h"
 #include "support/qt_compat.h"
@@ -24,6 +33,7 @@
 #include <QCoreApplication>
 #include <QPointer>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -51,8 +61,51 @@ inline constexpr auto sessionReport = "/instance/artifacts/kobalt-session.json";
 struct ReaderEnvironment
 {
 #ifdef KOBALT_PACKAGE_READER
-    QString workerTrial = QString::fromLatin1(qgetenv("KOBALT_TRIAL_TOKEN"));
-    QString presentationTrial = workerTrial;
+    // The bootstrap protocol also has to work with previously installed versions.
+    const QString activationToken = QString::fromLatin1(qgetenv("KOBALT_TRIAL_TOKEN"));
+    const Installation installation{ QStringLiteral(KOBALT_CONFIG_DIR "/releases/current"),
+                                     QStringLiteral(KOBALT_VERSION),
+                                     QString::fromLatin1(kobaltCommit) };
+    Validation validation = Validation::CheckingAssets;
+    QJsonObject sampleSettings;
+    std::shared_ptr<AssetBundle> validationAssets;
+    // The coordinator shows or closes the validation window.
+    std::function<void()> validationChanged;
+
+    // The window can show before the asset check ends. A new package has no
+    // record of an earlier check, so that check reads every file and can take
+    // many seconds. The window uses fonts that were checked on their own.
+    bool loadValidationFonts()
+    {
+        return validationAssets && ui::initializeOpeningFonts(*validationAssets);
+    }
+
+    // The worker makes `assets` available before it reads the interface fonts,
+    // and they arrive here later still. Until then, a font that does not load
+    // says nothing about the installation.
+    bool canValidateInstallation() const
+    {
+        return validation == Validation::Pending && assetsAvailable() && !preparingOpeningFonts;
+    }
+
+    void installationFailed(const QString &message)
+    {
+        if (validation == Validation::Failed)
+            return;
+        validation = Validation::Failed;
+        sampleSettings = {};
+        if (validationChanged)
+            validationChanged();
+        const bool revert = !activationToken.isEmpty();
+        auto *alert = new NativeErrorAlert(qApp);
+        alert->request(message + QStringLiteral("\n\n")
+                               + strings::get(revert ? "native_ui.validation_restore"
+                                                     : "native_ui.validation_reinstall"),
+                       [revert] {
+                           if (revert && !NativeLifecycle::stockStorageBlocked())
+                               NativeLifecycle::restartForPackageUpdate();
+                       });
+    }
 
     const ReaderInterface *interface() const { return &readerInterface(); }
     explicit ReaderEnvironment(const QString &assetRoot = QStringLiteral(
@@ -92,7 +145,7 @@ struct ReaderEnvironment
     void recordSuccessfulLaunch(quint64 (*storageGeneration)())
     {
 #ifdef KOBALT_PACKAGE_READER
-        if (!presentationTrial.isEmpty())
+        if (validation != Validation::Ready)
             return;
 #endif
         const auto release = QStringLiteral(KOBALT_VERSION);
@@ -121,6 +174,49 @@ struct ReaderEnvironment
 
     AssetBundle assets;
     std::function<void()> assetsChanged;
+    std::function<void(bool)> setSystemGrayscale;
+    bool grayscaleConfirmed = false;
+
+    // Both entry points call this only after the profile writer accepts the edit.
+    void applySavedGrayscale(bool on)
+    {
+        if (on)
+            grayscaleConfirmed = true;
+        setSystemGrayscale(on);
+    }
+
+    // Manage Kobalt edits the same field as the reader. Merge on the profile
+    // writer so changes to other preferences survive. USB can revoke access
+    // before the job runs or before its result reaches the display.
+    void saveSystemGrayscale(bool on, std::function<void(bool)> done)
+    {
+        const auto current = [permit = requestedStorage, storage = stockStorage] {
+            return permit && (!storage || storage() == permit);
+        };
+        if (!setSystemGrayscale || !assetsAvailable() || !current()) {
+            done(false);
+            return;
+        }
+        grayscaleWriter.post(
+                [path = paths.preferences(), current, on] {
+                    std::lock_guard<std::mutex> lock(stockStorageWork());
+                    auto edit = qt::object({ { appearance::systemGrayscaleKey, on } });
+                    if (on)
+                        edit[appearance::systemGrayscaleConfirmedKey] = true;
+                    return current() && storage::updatePreferences(path, {}, edit);
+                },
+                [this, current, on, done](bool saved) {
+                    qt::invoke(
+                            qApp,
+                            [this, current, on, done, saved] {
+                                const bool accepted = saved && current();
+                                if (accepted)
+                                    applySavedGrayscale(on);
+                                done(accepted);
+                            },
+                            Qt::QueuedConnection);
+                });
+    }
 
     bool verificationForStorage(quint64 permit) const
     {
@@ -132,26 +228,63 @@ struct ReaderEnvironment
         return (!stockStorage || verificationForStorage(stockStorage())) && assets.available();
     }
 
+    // Yield to boot or update work, but never hold up a later font read or
+    // profile write. USB export and update backups need closed handles.
+    static bool tryBatteryStorageWork(const std::function<bool()> &operation)
+    {
+        std::unique_lock<std::mutex> stock(stockStorageWork(), std::try_to_lock);
+        if (!stock.owns_lock())
+            return false;
+        std::unique_lock<std::mutex> battery(batteryStorageWork(), std::try_to_lock);
+        stock.unlock();
+        return battery.owns_lock() && operation();
+    }
+
+    // Called after the engine has released its book and native publication.
+    static void releaseReaderStorage(std::function<void()> finished)
+    {
+        // A cancelled preload or moved-book lookup can post an inspected EPUB
+        // while the profile drains. Queue the handoff after those results so
+        // their file descriptors close before Nickel exports the volume.
+        storage::closeProfile();
+        releaseResourceConnections(std::move(finished));
+    }
+
     // Called after the stock workflow revokes storage. Workers check availability
-    // under the same lock before touching files.
+    // under their respective locks before touching files.
     static void afterStockStorageWork(std::function<void()> finished)
     {
-        std::unique_lock<std::mutex> lock(stockStorageWork(), std::try_to_lock);
-        if (lock.owns_lock()) {
-            lock.unlock();
+        std::unique_lock<std::mutex> stock(stockStorageWork(), std::defer_lock);
+        std::unique_lock<std::mutex> battery(batteryStorageWork(), std::defer_lock);
+        if (!storage::previewWorkPending() && std::try_lock(stock, battery) == -1) {
+            battery.unlock();
+            stock.unlock();
             finished();
             return;
         }
-        qt::invoke(engineWorker(), [finished] {
-            finishStockStorageWork();
-            qt::invoke(qApp, finished, Qt::QueuedConnection);
-        }, Qt::QueuedConnection);
+        qt::invoke(
+                engineWorker(),
+                [finished] {
+                    finishStockStorageWork();
+                    qt::invoke(qApp, finished, Qt::QueuedConnection);
+                },
+                Qt::QueuedConnection);
+    }
+
+    // A battery job releases the stock lock once admitted. Drain that job
+    // before copying userdata, then keep the stock lock to exclude new jobs.
+    static std::unique_lock<std::mutex> lockForProfileCopy()
+    {
+        mainthread::blocking("stock storage work");
+        std::unique_lock<std::mutex> stock(stockStorageWork());
+        std::lock_guard<std::mutex> battery(batteryStorageWork());
+        return stock;
     }
 
     static void finishStockStorageWork()
     {
-        mainthread::blocking("stock storage work");
-        std::lock_guard<std::mutex> finished(stockStorageWork());
+        lockForProfileCopy();
+        storage::finishPreviewWork();
     }
 
     // USB calls this only after draining the engine and releasing storage.
@@ -163,6 +296,9 @@ struct ReaderEnvironment
         preparingOpeningFonts = false;
         cancelOpeningFontWait();
         finishHomeFontWait(false);
+#ifdef KOBALT_PACKAGE_READER
+        validationAssets.reset();
+#endif
         assets.invalidate();
         ui::setPreparedOpeningFonts(assets, {});
         if (assetsChanged)
@@ -221,17 +357,31 @@ struct ReaderEnvironment
                         return;
                     DiagnosticOperation operation("asset-verification");
 #ifdef KOBALT_PACKAGE_READER
-                    const bool valid = current() && assets.verify(current);
-                    const bool restartRequired = !valid && current() && !workerTrial.isEmpty();
-#else
-                    const bool valid = current() && assets.verify(current);
+                    const bool validated = current() && installation.validated(activationToken);
+                    if (!validated && current())
+                        announceInstallation(generation);
 #endif
+                    const bool valid = current() && assets.verify(current);
                     auto fonts = valid ? ui::readOpeningFonts(assets, current) : ui::OpeningFonts{};
+                    // Home can be the first screen after boot or USB. Read the
+                    // preference under the same storage permit as the assets.
+                    bool needSettings = bool(setSystemGrayscale);
+#ifdef KOBALT_PACKAGE_READER
+                    needSettings |= !validated;
+#endif
+                    const auto preferences = valid && needSettings && current()
+                            ? storage::readPreferencesOnly(paths.preferences()).object
+                            : QJsonObject{};
+                    const bool grayscale =
+                            preferences.value(appearance::systemGrayscaleKey).toBool();
+                    const bool confirmed =
+                            preferences.value(appearance::systemGrayscaleConfirmedKey).toBool();
                     qt::invoke(
                             qApp,
-                            [this, guard, generation, reason, valid, fonts, finished,
+                            [this, guard, generation, reason, valid, fonts, finished, grayscale,
+                             confirmed,
 #ifdef KOBALT_PACKAGE_READER
-                             restartRequired,
+                             validated, preferences,
 #endif
                              storageGeneration, permit] {
                                 if (generation != assetGeneration.load())
@@ -253,9 +403,23 @@ struct ReaderEnvironment
                                     return;
                                 }
 #ifdef KOBALT_PACKAGE_READER
-                                if (restartRequired)
-                                    NativeLifecycle::restartForPackageUpdate();
+                                if (validation == Validation::CheckingAssets) {
+                                    validation =
+                                            validated ? Validation::Ready : Validation::Pending;
+                                }
+                                if (validation == Validation::Pending) {
+                                    if (valid)
+                                        sampleSettings = preferences;
+                                    else
+                                        installationFailed(
+                                                strings::get("native_ui.missing_assets_message")
+                                                        .arg(installation.version));
+                                }
 #endif
+                                if (guard && setSystemGrayscale) {
+                                    grayscaleConfirmed = confirmed;
+                                    setSystemGrayscale(grayscale);
+                                }
                                 ui::setPreparedOpeningFonts(assets, fonts);
                                 preparingOpeningFonts = false;
                                 finishHomeFontWait(bool(fonts));
@@ -281,6 +445,41 @@ struct ReaderEnvironment
     }
 
 #ifdef KOBALT_PACKAGE_READER
+    // Runs on the worker, before the asset check. Taps on books wait from here
+    // on, so Nickel cannot open one behind the validation window.
+    void announceInstallation(quint64 generation)
+    {
+        const auto current = [this, generation] {
+            return generation == assetGeneration.load()
+                    && (validation == Validation::CheckingAssets
+                        || validation == Validation::Pending);
+        };
+        qt::invoke(
+                qApp,
+                [this, current] {
+                    if (current())
+                        validation = Validation::Pending;
+                },
+                Qt::QueuedConnection);
+        // The running check holds the lock of `assets` until it ends, so the
+        // window must not read its fonts through that bundle.
+        const auto early = std::make_shared<AssetBundle>(assets.root(), installation.version);
+        const auto fonts = ui::readSplashFonts(*early);
+        if (!fonts)
+            return;
+        qt::invoke(
+                qApp,
+                [this, current, early, fonts] {
+                    if (!current())
+                        return;
+                    ui::setPreparedOpeningFonts(*early, fonts);
+                    validationAssets = early;
+                    if (validationChanged)
+                        validationChanged();
+                },
+                Qt::QueuedConnection);
+    }
+
     void updatePackage(QObject *context, update::Operation op, const QString &receipt,
                        std::function<void(update::Result)> done,
                        std::function<void(update::Phase, int)> showProgress = {},
@@ -288,6 +487,7 @@ struct ReaderEnvironment
     {
         struct Job final : QRunnable
         {
+            UpdateWifiUse wifi;
             std::function<void()> work;
 
             void run() override { work(); }
@@ -301,7 +501,10 @@ struct ReaderEnvironment
             update::Result result;
             {
                 mainthread::blocking("Kobo update transaction");
-                std::lock_guard<std::mutex> lock(stockStorageWork());
+                const auto lock =
+                        op == update::Operation::Update || op == update::Operation::Prepare
+                        ? lockForProfileCopy()
+                        : std::unique_lock<std::mutex>(stockStorageWork());
                 const auto available = [storage, permit] {
                     return permit && (!storage || storage() == permit);
                 };
@@ -341,36 +544,34 @@ struct ReaderEnvironment
         QThreadPool::globalInstance()->start(job);
     }
 
-    void acceptTrial(QObject *context, std::function<void(bool)> done)
+    // Commit the installation only after a rendered sample. USB drains this
+    // worker and revokes its permit before the computer gets the filesystem.
+    void acceptInstallation(QObject *context, std::function<void(bool, bool, QString)> done)
     {
-        if (presentationTrial.isEmpty()) {
-            done(true);
-            return;
-        }
         const QPointer<QObject> guard(context);
-        const auto token = presentationTrial;
         const auto permit = requestedStorage;
         const auto storage = stockStorage;
         qt::invoke(
                 engineWorker(),
-                [this, guard, token, permit, storage, done] {
+                [this, guard, permit, storage, done] {
                     std::lock_guard<std::mutex> lock(stockStorageWork());
-                    bool accepted = false;
-                    if (token == workerTrial && permit && (!storage || storage() == permit)) {
-                        mainthread::blocking("accept Kobo package trial");
+                    const auto available = [storage, permit] {
+                        return permit && (!storage || storage() == permit);
+                    };
+                    QString ticket;
+                    bool accepted = available() && installation.record();
+                    if (accepted && !activationToken.isEmpty()) {
                         const auto result = update::transact(QStringLiteral(KOBALT_CONFIG_DIR),
-                                                             update::Operation::Accept, token);
+                                                             update::Operation::Accept,
+                                                             activationToken, available);
                         accepted = result.state == update::State::Done;
-                        if (accepted)
-                            workerTrial.clear();
+                        ticket = result.returnTicket;
                     }
                     qt::invoke(
                             qApp,
-                            [this, guard, token, accepted, done] {
-                                if (accepted && token == presentationTrial)
-                                    presentationTrial.clear();
+                            [guard, accepted, available, done, ticket] {
                                 if (guard)
-                                    done(accepted);
+                                    done(accepted, available(), ticket);
                             },
                             Qt::QueuedConnection);
                 },
@@ -438,8 +639,15 @@ struct ReaderEnvironment
         return placeholder;
     }
 
-private:
+    // Work on the storage that USB has to wait for.
     static std::mutex &stockStorageWork()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+private:
+    static std::mutex &batteryStorageWork()
     {
         static std::mutex mutex;
         return mutex;
@@ -516,6 +724,7 @@ private:
     }
 
     mutable storage::RecordWriter sessionReports;
+    storage::RecordWriter grayscaleWriter{ storage::RecordWriter::Delivery::All };
     // Accessed on the writer thread while the stock storage lock is held.
     QString lastRecordedRelease;
     storage::RecordWriter lastBoot;

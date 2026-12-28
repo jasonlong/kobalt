@@ -1,11 +1,11 @@
 # Reading interface
 
-The reader's return control combines the arrow and optically centered title in one button.
+The reader centers the arrow in the return button. It aligns the caption using 75% of the font’s cap height and 25% of its x-height. Back and Library share the same baseline.
 
 - The arrow and title share a pressed state, with a 6-point gap between the visible arrow and text and a divider after the label.
-  - The arrow and label have small optical vertical offsets. Standalone builds show Library and return to Kobalt's library. Kobo shows Exit Kobalt and returns to the stock library. Closing the book remains separate from exiting a standalone app.
+  - On Kobo, Tolino and PocketBook, the top left button follows Show Kobalt Library, including for a book opened directly from the device. When enabled, Library closes the book and opens the shelf. When disabled, Back closes the book on Kobo and Tolino. On PocketBook, Back saves the page and backgrounds the live reader.
 
-- In the light theme, list rows draw their secondary lines in black, as their titles: the words and definitions in My Words, chapter page numbers, bookmark excerpts, sizes, licences and folder paths. A lighter grey is dithered on e-ink. The dark theme keeps a softer secondary ink.
+- List rows use a slightly lighter shade for subtitles in the light theme. The dark theme uses its secondary text color. Selected rows keep the same contrast for the title and subtitle.
 
 ## Reading menu and Navigate
 
@@ -13,7 +13,7 @@ The reader's return control combines the arrow and optically centered title in o
 - Navigate shows the current page and its neighbors above the book-position bar. Tapping outside the thumbnails keeps them visible. In Minimal and Standard, tapping Navigate again closes the Navigate view and leaves the reading menu open. Tapping the middle thumbnail opens that page and closes the controls. Selecting another tab leaves Navigate.
 - Controls > Reading menu > Default menu style lists Minimal (default), Standard, Navigate Mode and Stats Mode, in that order.
   - Minimal keeps the toolbar, tabs and available reading actions. Standard adds the book progress panel.
-  - Navigate Mode and Stats Mode hide their matching tab and show that view whenever the reading menu opens, including after closing Settings. Selecting another tab temporarily replaces the default view. When a return position is available, Stats shows Return to page and its dismiss button above the tabs in portrait. In landscape the buttons sit beside the tabs. The return arrow shows the page or screen number and the chapter title.
+  - Navigate Mode and Stats Mode hide their matching tab and show that view whenever the reading menu opens, including after closing Settings. Selecting another tab temporarily replaces the default view. When a return position on another page is available, Stats shows Return to page and its dismiss button above the tabs in portrait. In landscape the buttons sit beside the tabs. The return arrow shows the page or screen number and the chapter title.
   - Explicit thumbnail or pinned-Stats choices from older profiles carry over to this setting.
 - The Standard reading menu shows the current book page, chapter and progress above the tabs. Available reading actions are centered together above the full-width progress track. Chapter breaks mark the track when the book has been paginated. A heavy rule separates the panel from the reading area. Opening another panel hides book progress. To turn it off, check Reading menu progress under Settings > System > Hidden features.
 - Dots mark chapter starts. Minus and plus sit beside the whole-book map and zoom the detailed scrubber out and in around the current or previewed page.
@@ -27,29 +27,30 @@ The reader's return control combines the arrow and optically centered title in o
 - Drag the window to move the range through the book, or tap elsewhere on the overview to center it there. Moving the range updates the preview without changing the reading position. Manual zoom remains while the reader is open. Pagination or chapter-position changes restore the initial zoom.
 
 - Previous and Next sit beside the detailed scrubber, below the map and its zoom controls.
-  - Double chevrons preview the previous or next chapter by default. Settings > Controls > Navigate panel > Button action switches between Page jumps and Chapter jumps. Page jumps use single chevrons. Navigate always shows page thumbnails and its navigation controls.
+  - Double chevrons preview the previous or next chapter.
   - Navigate Mode opens Navigate with the reading menu. In Minimal and Standard, select the Navigate tab to open it. These settings are saved for all books.
 
 - The page number, total page count and chapter title appear in a paper-colored strip at the top of the navigation panel, in smaller uppercase monospace.
-  - With publisher page numbers enabled, the strip shows the publisher’s label without a layout total. Layout positions use “Screen”, and the chapter countdown uses “screens remaining”.
+  - When publisher page numbers are enabled and the book has a page list, the strip shows the publisher’s label without a layout total. Layout positions use “Screen”, and the chapter countdown uses “screens remaining”.
   - The disclosure cell uses the same background. Only the panel’s top edge has a heavy rule; thin rules separate the caption, map, detailed scrubber and tabs. During a preview they describe the selected page.
   - Highlight links and Return to page use buttons centered above that strip. Each button fits its icon and label in a compact row.
-  - On phones, a label that runs out of room uses Highlight or Page with the destination number. Layout positions use Screen when publisher page numbers are enabled.
+  - On phones, a label that runs out of room uses Highlight or Page with the destination number. Layout positions follow the same rule as the strip.
   - The Return button adds a plain X with a taller touch target and a hairline separator to discard the return destination. Labels use optical alignment with their icons. Hairlines also separate the map’s zoom buttons from its track.
-  - Both buttons have complete borders and a small gap below them, with or without the scrubber. Moving one page in the timeline reuses the overlapping thumbnails and loads only the newly exposed page. The thumbnails update together after that load.
+  - Both buttons have complete borders and a small gap below them, with or without the scrubber. Moving one page in the timeline reuses the overlapping thumbnails and loads only the newly exposed page. For a side tap, swipe or button jump, the thumbnails, caption and scrubber move together when the new pages are ready. Dragging the scrubber gives immediate position feedback.
   - The timeline uses an opaque paper background, white in light mode and black in dark mode, so book text does not show behind the cards. Bookmarked pages show the same ribbon shape as the reading page, including in the side thumbnails.
 
 - Dragging the main scrubber right moves forward through its visible page range.
   - The preview uses up to 90% of the available height and keeps the page proportions. Thumbnails include saved highlights with the same colors and overlap order as the reading page. The preview renders the selected page over an opaque paper background.
-  - Smaller preceding and following pages enter from the left and right screen edges, with a gap beside the middle preview. Tap a side thumbnail to bring that page into the middle.
-  - Swipe left or right across the previews to preview the next or previous page. A swipe changes only the preview, not the reading position. At the start or end of the book, the missing neighbor stays hidden.
+  - The preceding and following pages appear at the same scale as the middle page. All three pages use full contrast. A single chevron in a rounded tab at each screen edge marks the available page turns. Tap the tab or anywhere on that side page to bring it into the middle. Pressing the tab does not trigger a separate refresh.
+  - Swipe left across the previews for the next page or right for the previous page. With the full scrubber, a swipe changes only the preview. At the start or end of the book, the missing neighbor stays hidden.
   - Tap the middle preview to go there. Tapping outside the navigation controls keeps Navigate open. Selecting a preview requests a full screen refresh when the destination page is ready to clear the preview frame. Selecting the middle preview closes the reading controls.
   - Reopen the controls to use Return to page and go back to the exact page you left. Scrubbing does not save a new position until you select the preview. Selecting another bottom tab hides the navigation panel and cancels the preview.
   - Sleeping or closing the reader also cancels the preview.
 
 - With the Hybrid rendering engine, until it has the whole book, Navigate replaces the scrubber and book map with a read-only book-progress indicator.
-  - The arrow buttons jump directly to the previous or next chapter. The side page previews and page buttons turn one page using the normal reading path, including across chapter boundaries. Side-page and chapter jumps keep Navigate open and refresh the previews.
-  - Chapter dots remain on the rail, with a thin vertical rectangle showing the current position. Dragging the indicator or preview does not seek. Previous and next previews are rendered without moving the reading position.
+  - When pagination finishes, Navigate switches to the whole-book scrubber without a page turn. You can preview other chapters immediately. Your reading position changes only when you confirm a preview.
+  - The arrow buttons jump directly to the previous or next chapter. Swipe left across the previews for the next page or right for the previous page. Swipes, side thumbnail taps and page buttons turn one page, even across chapter boundaries. Page turns and chapter jumps keep Navigate open and refresh the previews.
+  - Chapter dots remain on the rail, with a thin vertical rectangle showing the current position. Dragging the indicator does not seek. Rendering the side previews leaves the reading position unchanged.
   - More accurate rendering keeps the full scrubber behavior described above.
 
 ## Reader panels and controls
@@ -67,17 +68,19 @@ The reader's return control combines the arrow and optically centered title in o
   - A held bottom tab uses the same continuous fill as a selected tab. Pressing or cancelling a tab repaints only that tab and its adjoining rule, without refreshing the whole navigation bar.
   - In the light theme on MediaTek Kobo displays, the tabs keep partial refresh when a panel opens, so an unchanged selected tab does not receive a full flashing refresh.
 
-- On Kobo Qt5 and Qt6 builds, the reading menu's status strip shows a Bluetooth icon beside the battery while Bluetooth is powered on.
+- On Kobo and PocketBook, the reading menu's status strip shows a Bluetooth icon beside the battery while Bluetooth is on.
   - The Bluetooth icon is at full strength while a device, such as a page turner, is connected, and dimmed while none is. On Kindle it appears only while a device is connected. A Wi-Fi indicator appears beside Bluetooth while Wi-Fi is on. While connected it shows the reported signal quality, or full signal before the first report. Without a network it shows full signal, dimmed.
-  - Both indicators are hidden while Settings is open, because the Settings heading shows both radios.
-  - Radio and signal changes use Nickel notifications. Bluetooth device changes use the signals of the Bluetooth service that Nickel uses. Neither scans or polls. Both indicators are hidden while the reading controls are closed. Nickel controls both radios. Android and desktop do not show these indicators.
+  - PocketBook keeps both indicators in the status strip while Settings is open. On Kobo, the Settings heading shows the radio controls instead. Closing the reading controls hides both indicators.
+  - On Kobo, Nickel reports radio and signal changes. Its Bluetooth service reports device changes.
+  - On PocketBook, Kobalt checks the radios when the menu opens, when you return to the open menu and at each minute change while it stays open. A connected network shows at least one arc. Use the PocketBook system controls to change either radio. Older firmware can omit the Bluetooth state or the Wi-Fi power state while disconnected.
+  - Android and desktop do not show these indicators by default.
 
 - When Kobo reports a battery change, the menu, visible reading strips and open header and footer previews show the new level and charging state. Plugging or unplugging the reader updates the charging icon even when the percentage stays the same.
 
 - Native Kobo dialogs, including software-update prompts, accept input above the open reader. Closing a native dialog returns input to Kobalt. Where the firmware lets Kobalt show its reader as a page of Nickel's view stack, the dialogs keep their own place in Nickel's window. Otherwise Kobalt lifts them above its own window, and sleeping or closing Kobalt restores the dialog's original window state.
 
 - Kobalt has one interface, in `src/app/reader/`.
-  - Its navigation has Exit Kobalt, Search, Annotate, Bookmarks and Settings at the top, and Chapters, Navigate, Text, Layout, Light and Stats in bottom tabs. Chapters covers the top row with its own Chapters bar and keeps the status strip and the tabs.
+  - Its navigation has a return button, Search, Annotate, Bookmarks and Settings at the top, and Chapters, Navigate, Text, Layout, Light and Stats in bottom tabs. Chapters covers the top row with its own Chapters bar and keeps the status strip and the tabs.
   - Each entry shows its number and the page where it starts. The close cell on the right of the bar and the Chapters tab both close the list.
   - Settings sits in the same place as the close cell, so it ignores taps until 400 ms after the list has closed. The same applies after Bookmarks, Annotations and Settings close. Settings files from older versions can contain `ui_style` and `familiar_navigation`.
   - Kobalt ignores them and keeps them in the file.
@@ -85,14 +88,14 @@ The reader's return control combines the arrow and optically centered title in o
 - The interface is designed for 300 ppi screens, such as the Clara and Libra, and scales to the screen's density, so controls and text have the same physical size on every device.
   - Kobalt reads the density from the device name that the firmware exports in `PRODUCT`, as Kobo's own display plugin does: 212 ppi for the Nia and Aura, 227 for the Elipsa models and 265 for the Aura HD and H2O.
   - For an unknown device it uses the density that Qt reports, and otherwise 300. It logs the result as a `ui-density` event. Thin control borders and dividers use two pixels at 300 ppi and one pixel at the Nia's 212 ppi.
-  - Heavy panel separators keep their own thickness. The Light panel marks brightness at 10% intervals while retaining 1% adjustment. Hardware warmth uses evenly spaced 10% stops for both dragging and the step buttons. Kobalt converts those percentages to Nickel's native temperature range. Android software warmth uses 1% adjustment.
+  - Heavy panel separators keep their own thickness. The Light panel marks brightness at 10% intervals while retaining 1% adjustment. On a light with fewer than 100 levels, such as on Kindle, each tap on a step button changes the brightness by one level. Hardware warmth uses evenly spaced 10% stops for both dragging and the step buttons. Kobalt converts those percentages to Nickel's native temperature range. Android software warmth uses 1% adjustment.
   - Native rounding is accepted and the controls retain their size during adjustment.
 
 ## Loading screen
 
-- On Kobo and Tolino, Kobalt shows the cached cover or logo, caption, progress bar and status together before it checks the EPUB. Only a prepared book starts with a centered logo drawn without fonts.
+- When a book opens slowly in Nickel, Hybrid and Fast show the centered Kobalt logo and Cancel. Accurate shows the cached cover or logo with the caption, progress bar, status and Cancel.
 
-- The loading screen reserves the same space for a cover or the Kobalt logo. It fits the cover to that area without stretching it. The controls keep their positions when a cover arrives, while the status changes and during a handoff to the built-in reader. Progress updates repaint the bar. The bar reaches 100% after Kobalt builds the reader window, just before the first page appears. See [Opening](opening.md).
+- The progress screen reserves the same space for a cover or the Kobalt logo. It fits the cover to that area without stretching it. The controls keep their positions when a cover arrives, while the status changes and during a handoff to the built-in reader. Progress updates repaint the bar. The bar reaches 100% after Kobalt builds the reader window, just before the first page appears. See [Opening](opening.md).
 
 ## Screen sizes and orientation
 
@@ -100,7 +103,7 @@ The reader's return control combines the arrow and optically centered title in o
   - Phones and the BOOX Palma (2.75 inches) use it; the six-inch Kobo Clara (3.57 inches) does not. Detection is independent of orientation and decides defaults such as the Phone header and footer preset. The arrangement follows the current orientation instead.
   - A window narrower than 3.4 inches shows bottom navigation icons without labels.
   - Sliders and segmented choices put their captions above the controls when a side caption would leave too little width; a slider's value then sits on the caption line, at the right.
-  - A window shorter than 3.4 inches, such as a phone in landscape, keeps both menu bars and puts the clock and battery in the toolbar between the exit action and the actions on the right.
+  - A window shorter than 3.4 inches keeps both menu bars. Unless the menu uses two rows for Recent books, the clock and battery appear between the exit action and the actions on the right.
   - When the exit caption nearly reaches the actions, the exit action extends to meet them. The exit action shows its right divider only when the gap before the other actions is at least one regular toolbar button wide.
 
 - Hosts can report a safe area: a band at the top or bottom that a camera cutout or system bar covers, and the radius of rounded screen corners.
@@ -116,13 +119,16 @@ The reader's return control combines the arrow and optically centered title in o
 
 ## Reading status
 
-- In Hybrid, opening the reading menu lets the engine lay out the whole book at the next quiet moment. While pages are being counted, the top status row shows an hourglass next to the clock. A book that the parsed-book cache holds shows the hourglass only if loading it takes longer than 2 seconds. The indicator follows the background layout state. When the count finishes, the usual reading time returns if the session is over five minutes.
+- In Hybrid, opening the reading menu requests the whole-book layout at the next quiet moment. This request respects the [Hybrid engine pagination](settings.md) wait after a layout change. The top status row hides the hourglass during the wait and while Text or Layout is open. It shows the hourglass next to the clock during the count. A cached book has a two-second delay before the hourglass can appear. When the count finishes, the usual reading time returns if the session is over five minutes and the message is enabled.
+- The [Recent books](library.md#recent-books) button sits beside the return button when the controls fit in one row. On narrow screens and when the controls need more room, the first row shows the return button and battery level. This layout hides the clock. The status bar shows reading time only when the full message fits. The second row gives equal space to Recent books, Search, Highlight, Bookmarks, Settings and any extra actions. If manual sync is available, its button sits between Recent books and Search.
 - After five minutes of reading, the top menu shows whole minutes for the current session by default. In System > Nitpicks > Reading time in status bar, choose Today to count time across all books since local midnight or Off to hide the message. Hiding Stats also hides the message. By default, opening the reading menu or Settings pauses the count. Turn off Ignore inactive reading time in Nitpicks to include that time. Returning to the reading page resumes it. On Kobo and PocketBook, this count includes kernel standby while the reading page remains visible. Putting the reader to sleep or hiding the reading window pauses the count. Closing the book or entering USB storage mode resets it. Unplugging a charging cable keeps the session running.
 
 ## Battery benchmark
 
 - NickelBatteryTest, which is not included in this public repository, can select a temporary appearance profile for its dedicated benchmark EPUB.
   - That opening uses the embedded publisher font, Kobalt’s default text size and 60-pixel margins at 300 ppi, 144% line spacing, publisher alignment and light mode. Text and margin sizes follow screen density. Hyphenation, extra weight and Bold Reading are off.
+  - The benchmark opens in Accurate mode to lay out the whole document before measurement. Kobalt still applies its memory limit. If it falls back to chapter mode, the benchmark API reports that the full layout is unavailable.
+  - The header shows the chapter. The footer shows **Page in book** in the center, even if the saved layout hides the footer. The benchmark uses Kobalt’s page numbers. A printed page can span several screens.
   - Kobalt keeps the original book appearance values, including absent values, when it saves reading progress. The profile stays in memory and does not change global settings or other books. Settings writes are disabled for that opening.
 
 ## Dialogs and lists
@@ -152,8 +158,8 @@ The reader's return control combines the arrow and optically centered title in o
 
 - The top group hangs from the top edge.
   - Its status line shows a ZEN caption on the left and the clock in the center. The caption has the same space to its left as above and below it, and the battery icon the same space to its right.
-  - The battery appears on the right only at 20% or lower. Zen Mode hides the reading-time count and the Wi-Fi and Bluetooth indicators. A gray divider separates the status line from three cells, the back arrow, Reading stats and Settings.
-  - The arrow has no label. Its accessible name is Exit Kobalt on Kobo and Library elsewhere.
+  - The battery appears on the right only at 20% or lower. Zen Mode hides the reading-time count and the Wi-Fi and Bluetooth indicators. A gray divider separates the status line from the back arrow, Recent books, Reading stats and Settings. Readers without book switching omit Recent books.
+  - The arrow has no label. It keeps the accessible name of the return button.
 
 - Reading stats shows the chart icon with a chevron.
   - It is a lasting toggle for all books. While it is on, every Zen menu opens with a panel under the cells, and the chevron points up.
@@ -173,7 +179,7 @@ The reader's return control combines the arrow and optically centered title in o
   - Both groups keep the 36-pixel inset from the screen edges. On narrow screens the cells become narrower. The stats panel grows with large text. When one figure is wider than its column, all figures shrink together.
   - Tab labels give way to icons when they do not fit, as in the regular bar.
 
-- While the Zen menu is open, the header and footer are blank.
+- While the Zen menu is open, the header and footer are blank and the bookmark ribbon is hidden. The reading page on the sleep screen still shows the ribbon.
   - The groups lie over the page, clipped to their rounded shape, and the text around them stays visible. The page does not reflow. Closing the menu brings the header and footer back.
   - Every way out of the Zen menu requests one full cleanup, also a jump from Chapters, Search or Bookmarks, so the groups leave no ghosting. Search opened from the Zen menu requests it when Search closes, with or without a jump.
   - Turning Zen Mode on or off requests one full cleanup when Settings closes, because the whole menu changes. Chapters, Bookmarks and Settings keep the regular top bar.
@@ -184,7 +190,7 @@ The reader's return control combines the arrow and optically centered title in o
 - Zen settings use the full width. On short screens, Previous and Next page through the options.
   - A ZEN caption sits at the right of the Settings heading. Dark Mode has the same label, description and moon icon as on the Display tab. It applies at once.
   - On a device with a frontlight, Light appears when the edge swipes for light are off, because Zen Mode has no other light control. Light closes Settings and opens the Light panel.
-  - Sync holds Sync now, with the last sync time as its description, and Automatic sync with its schedule. It appears only when a KOSync account is signed in, KOSync is not hidden and the open book can use KOSync.
+  - Sync holds Sync now, with the last sync time as its description, and Sync mode with its schedule or manual mode. It appears only when a KOSync account is signed in, KOSync is not hidden and the open book can use KOSync.
   - About Kobalt shows the version as its description and opens the About page. Back returns to the Zen settings page where you opened About. All other settings stay hidden until you leave Zen Mode. Turning Zen Mode on stays on the Display tab.
 
 - To leave Zen Mode, hold Hold to leave Zen Mode.
@@ -198,7 +204,7 @@ The reader's return control combines the arrow and optically centered title in o
 
 - Layout has a Header and footer row.
   - Its button shows the preset in force, left-aligned and vertically centered, and opens the Header and footer view. The header and the footer have three slots each: left, center and right. A center slot is centered on the page.
-  - When the slots do not fit, the side slots get less space first.
+  - When the slots do not fit, the side slots get less space first. With the center empty, Kobalt shortens a book title, chapter title or author name to keep the page count on the opposite side visible.
 
 - Each slot shows one field.
   - The field picker shows these groups in order.
@@ -213,9 +219,11 @@ The reader's return control combines the arrow and optically centered title in o
   - Without debug mode the list offers one of these only when the slot shows it. A layout that has them keeps them; see [Settings](settings.md).
 
 - Battery warning shows the battery and its percentage only below 20% while reading. When no warning is active, the customization preview and field picker show a dimmed sample battery at 15%.
-- Percentages count the page being read, so the last page reads 100%. A page count on its own reads 5 / 33 with half-width spaces around the slash, in the strips, the preview and the field list.
-- Pages left in book counts the current page and uses the same main-text total as Page in book. Back matter shows zero. An estimate has a ~ until the exact count is ready. With publisher page numbers enabled, the field counts screens.
-- The combined chapter and page field keeps the page count visible when its title is too long. Only the chapter title ends with an ellipsis. If no title fits beside the count, the field shows the count alone.
+- Percentages count the page being read, so the last page reads 100%. Chapter progress always omits the unit, even with publisher page numbers. It reads 5 / 33 on its own and Chapter 1 · 5 of 33 beside the chapter title. The strips, preview and field list use half-width spaces around the slash.
+- In Hybrid mode, a correction to an existing chapter pages left count can wait for the next strip redraw if only that footer field changes. Navigation uses the new count immediately.
+- When a chapter heading and its first subsection start on the same screen, the countdown includes that screen in the subsection. Both entries keep their own destinations in Chapters.
+- Pages left in book counts the current page and uses the same main-text total as Page in book. Back matter shows zero. An estimate has a ~ until the exact count is ready. When publisher page numbers are enabled and the book has a page list, the book and chapter countdowns use screens.
+- The chapter with its page and the title with the book page keep the page count visible when the name is too long. Only the name ends with an ellipsis. If no name fits beside the count, the field shows the count alone. Beside an Arabic or Hebrew name, the count keeps its own order.
 
 - Time left uses the same estimate as Stats.
   - On Kobo, it uses Nickel's reading pace as soon as source word counts are ready. Android and desktop use saved word-based reading history. They show a rough estimate with `≈` while history is limited.
@@ -235,14 +243,14 @@ The reader's return control combines the arrow and optically centered title in o
   - With Hybrid, fast shows how far the background layout is: the page estimate measures the spine items up to 15%, the whole-book build goes on to 100%, and 100% waits for the next turn, which shows the whole book.
   - Fast (failed) means the build gave no usable book.
   - Full shows how long the whole book took from the opening or the last new appearance or page size, such as full (55s), with one decimal below ten seconds.
-  - A failed build also logs a `whole-book-failed` warning with the step that failed. Book status updates every 5 seconds while it is in a shown header or footer, so it can refresh the strips between page turns.
+  - A failed build also logs a `whole-book-failed` warning with the step that failed. Book status checks progress every 5 seconds while Hybrid counts pages and the field is visible. It pauses while a panel covers it or Hybrid waits after a layout change. It stops when the count finishes or fails.
   - Without the field in a strip, nothing wakes the reader for it.
 
 - With the Hybrid rendering engine, the page fields show Calculating… while the book has no page numbers, for example just after it opens or after a text change.
   - They then show the estimate as soon as every chapter is measured, marked with ~ before the total, and the exact count once the whole book is laid out.
   - Page in book uses the main-text boundaries from the same layout as the exact page count. When a book reopens, its saved total can be exact while a custom main-text boundary still needs layout. The main-text total keeps its ~ until the reader can place both boundaries.
-  - Both counts appear without a page turn, and the header and footer refresh only for those two steps. The book percentage stays visible.
-  - If the estimate cannot identify the complete chapter, a visible chapter page field starts the full count in the background without waiting for a turn or the menu. This can happen when a chapter spans several files inside the EPUB or when a file contains several chapters.
+  - The header and footer refresh as each count becomes available. The book percentage stays visible. After a layout change, Battery Efficient keeps the estimate until at least 60 seconds and three page turns have passed and the full count is ready.
+  - If the estimate cannot identify the complete chapter, a visible chapter page field requests the full count without opening the menu. This can happen when a chapter spans several files inside the EPUB or when a file contains several chapters. After a layout change the request follows [Hybrid engine pagination](settings.md).
 
 - Customize header and footer fills the space below the reader status bar. The font button beside Close selects the typeface for both strips and saves the same preference as Settings. Close returns to Layout. The desktop preview toolbar remains available.
 
@@ -252,7 +260,7 @@ The reader's return control combines the arrow and optically centered title in o
 
 - Tap a slot in the full-width preview to change what it shows. This updates the Custom preset for every book that uses it. Turning off a header or footer hides its slots and keeps their assignments. Turn it back on to edit them.
 
-- The wrench in the field picker opens Slot Options. The preview uses the book title and updates when you toggle Uppercase or Greyscale. Greyscale lowers the contrast of a slot’s text and icons. Align to margin moves a left or right slot to the book’s text margin. On short screens, the preview and options can span several pages.
+- The wrench in the field picker opens Slot Options. The preview uses the book title and updates when you toggle Uppercase or Grayscale. Grayscale lowers the contrast of a slot’s text and icons. Align to margin moves a left or right slot to the book’s text margin. On short screens, the preview and options can span several pages.
 
 - The preview uses the selected typeface, size and alignment. Shaded bands show the space each strip takes, with dotted lines where the page text begins and ends. The preview keeps the same height as you adjust the strips.
 
@@ -276,7 +284,7 @@ The reader's return control combines the arrow and optically centered title in o
 | Header or footer text | Hidden | 24 px | 26 px | 28 px | 48 px |
 | Extra padding per enabled strip | 0 px | 12 px | 24 px | 36 px | 48 px |
 
-- Values are design pixels at 300 PPI. The + and − buttons adjust the value by one pixel. With padding off, Small and Medium each reserve 48 pixels per strip. Large reserves 56. Text is centered vertically, with separate space for the progress bar. A strip with three empty slots takes no space.
+- Values are design pixels at 300 PPI. The + and − buttons adjust the value by one pixel. With padding off, Small and Medium each reserve 48 pixels per strip. Large reserves 56. Each strip centers its font’s line height vertically, with separate space for the progress bar. Text shares one baseline across the strip. A percentage beside a battery icon stays centered on the icon. A strip with three empty slots takes no space.
 
 - Kobalt, the default, shows the time on the left and the chapter title centered in the header. The title is uppercase. The footer shows pages left in the chapter on the left and whole-book completion percentage on the right, without a progress bar.
 - Bookish shows the time and the chapter with its page in the header, and the title with the book page in the footer, in uppercase, with the progress bar.
@@ -313,4 +321,15 @@ The reader's return control combines the arrow and optically centered title in o
   - The layout follows the host's default Qt locale: German uses QWERTZ, French uses AZERTY except in Canada, and Dutch and other languages use QWERTY. Other writing systems and input methods are not implemented.
   - Tap Shift for one uppercase letter or accented character. Double-tap Shift for Caps Lock; its arrow gains a bar underneath. Tap Shift again to return to lowercase. Space consumes a one-shot Shift. Delete and the symbol page keep the letter case. A new editor starts in lowercase.
 - Hosts that use the widget keyboard call `ui::makeWidgetKeyboard` (`src/ui/controls/keyboard.h`), which implements `KeyboardFactory`. The supplied parent decides placement, the supplied editor receives text, and the controller owns its panel. The editor is a `QLineEdit`, or a `QTextEdit` for text of several lines, such as an annotation note. `setSubmitText` changes the submit label. The panel publishes its bounds so editors stay above it.
-- Kobo uses the native keyboard adapter in `src/hosts/kobo/common/native_keyboard.h` and the selected Nickel adapter. It uses Nickel's `QLineEdit` receiver for single-line editors and its `QTextEdit` receiver for text boxes. With a text field focused, Left and Right move the insertion point. The optional key-repaint hook keeps its rendering compatible with the reader theme.
+- Kobo uses the native keyboard adapter in `src/hosts/kobo/common/native_keyboard.h` and the selected Nickel adapter. It uses Nickel's `QLineEdit` receiver for single-line editors and its `QTextEdit` receiver for text boxes. With a text field focused, Left and Right move the cursor. The optional key-repaint hook keeps its rendering compatible with the reader theme.
+
+## Text fields
+
+Single-line fields use `ui::TextField` (`src/ui/controls/text_field.h`), and the note editor uses `ui::TextBox` (`src/ui/controls/text_box.h`). They are a `QLineEdit` and a `QTextEdit`, because Nickel's keyboard needs these types. Qt keeps the text, cursor position, selection, undo history and input method. Kobalt draws the text, and so also scrolls it, wraps notes, places the cursor and finds the letter under a tap. Qt would use the widths of its own fonts for these. Use these classes for every new field.
+
+- `EditorLine` (`src/ui/controls/editor_line.h`) shapes one line with the private text library and gives the drawing, the cursor and taps the same letter positions. The bundled CJK collection loads only when the text needs it, and labels and fields share its bytes.
+- Right-to-left text starts at the right edge. Up, Down, Home, End, Page Up and Page Down in a note follow the drawn rows.
+- The cursor does not blink, because every blink would refresh an e-ink screen. Kindle, PocketBook and Android also turn off Qt's own blink timer, which would keep repainting the cursor. On Kobo that timer belongs to Nickel.
+- Password fields show a bullet for each character, also for text that an input method is still composing.
+- A text field does not accept dragged text.
+- Before the private faces are ready, Qt draws the field.

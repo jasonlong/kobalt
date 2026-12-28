@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUrlQuery>
 
 using namespace kobalt;
 
@@ -20,7 +21,8 @@ namespace {
 class Network final : public QNetworkAccessManager
 {
 public:
-    int writes = 0, status = 200;
+    int writes = 0, status = 200, pages = 0;
+    bool longLibrary = false, lateDuplicate = false, repeatedCursor = false;
     bool commit = true, duplicate = false, invalidSessionList = false, middleInitial = false;
     QJsonObject sent;
     QJsonArray sessions;
@@ -51,8 +53,11 @@ protected:
             result["results"] = QJsonArray{ QJsonObject{
                     { "status", status == 200 ? "created" : "error" }, { "session_id", 123456 } } };
         } else if (request.url().path() == "/api/v3/list/") {
+            result["nextPageCursor"] = QJsonValue();
             result["results"] = QJsonArray{ QJsonObject{ { "id", "01m889j5q86dzfyy97cw53x0md" },
                                                          { "category", "epub" },
+                                                         { "title", "Public Access Afterworld" },
+                                                         { "author", "Jane Schoenbrun" },
                                                          { "reading_progress", 0.12 } } };
         } else if (request.url().path() == "/books/api/v1/books") {
             QJsonObject book{ { "id", 9601165 },
@@ -74,6 +79,28 @@ protected:
                 books.append(book);
             }
             result = { { "results", books }, { "next", QJsonValue() } };
+            ++pages;
+            if (longLibrary) {
+                const auto cursor = QUrlQuery(request.url()).queryItemValue("cursor");
+                require(cursor == (pages == 1 ? QString() : QString::number(pages)),
+                        "book lookup follows the next page cursor");
+                QJsonArray page;
+                if (pages == 3)
+                    page.append(book);
+                if (pages == 12 && lateDuplicate) {
+                    book["id"] = 9601166;
+                    page.append(book);
+                }
+                if (pages == 1) {
+                    book["title"] = "Removed";
+                    book["status"] = "deleted";
+                    page.append(book);
+                }
+                result["results"] = page;
+                if (pages < 12)
+                    result["next"] = QString("https://readwise.io/books/api/v1/books?cursor=%1")
+                                             .arg(repeatedCursor ? 2 : pages + 1);
+            }
         } else {
             require(request.url().path() == "/books/api/v1/sessions",
                     "only session metadata is requested");
@@ -110,10 +137,12 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     for (const auto &scenario :
-         { QString("close"), QString("success"), QString("lost-response"), QString("unconfirmed"),
-           QString("retry"), QString("ambiguous"), QString("invalid-session-list"),
-           QString("short"), QString("middle-initial"), QString("ambiguous-initial"),
-           QString("different-initial"), QString("clock-drift"), QString("clock-jump") }) {
+         { QString("uncertain-backlog"), QString("missing-epub"), QString("position-choice"),
+           QString("backlog"), QString("late-duplicate"), QString("cursor-loop"), QString("close"),
+           QString("success"), QString("lost-response"), QString("unconfirmed"), QString("retry"),
+           QString("ambiguous"), QString("invalid-session-list"), QString("short"),
+           QString("middle-initial"), QString("ambiguous-initial"), QString("different-initial"),
+           QString("clock-drift"), QString("clock-jump") }) {
         QTemporaryDir directory;
         storage::Paths paths;
         paths.directory = directory.path();
@@ -151,6 +180,18 @@ int main(int argc, char **argv)
         history.stop(active, "/end", 0.12);
         require(history.save(), "save a completed session with observed timing and progress");
         Network network;
+        network.lateDuplicate = scenario == "late-duplicate";
+        network.repeatedCursor = scenario == "cursor-loop";
+        network.longLibrary =
+                network.lateDuplicate || network.repeatedCursor || scenario == "backlog";
+        if (scenario == "backlog") {
+            ReadingHistory removed(directory.path(), "other", QByteArray(64, 'b'), "other.epub",
+                                   "Removed", "Jane Schoenbrun", [&] { return utc; });
+            removed.start(0, "/begin", 0.2);
+            utc += wall;
+            removed.stop(active, "/end", 0.3);
+            require(removed.save(), "save a newer session for a deleted book");
+        }
         network.status = scenario == "lost-response" || scenario == "unconfirmed" ? 500
                 : scenario == "retry"                                             ? 429
                                                                                   : 200;
@@ -170,21 +211,74 @@ int main(int argc, char **argv)
                     });
                 });
             };
-            if (scenario == "close") {
+            if (scenario == "uncertain-backlog") {
+                ReadingHistory newer(directory.path(), "newer", QByteArray(64, 'c'), "newer.epub",
+                                     "Public Access Afterworld", "Jane Schoenbrun",
+                                     [&] { return utc; });
+                newer.start(0, "/begin", 0.2);
+                utc += wall;
+                newer.stop(active, "/end", 0.3);
+                require(newer.save(), "queue a second session before losing confirmation");
+                network.status = 500;
+                network.commit = false;
+                finish([&](auto done) {
+                    client.syncReadwiseSessions(
+                            [&, done](QString e) {
+                                error = e;
+                                done();
+                            },
+                            1);
+                });
+                require(!error.isEmpty() && network.writes == 1, "first attempt was unconfirmed");
+                network.status = 200;
+                network.commit = true;
+                sync();
+                require(!error.isEmpty() && network.writes == 2 && network.sessions.size() == 1
+                                && network.sent.value("percent_at_start").toDouble() == 0.1,
+                        "pending confirmation does not block older sessions or retry the uncertain POST");
+                sync();
+                require(network.writes == 2, "neither delivery is posted again");
+            } else if (scenario == "close" || scenario == "missing-epub"
+                       || scenario == "position-choice") {
                 using Sync = kosync::SyncCoordinator;
                 Sync::Context context;
-                context.document = QByteArray(32, 'a');
+                context.document = QByteArray(32, scenario == "close" ? 'a' : 'b');
+                if (scenario == "position-choice")
+                    context.metadata = { "test.epub", "Public Access Afterworld",
+                                         "Jane Schoenbrun" };
                 context.local.position = "/end";
                 context.local.percentage = 0.12;
                 context.readiness = Sync::Readiness::Waiting;
                 Sync coordinator(client, {}, [&] { return context; }, {}, false);
                 finish([&](auto done) { coordinator.flush(true, done); });
+                if (scenario == "position-choice")
+                    require(coordinator.pendingProgress(),
+                            "session sync preserves the unresolved position");
                 require(network.writes == 1 && !coordinator.finalPending(),
                         "closing a book delivers its saved session without another open");
             } else {
                 sync();
             }
-            if (scenario == "invalid-session-list") {
+            if (scenario == "uncertain-backlog") {
+                require(!error.isEmpty(), "uncertain delivery is still pending");
+            } else if (scenario == "backlog") {
+                require(!error.isEmpty() && network.pages == 12 && network.writes == 1
+                                && network.sent.value("percent_at_start").toDouble() == 0.1
+                                && client.readwiseSessionsSynced() == 1,
+                        "one complete scan skips a deleted book and delivers the older session");
+                storage::RecordWriter writer;
+                require(writer.writeNow([&] {
+                    storage::ReadwiseSessionRecord pending;
+                    bool found = false;
+                    return storage::nextReadwiseSession(directory.path(), &pending, &found) && found
+                            && pending.title == "Removed" && pending.delivery.isEmpty();
+                }),
+                        "unmatched sessions remain available for a future sync");
+            } else if (network.lateDuplicate || network.repeatedCursor) {
+                require(!error.isEmpty() && network.writes == 0
+                                && network.pages == (network.repeatedCursor ? 2 : 12),
+                        "a late duplicate or a cursor loop prevents an unsafe upload");
+            } else if (scenario == "invalid-session-list") {
                 require(!error.isEmpty() && network.writes == 0,
                         "an incomplete session lookup cannot authorize a potentially duplicate upload");
             } else if (network.duplicate || scenario == "different-initial") {

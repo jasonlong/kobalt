@@ -1,6 +1,8 @@
 #include "reader_inputs.h"
 #include "support/qt_compat.h"
 #include "engine/blaze/adapter/engine_document.h"
+#include <lvfntman.h>
+#include <lvtextfm.h>
 #include <lvtinydom.h>
 #include <textlang.h>
 #include <QDir>
@@ -14,6 +16,68 @@ struct Layout
     QImage image;
     QRect iterationMark;
 };
+
+// With no node the formatter must compute each break in the general loop.
+// Compare that path with the same text and the document's break table.
+static void checkParagraphCopy()
+{
+    auto font = fontMan->GetFont(28, 400, false, css_ff_serif, lString8("Libron"));
+    require(!font.isNull(), "Missing paragraph font");
+    auto *language = TextLangMan::getTextLangCfg(lString32(U"en"), true);
+    ldomDocument document;
+    const auto *mixed = U"First fragment ends with a space ";
+    for (const auto *text :
+         { U" One two three four five six seven eight nine ",
+           U"office fi fiction ffi ligatures typography extraordinary",
+           U" “ A very long opening with a trailing space and a soft hy\u00adphen ",
+           U"— “ A dialogue that can still lock spaces after its opening marks ",
+           U"  A second leading space forces the general collapse loop. ",
+           U"One two th\u00adree four longwordswithoutspaces and one",
+           U"“Café”—one\u00a0two, three‑four and five.", U" One  two three   four five six seven ",
+           U" Long words with a\u2060joiner and 日本語 ", mixed }) {
+        auto *node = document.getRootNode()->insertChildText(lString32(text));
+        for (bool light : { false, true }) {
+            LFormattedText plain, reference;
+            for (auto *block : { &plain, &reference }) {
+                if (light)
+                    block->requestLightFormatting();
+                block->setStrut(font->getHeight(), font->getBaseline());
+                const auto flags = LTEXT_ALIGN_WIDTH | (block == &plain ? LTEXT_FLAG_OWNTEXT : 0);
+                block->AddSourceLine(text, 0, 0, 0, font.get(), language, flags, 42, 0, 0,
+                                     block == &plain ? node : nullptr);
+                // A second source bypasses the paragraph cache. Exercise a
+                // run that ends at a collapsed space and one ending at a digit.
+                if (text == mixed)
+                    block->AddSourceLine(U" This second fragment  has another word 123.", 0, 0, 0,
+                                         font.get(), language, flags & LTEXT_FLAG_OWNTEXT, 42, 0, 0,
+                                         block == &plain ? node : nullptr);
+            }
+            // At 28 px, reducing the width of one space by 1% rounds down
+            // to zero. This exercises the general line scan at the same widths.
+            plain.setMinSpaceCondensingPercent(100);
+            reference.setMinSpaceCondensingPercent(99);
+            for (int width : { 74, 148, 149, 230, 49, 148 }) {
+                plain.Format(width, 640);
+                reference.Format(width, 640);
+                require(plain.GetLineCount() > 1
+                                && plain.GetLineCount() == reference.GetLineCount(),
+                        "Paragraph copy changed line count");
+                for (int i = 0; i < plain.GetLineCount(); ++i) {
+                    const auto *a = plain.GetLineInfo(i), *b = reference.GetLineInfo(i);
+                    require(a->width == b->width && a->height == b->height && a->x == b->x
+                                    && a->y == b->y && a->word_count == b->word_count,
+                            "Paragraph copy changed line geometry");
+                    for (int j = 0; j < a->word_count; ++j) {
+                        const auto &x = a->words[j], &y = b->words[j];
+                        require(x.t.start == y.t.start && x.t.len == y.t.len && x.flags == y.flags
+                                        && x.x == y.x && x.width == y.width,
+                                "Paragraph copy changed a word or its source range");
+                    }
+                }
+            }
+        }
+    }
+}
 
 static void checkParagraphBreaks()
 {
@@ -45,6 +109,36 @@ static void checkParagraphBreaks()
     checkBreak(U"x\u00a0y", U"en", css_lb_auto, css_wb_normal, 2, false);
     checkBreak(U"x\u00a0y", U"en", css_lb_cr_loose, css_wb_normal, 2, true);
     checkBreak(U"x \u2060y", U"en", css_lb_auto, css_wb_normal, 3, false);
+
+    // Check both sides of each shortcut against the unmodified state machine.
+    // The following punctuation, combining marks and digits need the context
+    // left by the preceding letters and spaces.
+    const lString32 sample(U"A   word next. X a t A\u0301bb  cc\u200Ddd ee\u2060ff "
+                           U"אב-Hello 42.7% xyz (abc)日本語 zz\r\nHello 🇯🇵abc "
+                           U"What?!Yes! No? Next,word:foo; x.y 3.14! Hello?!  A... B,  C!—end "
+                           U"words before\u2014and after  A  i K s   ab\u2e3a  end\u2e3bX Z  ");
+    for (const auto *tag : { U"en", U"pl", U"cs", U"ru", U"ja" }) {
+        auto *language = TextLangMan::getTextLangCfg(lString32(tag), true);
+        for (auto mode : { css_wb_normal, css_wb_break_all, css_wb_keep_all }) {
+            const auto *actual = document.paragraphBreaks(node, sample.c_str(), sample.length(),
+                                                          language, css_lb_auto, mode);
+            require(actual, "Missing paragraph break decisions");
+            LineBreakContext context;
+            lb_init_break_context(&context, 0x200D, nullptr);
+            context.lbpLang = language->getLBProps();
+            for (int i = 0; i < sample.length(); ++i) {
+                const int remaining = sample.length() - i - 1;
+                auto ch = sample[i];
+                if (language->hasLBCharSubFunc())
+                    ch = language->getLBCharSubFunc()(&context, sample.c_str(), i, remaining);
+                if (mode > css_wb_break_word)
+                    ch = language->getCssLbCharSub(css_lb_auto, mode, &context, sample.c_str(), i,
+                                                   remaining, ch);
+                require(actual[i] == lb_process_next_char(&context, ch),
+                        "A line break differs from libunibreak");
+            }
+        }
+    }
 }
 
 static void open(kobalt::EngineDocument &model, const QByteArray &content, QSize size)
@@ -165,6 +259,7 @@ static Layout render(const QByteArray &mode)
     if (mode == "strict") {
         checkReflowReusesBreaks();
         checkParagraphBreaks();
+        checkParagraphCopy();
     }
     QVector<kobalt::SearchHit> hits;
     for (int page = 0; page < model.pages(); ++page)

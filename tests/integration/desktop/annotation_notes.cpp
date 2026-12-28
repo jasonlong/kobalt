@@ -1,3 +1,5 @@
+#include "platform/api/keyboard_state.h"
+#include "ui/controls/buttons/caption_button.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -104,18 +106,32 @@ void DesktopTests::annotationNotes()
     QTRY_VERIFY(retryEditor.isNull());
     QTRY_COMPARE(storedNote(), note);
 
-    // A noted highlight shows its note and one row of actions.
+    // The second row looks up the passage or removes the highlight.
     QVERIFY(fixture.selectWord(page, word));
     QTRY_VERIFY(fixture.visible("annotationEditNote"));
     QVERIFY(fixture.visible("annotationAppearance") && fixture.visible("annotationEdit")
             && fixture.visible("annotationRemove"));
     QVERIFY(!fixture.visible("annotationPalette") && !fixture.visible("annotationStyles"));
     QCOMPARE(qobject_cast<QLabel *>(fixture.widget("annotationNoteText"))->text(), note);
-    const auto top = [&](const char *name) {
-        return fixture.widget(name)->mapTo(&fixture.window, QPoint()).y();
-    };
-    for (const auto *name : { "annotationAppearance", "annotationEdit", "annotationRemove" })
+    const auto top = [&](const char *name) { return fixture.widget(name)->y(); };
+    for (const auto *name : { "annotationAppearance", "annotationEdit" })
         QCOMPARE(top(name), top("annotationEditNote"));
+    QVERIFY(fixture.visible("selectionLookup"));
+    QVERIFY(top("selectionLookup") > top("annotationEditNote"));
+    QCOMPARE(top("selectionLookup"), top("annotationRemove"));
+    QCOMPARE(fixture.widget("selectionLookup")->geometry().left(),
+             fixture.widget("annotationEditNote")->geometry().left());
+    QCOMPARE(fixture.widget("annotationRemove")->geometry().right(),
+             fixture.widget("annotationEdit")->geometry().right());
+    const auto noted = fixture.stored("highlights.json", "highlights");
+    QVERIFY(fixture.press("selectionLookup"));
+    QTRY_VERIFY(fixture.visible("dictionary"));
+    QCOMPARE(labelText(fixture, "dictionaryWord"),
+             noted.first().toObject().value("text").toString());
+    QVERIFY(fixture.dismissDictionary());
+    QCOMPARE(fixture.stored("highlights.json", "highlights"), noted);
+    QVERIFY(fixture.selectWord(page, word));
+    QTRY_VERIFY(fixture.visible("annotationAppearance"));
 
     // Color opens the choices. Discard drops them and returns to the note.
     QVERIFY(fixture.press("annotationAppearance"));
@@ -152,7 +168,7 @@ void DesktopTests::annotationNotes()
     QVERIFY(fixture.click(page, word));
     QTRY_VERIFY(fixture.visible("annotationEditNote"));
     const auto left = [&](const char *name) {
-        return fixture.widget(name)->mapTo(&fixture.window, QPoint()).x();
+        return fixture.widget(name)->mapTo(fixture.window.readerWindow(), QPoint()).x();
     };
     QVERIFY(left("annotationSave") < left("annotationEditNote"));
     QVERIFY(left("annotationEditNote") < left("annotationCancel"));
@@ -165,7 +181,7 @@ void DesktopTests::annotationNotes()
     QTRY_VERIFY(!fixture.visible("noteEditor"));
     QCOMPARE(storedNote(), note);
 
-    // Shift+Return adds a line. Done saves the whole note.
+    // Shift+Return adds a line. The keyboard's Save key saves the whole note.
     QVERIFY(fixture.selectWord(page, word));
     QTRY_VERIFY(fixture.visible("annotationEditNote"));
     QVERIFY(fixture.press("annotationEditNote"));
@@ -174,16 +190,48 @@ void DesktopTests::annotationNotes()
     QTest::keyClick(editorText(), Qt::Key_Return, Qt::ShiftModifier);
     QVERIFY(fixture.visible("noteEditor"));
     editorText()->insertPlainText(QStringLiteral("Another line"));
+    // Without the focus the note hides its cursor.
+    auto *key = fixture.widget("noteEditor")->findChild<QPushButton *>("widgetKey1_1");
+    QVERIFY(key && fixture.click(key));
+    QVERIFY(editorText()->toPlainText().endsWith("Another linew"));
+    QVERIFY2(fixture.window.readerWindow()->focusWidget() == editorText(),
+             "Tapping a key takes the focus from the note");
+    editorText()->textCursor().deletePreviousChar();
     auto *done = fixture.widget("noteEditor")->findChild<QPushButton *>("widgetKeyboardDone");
-    QVERIFY(done && fixture.click(done));
+    QVERIFY(done);
+    QCOMPARE(done->text(), strings::get("common.save"));
+    QCOMPARE(done->accessibleName(), done->text());
+    QVERIFY(fixture.click(done));
     QTRY_VERIFY(!fixture.visible("noteEditor"));
-    QTRY_COMPARE(storedNote(), note + QStringLiteral("\nAnother line"));
+    const auto multiline = note + QStringLiteral("\nAnother line");
+    QTRY_COMPARE(storedNote(), multiline);
 
-    // Keypad Enter saves an empty note to remove it.
+    // Reopening loads the note on demand. Check both the popover and the editor.
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.readingReady());
+    page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(fixture.startAnnotation(page, word));
+    QTRY_VERIFY(fixture.visible("annotationEditNote"));
+    QCOMPARE(labelText(fixture, "annotationNoteText"), multiline);
+    // Deleting names the note as well.
+    const auto deletePrompt = [&] {
+        auto *dialog = fixture.widget("removeAnnotation");
+        auto *title = dialog ? dialog->findChild<QLabel *>("modalTitle") : nullptr;
+        return title ? title->text() : QString();
+    };
+    QVERIFY(fixture.press("annotationRemove"));
+    QTRY_COMPARE(deletePrompt(), strings::get("annotations.remove_noted_prompt"));
+    QVERIFY(fixture.press("keepAnnotation"));
     QVERIFY(fixture.selectWord(page, word));
     QTRY_VERIFY(fixture.visible("annotationEditNote"));
     QVERIFY(fixture.press("annotationEditNote"));
     QTRY_VERIFY(fixture.visible("noteEditor") && editorText());
+    QCOMPARE(editorText()->toPlainText(), multiline);
+
+    // Keypad Enter saves an empty note to remove it.
     editorText()->clear();
     QTest::keyClick(editorText(), Qt::Key_Enter, Qt::KeypadModifier);
     QTRY_VERIFY(!fixture.visible("noteEditor"));
@@ -192,13 +240,16 @@ void DesktopTests::annotationNotes()
     QVERIFY(fixture.selectWord(page, word));
     QTRY_VERIFY(fixture.visible("annotationAddNote"));
     QVERIFY(!fixture.visible("annotationEditNote"));
+    QVERIFY(fixture.press("annotationRemove"));
+    QTRY_COMPARE(deletePrompt(), strings::get("annotations.remove_prompt"));
+    QVERIFY(fixture.press("keepAnnotation"));
 
     if (annotationDatabaseEnabled()) {
         // Reopen with compact metadata, then make the pending detail read fail.
         fixture.window.readerWindow()->close();
         QTRY_VERIFY(fixture.window.idle());
         fixture.window.openBook(book);
-        QTRY_COMPARE(opened.count(), 2);
+        QTRY_COMPARE(opened.count(), 3);
         QTRY_VERIFY(!fixture.state().value("busy").toBool());
         page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
         QVERIFY(fixture.startAnnotation(page, word));
@@ -220,6 +271,203 @@ void DesktopTests::annotationNotes()
         QCOMPARE(delivered.count(), 1);
         QTRY_VERIFY(action.isNull());
     }
+}
+
+void DesktopTests::annotationNoteSurvivesExit_data()
+{
+    QTest::addColumn<bool>("submitted");
+    QTest::addColumn<bool>("cancelClose");
+    QTest::newRow("draft") << false << false;
+    QTest::newRow("submitted") << true << false;
+    QTest::newRow("cancel-close") << true << true;
+}
+
+// Checks that closing the reader or connecting USB saves the text of an open note.
+void DesktopTests::annotationNoteSurvivesExit()
+{
+    QFETCH(bool, submitted);
+    QFETCH(bool, cancelClose);
+    Fixture fixture(false);
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    const auto openEditor = [&](const char *action) {
+        const auto count = opened.count();
+        fixture.window.openBook(book);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), count + 1, 10000);
+        QTRY_VERIFY(fixture.readingReady());
+        if (!count)
+            openPrologueBody(fixture);
+        auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+        const auto word = fixture.wordPoint(3);
+        QVERIFY(word.x() >= 0);
+        QVERIFY(fixture.startAnnotation(page, word));
+        QTRY_VERIFY(fixture.visible(action));
+        QVERIFY(fixture.press(action));
+        QTRY_VERIFY(fixture.visible("noteEditor"));
+    };
+    const auto type = [&](const QString &text) {
+        qobject_cast<QTextEdit *>(fixture.widget("noteText"))->setPlainText(text);
+    };
+    const auto storedNote = [&] {
+        const auto rows = fixture.stored("highlights.json", "highlights");
+        return rows.size() == 1 ? rows.first().toObject().value("note").toString() : QString();
+    };
+    openEditor("annotationAddNote");
+    if (QTest::currentTestFailed())
+        return;
+    type("Typed before closing");
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+    QCOMPARE(storedNote(), QStringLiteral("Typed before closing"));
+
+    openEditor("annotationEditNote");
+    if (QTest::currentTestFailed())
+        return;
+    const QString note = submitted ? QStringLiteral("Submitted before connecting USB")
+                                   : QString(HighlightStore::maxNoteUnits + 1, 'n');
+    type(note);
+    if (submitted) {
+        const auto sql = [&](const QString &statement) {
+            return storage::profileTransaction(fixture.paths.directory, [&](QSqlDatabase &db) {
+                return QSqlQuery(db).exec(statement);
+            });
+        };
+        QVERIFY(sql("CREATE TRIGGER refuse_note BEFORE INSERT ON entries "
+                    "BEGIN SELECT RAISE(ABORT,'test'); END"));
+        auto *save = qobject_cast<QPushButton *>(fixture.widget("noteSave"));
+        QVERIFY(save && save->isEnabled());
+        save->click();
+        // Queue behind the failed write without processing its GUI callback.
+        storage::RecordWriter writer;
+        QVERIFY(writer.writeNow([&] { return sql("DROP TRIGGER refuse_note"); }));
+        if (cancelClose) {
+            fixture.window.readerWindow()->close();
+            QTRY_VERIFY(fixture.visible("closeSaveReturn"));
+            QVERIFY(fixture.press("closeSaveReturn"));
+            QTRY_VERIFY(!fixture.visible("closeSaveError"));
+            // The session owns the retry. A second editor must not offer to discard it.
+            QVERIFY(!fixture.visible("noteEditor"));
+        }
+    }
+    bool released = false;
+    fixture.window.readerWindow()->prepareUsb([&] { released = true; }, true);
+    QTRY_VERIFY_WITH_TIMEOUT(released, 10000);
+    QCOMPARE(storedNote(), note.left(HighlightStore::maxNoteUnits));
+}
+
+// Checks that a tap or swipe outside the note editor asks before it drops unsaved text.
+void DesktopTests::annotationNoteDiscardQuestion()
+{
+    Fixture fixture(false);
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    QTRY_VERIFY(fixture.readingReady());
+    openPrologueBody(fixture);
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    const auto word = fixture.wordPoint(3);
+    QVERIFY(word.x() >= 0);
+    auto *reader = fixture.window.readerWindow();
+    const auto field = [&] { return qobject_cast<QTextEdit *>(fixture.widget("noteText")); };
+    const auto keyboardShown = [&] { return !platform::keyboardBounds(reader).isEmpty(); };
+    const auto tapOutside = [&](const char *dialog) {
+        return fixture.click(fixture.widget(dialog), QPoint(8, 8));
+    };
+    const auto storedNote = [&] {
+        const auto rows = fixture.stored("highlights.json", "highlights");
+        return rows.size() == 1 ? rows.first().toObject().value("note").toString() : QString();
+    };
+    const auto openEditor = [&](const char *action) {
+        return fixture.selectWord(page, word)
+                && QTest::qWaitFor([&] { return fixture.visible(action); }) && fixture.press(action)
+                && QTest::qWaitFor([&] { return fixture.visible("noteEditor") && field(); });
+    };
+    QVERIFY(fixture.startAnnotation(page, word));
+    QTRY_VERIFY(fixture.visible("annotationAddNote"));
+    QVERIFY(fixture.press("annotationAddNote"));
+    QTRY_VERIFY(fixture.visible("noteEditor") && field());
+
+    // Nothing was typed, so the tap closes the editor.
+    QVERIFY(tapOutside("noteEditor"));
+    QTRY_VERIFY(!fixture.visible("noteEditor"));
+    QVERIFY(!fixture.visible("noteDiscardQuestion"));
+
+    // Keep editing leaves the text, cursor and keyboard as they were.
+    QVERIFY(openEditor("annotationAddNote"));
+    const QPointer<QTextEdit> editor = field();
+    const auto typed = QStringLiteral("Typed text");
+    editor->setPlainText(typed);
+    auto cursor = editor->textCursor();
+    cursor.setPosition(5);
+    editor->setTextCursor(cursor);
+    const auto unchanged = [&] {
+        return editor && editor == field() && fixture.visible("noteEditor")
+                && editor->toPlainText() == typed && editor->textCursor().position() == 5
+                && editor->hasFocus() && !editor->isReadOnly() && keyboardShown();
+    };
+    QVERIFY(unchanged());
+    QVERIFY(tapOutside("noteEditor"));
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    QVERIFY(!editor->hasFocus());
+    QVERIFY(fixture.press("noteKeepEditing"));
+    QTRY_VERIFY(!fixture.visible("noteDiscardQuestion"));
+    QVERIFY(unchanged());
+
+    // A swipe asks as well. A tap outside the question keeps the text.
+    QVERIFY(fixture.drag(fixture.widget("noteEditor"), QPoint(4, 40), QPoint(160, 40)));
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    QVERIFY(tapOutside("noteDiscardQuestion"));
+    QTRY_VERIFY(!fixture.visible("noteDiscardQuestion"));
+    QVERIFY(unchanged());
+
+    // The question survives sleep and rotation, above the keyboard.
+    QVERIFY(tapOutside("noteEditor"));
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    reader->sleepReader();
+    reader->sleepViewReady();
+    QTRY_VERIFY(!reader->isVisible());
+    reader->prepareWake();
+    reader->wakeReader();
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    const auto size = reader->size();
+    fixture.window.findChild<QAction *>("desktopRotateDevice")->trigger();
+    QTRY_VERIFY(reader->size() != size && fixture.readingReady());
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    const auto *card =
+            static_cast<ui::ModalOverlay *>(fixture.widget("noteDiscardQuestion"))->card();
+    const QRect shown(card->mapTo(reader, QPoint()), card->size());
+    QVERIFY(reader->rect().contains(shown));
+    QVERIFY(shown.bottom() < platform::keyboardBounds(reader).top());
+    fixture.window.findChild<QAction *>("desktopRotateDevice")->trigger();
+    QTRY_VERIFY(reader->size() == size && fixture.readingReady());
+    QVERIFY(fixture.press("noteKeepEditing"));
+    QTRY_VERIFY(!fixture.visible("noteDiscardQuestion"));
+    QVERIFY(unchanged());
+
+    QVERIFY(tapOutside("noteEditor"));
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    QVERIFY(fixture.press("noteDiscard"));
+    QTRY_VERIFY(!fixture.visible("noteDiscardQuestion") && !fixture.visible("noteEditor"));
+    QVERIFY(!keyboardShown());
+    QVERIFY(storedNote().isEmpty());
+
+    // Cancel closes without a question.
+    QVERIFY(openEditor("annotationAddNote"));
+    field()->setPlainText(typed);
+    QVERIFY(fixture.press("noteCancel"));
+    QTRY_VERIFY(!fixture.visible("noteEditor"));
+    QVERIFY(!fixture.visible("noteDiscardQuestion"));
+    QVERIFY(storedNote().isEmpty());
+
+    // Closing the book while the question is open saves the text.
+    QVERIFY(openEditor("annotationAddNote"));
+    field()->setPlainText(typed);
+    QVERIFY(tapOutside("noteEditor"));
+    QTRY_VERIFY(fixture.visible("noteDiscardQuestion"));
+    reader->close();
+    QTRY_VERIFY(fixture.window.idle());
+    QCOMPARE(storedNote(), typed);
 }
 
 void DesktopTests::quickAnnotations_data()
@@ -256,8 +504,7 @@ void DesktopTests::quickAnnotations()
                     ->isChecked());
     QVERIFY(fixture.press("settingsAnnotationInteraction_quick"));
     QTRY_VERIFY(!fixture.visible("settingsAnnotationInteractionPopup"));
-    QCOMPARE(storage::readJson(fixture.paths.preferences()).value("annotation_interaction"),
-             QJsonValue("quick"));
+    QVERIFY(!storage::readJson(fixture.paths.preferences()).contains("annotation_interaction"));
     if (zen) {
         QVERIFY(fixture.press("settingsDisplay"));
         QTRY_VERIFY(fixture.visible("settingsZenMode"));
@@ -265,6 +512,8 @@ void DesktopTests::quickAnnotations()
     }
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel"));
+    QCOMPARE(storage::readJson(fixture.paths.preferences()).value("annotation_interaction"),
+             QJsonValue("quick"));
     if (!fixture.visible("readingMenuSettings"))
         QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(fixture.visible("readingMenuSettings"));
@@ -273,7 +522,14 @@ void DesktopTests::quickAnnotations()
         QVERIFY(!fixture.visible("navigationAnnotate"));
     }
     QVERIFY(!fixture.visible("readingMenuAnnotate"));
-    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press(zen ? "navigationBookmarks" : "readingMenuBookmarks"));
+    QVERIFY(fixture.press("annotationsTab"));
+    QTRY_VERIFY(fixture.visible("bookmarkListEmptyHint"));
+    QCOMPARE(labelText(fixture, "bookmarkListEmptyHint"),
+             strings::get("annotations.quick_empty_hint"));
+    QVERIFY(fixture.press("bookmarkListClose"));
+    if (fixture.visible("readingMenuControlsTop"))
+        QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(!fixture.visible("readingMenuControlsTop"));
 
     // Hold and drag selects several words, and release opens the menu.
@@ -340,6 +596,88 @@ void DesktopTests::quickAnnotations()
         QTRY_VERIFY(!fixture.visible("annotationPopover") && !annotate->isChecked());
         QVERIFY(page->annotationHandleRect(false).isEmpty());
     }
+}
+
+// Holding the initial drag past the last word keeps one editable selection.
+static void checkImmediateHighlightPageTurn(Fixture &fixture, ReadingPage *page, bool quick)
+{
+    const auto highlights = [&] { return fixture.stored("highlights.json", "highlights"); };
+    const auto before = highlights();
+    for (int i = 0; i < 3; ++i) {
+        QVERIFY(fixture.turnPage(1));
+        QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    }
+    const int origin = fixture.state().value("page").toInt();
+    const auto edges = fixture.pageEdges();
+    QVERIFY(edges.continuesAfter && edges.end.visible);
+    const auto start = fixture.wordPoint();
+    const auto pastEnd = [&](const AnnotationPageEdges &bounds) {
+        return (bounds.end.first + bounds.end.last) / 2 + bounds.end.outward * ui::px(20)
+                + QPoint(0, page->topHeight());
+    };
+    // Try both the end of the last line and the bottom corner below it.
+    const auto beyond = quick
+            ? QPoint(page->width() - ui::px(10), page->height() - page->bottomHeight() - ui::px(10))
+            : pastEnd(edges);
+    auto *canvas = fixture.window.findChild<QGraphicsView *>();
+    auto *reader = fixture.window.readerWindow();
+    const auto map = [&](QPoint point) { return canvas->mapFromScene(page->mapTo(reader, point)); };
+    QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, map(start));
+    QTRY_VERIFY(!page->annotationHandleRect(false).isEmpty());
+    // Move within the corner before the worker can resolve the first point.
+    const auto gate = holdEngine();
+    if (quick)
+        QTest::mouseMove(canvas->viewport(), map(beyond) - QPoint(2, 0));
+    QTest::mouseMove(canvas->viewport(), map(beyond));
+    gate->release.release();
+    const bool turned = QTest::qWaitFor([&] {
+        return fixture.state().value("page").toInt() == origin + 1
+                && !fixture.state().value("busy").toBool()
+                && !fixture.state().value("annotation_dragging").toBool();
+    });
+    QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, map(beyond));
+    QVERIFY(turned);
+    QCOMPARE(highlights(), before);
+    const auto destination = fixture.pageEdges();
+    QVERIFY(!destination.first.rectangles.isEmpty());
+    const auto firstWord = destination.first.rectangles.first().center();
+    QTRY_VERIFY(page->annotationContains(firstWord));
+    QTRY_VERIFY(!page->annotationHandleRect(false).isEmpty());
+    if (quick)
+        QTRY_VERIFY(fixture.visible("annotationSave"));
+    const auto grip = page->annotationHandleRect(false).center();
+    const auto offset =
+            grip - fixture.selectionHandleTarget(firstWord + QPoint(0, page->topHeight()), false);
+    const auto laterWord = fixture.wordPoint(1) - QPoint(0, page->topHeight());
+    QVERIFY(fixture.drag(page, grip, fixture.wordPoint(3) + offset));
+    QTRY_VERIFY(page->annotationContains(laterWord));
+    QTRY_VERIFY(fixture.visible("annotationSave"));
+    QVERIFY(fixture.press("annotationSave"));
+    QTRY_COMPARE(highlights().size(), before.size() + 1);
+    const auto passage = highlights().last().toObject().value("text").toString();
+    QVERIFY(passage.contains(edges.last.text));
+    QVERIFY(passage.contains(destination.first.text));
+    QTRY_VERIFY(page->annotationHandleRect(false).isEmpty());
+
+    // A quick release in the same margin still saves through the last word.
+    QVERIFY(destination.continuesAfter && destination.end.visible);
+    if (quick) {
+        QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          map(fixture.wordPoint(12)));
+        QTRY_VERIFY(!page->annotationHandleRect(false).isEmpty());
+        const auto pending = holdEngine();
+        QTest::mouseMove(canvas->viewport(), map(beyond));
+        QTest::mouseMove(canvas->viewport(), map(pastEnd(destination)));
+        QTest::mouseMove(canvas->viewport(), map(beyond));
+        QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, map(beyond));
+        pending->release.release();
+    } else {
+        QVERIFY(fixture.drag(page, fixture.wordPoint(12), pastEnd(destination), true));
+    }
+    QTRY_COMPARE(highlights().size(), before.size() + 2);
+    QCOMPARE(fixture.state().value("page").toInt(), origin + 1);
+    QCOMPARE(highlights().last().toObject().value("end").toString(), destination.last.end);
+    QVERIFY(!fixture.visible("annotationPopover"));
 }
 
 void DesktopTests::annotationImmediatelySaveHighlight_data()
@@ -424,6 +762,21 @@ void DesktopTests::annotationImmediatelySaveHighlight()
     QCOMPARE(automatic.value("color"), manual.value("color"));
     QCOMPARE(automatic.value("style"), manual.value("style"));
 
+    // Lookup uses the whole saved passage without applying a pending style change.
+    QVERIFY(fixture.selectWord(page, later));
+    QTRY_VERIFY(fixture.visible("selectionLookup"));
+    QVERIFY(fixture.press("annotationStyle_underline"));
+    QVERIFY(fixture.press("selectionLookup"));
+    QTRY_VERIFY(fixture.visible("dictionary"));
+    QCOMPARE(fixture.widget("dictionary")->accessibleName(),
+             strings::get("dictionary_panel.definition_for")
+                     .arg(automatic.value("text").toString().simplified()));
+    QVERIFY(!fixture.visible("annotationPopover"));
+    QVERIFY(fixture.dismissDictionary());
+    QTRY_COMPARE(annotate->isChecked(), !quick);
+    QVERIFY(page->annotationHandleRect(false).isEmpty());
+    QCOMPARE(highlights(), saved);
+
     QVERIFY(fixture.selectWord(page, later));
     QTRY_VERIFY(fixture.visible("annotationEdit"));
     QVERIFY(fixture.press("annotationEdit"));
@@ -435,6 +788,25 @@ void DesktopTests::annotationImmediatelySaveHighlight()
     QCOMPARE(highlights(), saved);
     QVERIFY(fixture.press("annotationCancel"));
     QCOMPARE(highlights(), saved);
+
+    // A single held word also saves immediately, with lookup on the next hold.
+    const auto single = fixture.wordPoint(3);
+    QVERIFY(single.x() >= 0);
+    QVERIFY(fixture.selectWord(page, single));
+    QTRY_COMPARE(highlights().size(), 3);
+    QTRY_COMPARE(annotate->isChecked(), !quick);
+    const auto words = highlights();
+    QVERIFY(fixture.selectWord(page, single));
+    QTRY_VERIFY(fixture.visible("selectionLookup"));
+    QVERIFY(fixture.press("selectionLookup"));
+    QTRY_VERIFY(fixture.visible("dictionary"));
+    QCOMPARE(labelText(fixture, "dictionaryWord"),
+             words.last().toObject().value("text").toString());
+    QVERIFY(fixture.dismissDictionary());
+    QCOMPARE(highlights(), words);
+
+    checkImmediateHighlightPageTurn(fixture, page, quick);
+    QTRY_COMPARE(annotate->isChecked(), !quick);
 }
 
 void DesktopTests::annotationSelection_data()
@@ -471,6 +843,12 @@ void DesktopTests::annotationSelection()
     QTRY_VERIFY(!fixture.visible("readingMenuControlsTop"));
     QVERIFY(!fixture.visible("annotationHeader"));
     const int bodyPage = fixture.state().value("page").toInt();
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("readingMenuControlsTop"));
+    latePageTap(page, QPoint(page->width() * 3 / 4, page->height() / 2));
+    QTRY_VERIFY(!fixture.visible("readingMenuControlsTop"));
+    QVERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(fixture.state().value("page").toInt(), bodyPage);
     QVERIFY(fixture.turnPage(-1));
     QTRY_VERIFY(fixture.state().value("page").toInt() < bodyPage
                 && !fixture.state().value("busy").toBool());
@@ -495,8 +873,9 @@ void DesktopTests::annotationSelection()
     QTRY_VERIFY(!fixture.state().value("annotation_dragging").toBool());
     QVERIFY2(page->annotationContains(through.center() - QPoint(0, page->topHeight())),
              "Dragging before the line's first word must include through");
-    QVERIFY(fixture.click(page, division.center()));
+    latePageTap(page, division.center());
     QTRY_VERIFY(fixture.visible("annotationCancel"));
+    QVERIFY(page->annotationContains(through.center() - QPoint(0, page->topHeight())));
     QVERIFY(fixture.press("annotationCancel"));
     QVERIFY(fixture.turnPage(1));
     QTRY_VERIFY(fixture.state().value("page").toInt() == bodyPage

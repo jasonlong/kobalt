@@ -1,3 +1,4 @@
+#include "ui/dialogs/notice_modal.h"
 #include "kosync_notice.h"
 #include "ui/controls/icons.h"
 #include "ui/style/look.h"
@@ -52,12 +53,12 @@ KosyncNotice::KosyncNotice(QWidget *parent)
     });
 }
 
-void KosyncNotice::complete()
+void KosyncNotice::complete(const QString &message)
 {
     if (successTimer.isActive())
         return;
     heading->setText(strings::get("kosync.completed"));
-    descriptionLabel()->setText(strings::get("kosync.up_to_date"));
+    descriptionLabel()->setText(message.isEmpty() ? strings::get("kosync.up_to_date") : message);
     const int size = statusIcon->width();
     statusIcon->setPixmap(
             ui::controlIcon(ui::ControlIcon::Check,

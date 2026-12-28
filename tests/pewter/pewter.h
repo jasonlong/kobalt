@@ -25,9 +25,11 @@ struct Call
 struct Options
 {
     bool sleepShowCover = true, sleepFullScreen = false, sleepInfo = true;
+    bool stylusEnabled = false;
     bool sleeping = false; // N3PowerWorkflowManager::sleeping
     bool tolino = false; // Device::isTolino
     bool claraColour = false, claraBW = false;
+    bool invalidLocation = false, emptyTeng = false;
     bool beginFails = false; // DatabaseAdapter::beginTransaction refuses
     bool updateFails = false; // VolumeManager::updateFields refuses
     bool commitFails = false; // DatabaseAdapter::endTransaction(commit) rolls back
@@ -42,6 +44,7 @@ struct Options
 // the call log. Call it on the main thread after the application exists.
 void start(const QString &directory);
 Options &options();
+void deliverBookmark(const QVariantMap &row);
 
 const QList<Call> &calls();
 QList<QByteArray> callNames();

@@ -16,6 +16,7 @@
 #include "publication/page_estimate.h"
 #include "publication/resource_server.h"
 #include "plain_archive.h"
+#include "page_checksum.h"
 #include <QDir>
 #include <QEventLoop>
 #include <QTemporaryDir>
@@ -866,13 +867,7 @@ Shown shown(Reader &reader, const QString &detail)
     result.position = model.pageStart(page);
     result.location = locationText(model, result.position);
     const QImage image = model.image(page);
-    result.checksum = QString::fromLatin1(
-            QCryptographicHash::hash(
-                    QByteArray::fromRawData(reinterpret_cast<const char *>(image.constBits()),
-                                            int(image.sizeInBytes())),
-                    QCryptographicHash::Md5)
-                    .toHex()
-                    .left(8));
+    result.checksum = test::pageChecksum(image);
     const auto end = page + 1 < model.pages() ? model.pageStart(page + 1) : QString();
     if (!end.isEmpty())
         result.words = model.textRange(result.position, end).text.simplified().left(40);
@@ -1107,13 +1102,16 @@ Action pagesOfOtherSlice()
                     return "error: cannot return to first slice";
                 const auto fromFirst = model.pagesOf({ first, later });
                 const bool laterKnown = fromFirst.value(1, -1) >= 0;
-                if (fromFirst.value(0, -1) < 0 || laterKnown == fast)
+                if (fromFirst.value(0, -1) < 0 || (!fast && !laterKnown)
+                    || (laterKnown && model.pageStart(fromFirst[1]) != later))
                     return "error: later slice aliases a current page";
                 if (!model.goTo(later))
                     return "error: cannot return to later slice";
                 const auto fromLater = model.pagesOf({ first, later });
                 const bool firstKnown = fromLater.value(0, -1) >= 0;
-                if (fromLater.value(1, -1) < 0 || firstKnown == fast)
+                // One layout can hold both places. The page must then be right.
+                if (fromLater.value(1, -1) < 0 || (!fast && !firstKnown)
+                    || (firstKnown && model.pageStart(fromLater[0]) != first))
                     return "error: earlier slice aliases a current page";
                 return "only positions with a layout have pages";
             } };
@@ -1383,8 +1381,8 @@ Action sessionLists()
                 go(chapters[8].position);
                 go(chapters[4].position);
                 bool saved = false;
-                highlights.save(hits.first().start, hits.first().end, {}, [&](bool ok) {
-                    require(ok, "Cannot save session highlight");
+                highlights.save(hits.first().start, hits.first().end, {}, [&](const QString &id) {
+                    require(!id.isEmpty(), "Cannot save session highlight");
                     saved = true;
                 });
                 wait("highlight save", [&] { return saved && !highlights.saving(); });
@@ -1720,17 +1718,11 @@ Action adjacentPagePreviews()
                             && preview.ranges.value(0)
                                     != model.rangeRects(ranges[0].first, ranges[0].second))
                             complete = false;
-                        const auto checksum =
-                                QCryptographicHash::hash(
-                                        QByteArray::fromRawData(reinterpret_cast<const char *>(
-                                                                        preview.image.constBits()),
-                                                                int(preview.image.sizeInBytes())),
-                                        QCryptographicHash::Md5)
-                                        .toHex();
+                        const auto checksum = test::pageChecksum(preview.image);
                         rows.append(QString("%1/%2 %3 %4")
                                             .arg(step)
                                             .arg(direction)
-                                            .arg(preview.position, QString::fromLatin1(checksum)));
+                                            .arg(preview.position, checksum));
                     }
                 };
                 record(0);
@@ -2203,14 +2195,15 @@ void pixelChangeKeepsPreparedBook()
             "Cannot jump to the middle of the book");
     require(reader.prepareFullDocument({}) == Engine::FullDocument::Ready,
             "Cannot prepare the whole book");
-    const appearance::Patch pixels(QJsonObject{ { "dark_mode", true }, { "weight_steps", 2 } });
+    const appearance::Patch pixels(QJsonObject{
+            { "dark_mode", true }, { "weight_steps", 2 }, { "ruled_lines", "dotted" } });
     require(reader.applyAppearance(pixels) && whole.applyAppearance(pixels),
-            "Cannot apply dark mode and an outline thickness");
+            "Cannot apply dark mode, an outline thickness and ruled lines");
     require(reader.fullDocumentReady(), "A pixel-only change dropped the built whole book");
     require(reader.setChapterMode(false, {}, {}), "Cannot adopt the kept whole book");
     require(whole.goTo(reader.position())
                     && reader.image(reader.page()) == whole.image(whole.page()),
-            "The kept whole book did not take dark mode and the outline thickness");
+            "The kept whole book did not take the changed pixels");
 }
 
 // The exact Book Page field keeps its main-text offset when Hybrid adopts the whole book.
@@ -2299,11 +2292,7 @@ void headingMarginsAtSliceStarts()
     large["font_pixels"] = 200;
     const auto signature = [](EngineDocument &reader) {
         const QImage image = reader.image(reader.page()).convertToFormat(QImage::Format_RGB32);
-        QCryptographicHash hash(QCryptographicHash::Md5);
-        for (int row = 0; row < image.height(); ++row)
-            hash.addData(QByteArray::fromRawData(
-                    reinterpret_cast<const char *>(image.constScanLine(row)), image.width() * 4));
-        return reader.pageStart(reader.page()) + ' ' + QString::fromLatin1(hash.result().toHex());
+        return reader.pageStart(reader.page()) + ' ' + test::pageChecksum(image);
     };
     // The pages of spine item `item`, from its first page forward, then
     // from its last page backward.
@@ -2392,11 +2381,7 @@ void reversePreparedGroups()
             readFile(QStringLiteral(KOBALT_TEST_FIXTURES) + "/trevelyans-type-tester.kepub.epub");
     const auto signature = [](EngineDocument &reader) {
         const QImage image = reader.image(reader.page()).convertToFormat(QImage::Format_RGBA8888);
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        for (int row = 0; row < image.height(); ++row)
-            hash.addData(QByteArray::fromRawData(
-                    reinterpret_cast<const char *>(image.constScanLine(row)), image.width() * 4));
-        return qMakePair(reader.pageStart(reader.page()), hash.result());
+        return qMakePair(reader.pageStart(reader.page()), test::pageChecksum(image));
     };
     for (int columns : { 1, 2 }) {
         EngineDocument reader(test::readerFonts());
@@ -2410,7 +2395,7 @@ void reversePreparedGroups()
                               { "line_spacing_version", 1 } },
                             &error),
                 qPrintable(error));
-        QVector<QPair<QString, QByteArray>> visited;
+        QVector<QPair<QString, QString>> visited;
         do {
             reader.prepareAhead([] { return true; });
             visited.append(signature(reader));

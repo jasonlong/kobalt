@@ -1,3 +1,4 @@
+#include "ui/controls/page_scrubber.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -47,6 +48,99 @@ void DesktopTests::pinnedBookmarks()
     QFETCH(int, preset);
     QFETCH(bool, dark);
     checkPinnedBookmarks(preset, dark);
+}
+
+void DesktopTests::bookmarkActionsOnReopen_data()
+{
+    QTest::addColumn<bool>("dismiss");
+    QTest::newRow("keep-open") << false;
+    QTest::newRow("dismiss") << true;
+}
+
+// A saved bookmark resolves while the action menu is open or after the reader dismissed it.
+void DesktopTests::bookmarkActionsOnReopen()
+{
+    QFETCH(bool, dismiss);
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(fixture.readingReady());
+    openPrologueBody(fixture);
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(page);
+    QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
+    QTRY_COMPARE(fixture.stored("bookmarks.json", "bookmarks").size(), 1);
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+
+    // Open the menu before the event loop delivers the saved bookmark's page.
+    connect(&fixture.window, &desktop::Window::bookOpened, &fixture.window, [&] {
+        QCOMPARE(fixture.state().value("bookmark_count").toInt(), 1);
+        QVERIFY(fixture.state().value("bookmark_pages").toArray().isEmpty());
+        QVERIFY(fixture.press("readingPage"));
+        QVERIFY(fixture.press("readingMenuBookmarks"));
+        QVERIFY(fixture.press("annotationMore"));
+        QVERIFY(fixture.visible("bookmarkPagesPending"));
+        QVERIFY(!fixture.widget("bookmarkPagesPending")->isEnabled());
+        if (dismiss)
+            QVERIFY(fixture.click(fixture.widget("bookmarkActions"), QPoint(5, 5)));
+    });
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.state().value("bookmarked").toBool());
+    if (dismiss) {
+        QVERIFY(!fixture.visible("bookmarkActions"));
+        return;
+    }
+    QVERIFY(fixture.visible("bookmarkRemoveCurrent"));
+    QVERIFY(fixture.press("bookmarkRemoveCurrent"));
+    QTRY_COMPARE(fixture.state().value("bookmark_count").toInt(), 0);
+}
+
+// A failed bookmark save clears the ribbon and reports the error. A second tap saves exactly once.
+void DesktopTests::bookmarkSaveRetry()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(fixture.readingReady());
+    openPrologueBody(fixture);
+    const auto position = fixture.state().value("position");
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(page && !page->bookmarked);
+    const auto sql = [&](const QString &statement) {
+        return storage::profileTransaction(fixture.paths.directory, [&](QSqlDatabase &db) {
+            return QSqlQuery(db).exec(statement);
+        });
+    };
+    QVERIFY(sql("CREATE TRIGGER refuse_bookmark BEFORE INSERT ON entries "
+                "BEGIN SELECT RAISE(ABORT,'bookmark'); END"));
+    const auto cleanup = qScopeGuard([&] { sql("DROP TRIGGER IF EXISTS refuse_bookmark"); });
+    QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
+    QTRY_VERIFY(fixture.visible("bookmarkErrorConfirm"));
+    QCOMPARE(labelText(fixture, "bookmarkErrorMessage"), strings::get("bookmarks.save_failed"));
+    QCOMPARE(fixture.state().value("position"), position);
+    QCOMPARE(fixture.state().value("bookmark_count").toInt(), 0);
+    QVERIFY(!page->bookmarked);
+    QVERIFY(fixture.stored("bookmarks.json", "bookmarks").isEmpty());
+    QVERIFY(fixture.press("bookmarkErrorConfirm"));
+    QTRY_VERIFY(!fixture.visible("bookmarkError"));
+    QVERIFY(sql("DROP TRIGGER refuse_bookmark"));
+    QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
+    QTRY_COMPARE(fixture.stored("bookmarks.json", "bookmarks").size(), 1);
+    QTRY_VERIFY(page->bookmarked);
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.readingReady());
+    QCOMPARE(fixture.state().value("position"), position);
+    QCOMPARE(fixture.state().value("bookmark_count").toInt(), 1);
+    QTRY_VERIFY(fixture.state().value("bookmarked").toBool());
 }
 
 void DesktopTests::bookmarks()
@@ -180,8 +274,7 @@ void DesktopTests::bookmarkMerge()
     QTRY_COMPARE(fixture.state().value("bookmark_count").toInt(), 1);
     QTRY_COMPARE(fixture.stored("bookmarks.json", "bookmarks").size(), 1);
     QTRY_VERIFY(fixture.state().value("bookmarked").toBool());
-    QTRY_VERIFY(!fixture.visible("readingMenuControlsTop")
-                && fixture.widget("readingMenuGraph")->isEnabled());
+    QTRY_VERIFY(fixture.readingReady());
     QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
     QTRY_COMPARE(fixture.state().value("bookmark_count").toInt(), 0);
     QTRY_VERIFY(fixture.stored("bookmarks.json", "bookmarks").isEmpty());
@@ -259,4 +352,48 @@ void DesktopTests::bookmarkReturn()
     QCOMPARE(fixture.widget("scrubberReturn")->property("text").toString(),
              strings::get("reader.return_page").arg("I"));
     QVERIFY(used != strings::get("reader.return_page").arg("I"));
+}
+
+// Checks that a pin name typed before sleep is still in the editor after waking, and can be saved.
+void DesktopTests::bookmarkPinEditorSurvivesSleep()
+{
+    Fixture fixture(false);
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    QTRY_VERIFY(fixture.readingReady());
+    openPrologueBody(fixture);
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
+    QTRY_COMPARE(fixture.stored("bookmarks.json", "bookmarks").size(), 1);
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuBookmarks"));
+    QVERIFY(fixture.bookmarkAction("bookmarkPin"));
+    QTRY_VERIFY(fixture.visible("pinName"));
+    const QPointer<QLineEdit> input = qobject_cast<QLineEdit *>(fixture.widget("pinName"));
+    input->setText("Typed before sleep");
+    auto *reader = fixture.window.readerWindow();
+    reader->sleepReader();
+    reader->sleepViewReady();
+    QTRY_VERIFY(!reader->isVisible());
+    reader->prepareWake();
+    reader->wakeReader();
+    QTRY_VERIFY(fixture.visible("bookmarkList"));
+    QVERIFY(fixture.visible("pinEditor"));
+    QVERIFY(input);
+    QCOMPARE(input->text(), QStringLiteral("Typed before sleep"));
+    QVERIFY(fixture.press("pinSave"));
+    QTRY_VERIFY(!fixture.visible("pinEditor"));
+    QTRY_COMPARE(fixture.stored("bookmarks.json", "bookmarks")
+                         .first()
+                         .toObject()
+                         .value("name")
+                         .toString(),
+                 QStringLiteral("Typed before sleep"));
+    // Leaving Bookmarks still closes an editor that is open.
+    QVERIFY(fixture.bookmarkAction("bookmarkPin"));
+    QTRY_VERIFY(fixture.visible("pinEditor"));
+    fixture.widget("bookmarkList")->hide();
+    QVERIFY(!fixture.visible("pinEditor"));
 }

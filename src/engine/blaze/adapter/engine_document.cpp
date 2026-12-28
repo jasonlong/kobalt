@@ -1,5 +1,6 @@
 #include "column_view.h"
 #include "assets/bundled_fonts.h"
+#include "assets/font_discovery.h"
 #include <cmath>
 #include "render/image_damage.h"
 #include "support/qt_compat.h"
@@ -8,7 +9,9 @@
 #include "reader_locations.h"
 #include <QDir>
 #include "engine/engine_worker.h"
+#include "engine/interface_fonts.h"
 #include "reader_source.h"
+#include "stop_point.h"
 #include "publication/font_limits.h"
 #include "publication/image_policy.h"
 #include "publication/resource_cache.h"
@@ -21,6 +24,7 @@
 #include "font_weight.h"
 #include "render/page_refresh_regions.h"
 #include "render/page_content.h"
+#include "render/ruled_lines.h"
 #include "page_pixels.h"
 #include <QCryptographicHash>
 #include <QFile>
@@ -42,17 +46,27 @@
 #  include <koblaze.h>
 #endif
 #include <lvfntman.h>
+#include <lvfontmetadata.h>
 #include <fb2def.h>
 #include <lvrend.h>
 #include <hyphman.h>
 #include <textlang.h>
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <atomic>
 #include <zlib.h>
 
 namespace kobalt {
 namespace {
+// The session limits margins by screen size. Here the page can be shorter
+// than the screen, e.g. in landscape with a footer. Keep the old allowance
+// for narrow engine previews and let ColumnView fit their columns.
+int pageMarginBound(int width)
+{
+    return qMax(readingPixels(120), qRound(width / 4.0));
+}
+
 std::atomic<unsigned> liveDocuments{ 0 };
 bool fontsReady = false;
 EngineFontInputs activeFonts;
@@ -68,11 +82,37 @@ bool fontFacesReady = false, fontCatalogReady = false;
 struct FontDiscovery
 {
     QByteArray stamp;
+    QMap<QString, QByteArray> digests;
     QVector<ReadingFont> fonts;
     QMap<QString, std::shared_ptr<const LVFontFace>> metadata;
 };
 
 FontDiscovery lastDiscovery;
+
+struct BundledFace
+{
+    const char *digest;
+    const char *family;
+    FontWeightAxis weight;
+    FontOpticalSizeAxis optical;
+    LVFontMetadata metadata;
+
+    FontDescription description() const { return { QString::fromUtf8(family), weight, optical }; }
+};
+
+const BundledFace *bundledFace(const QByteArray &digest)
+{
+    if (digest.size() != 64)
+        return nullptr;
+    static constexpr BundledFace faces[] = {
+#include "bundled_font_data.inc"
+    };
+    const auto found = std::lower_bound(std::begin(faces), std::end(faces), digest,
+                                        [](const BundledFace &face, const QByteArray &value) {
+                                            return qstrcmp(face.digest, value.constData()) < 0;
+                                        });
+    return found != std::end(faces) && digest == found->digest ? found : nullptr;
+}
 
 QString qstring(const lString32 &s)
 {
@@ -246,6 +286,53 @@ public:
         setSmoothScalingImages(smooth);
     }
 
+    // Only a single, full-width page can draw directly in Qt's format.
+    // Other surfaces include clipped columns and previews used by the engine.
+    bool tryTextPage = false;
+    mutable bool untouched = false;
+    lUInt32 clearedTo = 0;
+
+    bool textPageReady() const { return opaqueGray; }
+
+    void Clear(lUInt32 color) override
+    {
+        opaqueGray = false;
+        if (tryTextPage && color == 0xffffff && _rowsize == _dx * 4) {
+            std::fill_n(reinterpret_cast<QRgb *>(_data), size_t(_dx) * _dy,
+                        dark ? 0xff000000U : 0xffffffffU);
+            opaqueGray = true;
+        } else {
+            LVColorDrawBuf::Clear(color);
+        }
+        clearedTo = color;
+        untouched = true;
+    }
+
+    // Painting the paper color on an untouched page changes nothing.
+    void FillRect(int x0, int y0, int x1, int y1, lUInt32 color) override
+    {
+        if (untouched && color == clearedTo)
+            return;
+        LVColorDrawBuf::FillRect(x0, y0, x1, y1, color);
+    }
+
+    // Every other drawing operation gets its pixels through GetScanLine.
+    // Return the entire page to CREngine's format before exposing even one
+    // row. Image blending treats Qt's opaque alpha as transparent.
+    lUInt8 *GetScanLine(int y) const override
+    {
+        untouched = false;
+        if (opaqueGray) {
+            opaqueGray = false;
+            const quint32 mask = dark ? 0xffffffffU : 0xff000000U;
+            auto *pixels = reinterpret_cast<QRgb *>(_data);
+            const size_t count = size_t(_dx) * _dy;
+            for (size_t i = 0; i < count; ++i)
+                pixels[i] ^= mask;
+        }
+        return LVColorDrawBuf::GetScanLine(y);
+    }
+
     void SetTextColor(lUInt32 color) override
     {
         LVColorDrawBuf::SetTextColor(normalizeTextColors ? 0 : color);
@@ -257,6 +344,74 @@ public:
 
     void OnTableDrawn() override { hasTable = true; }
 
+    // `column` is the text column on this buffer. `area` is where page-wide
+    // rules may go. It can extend past the sides of a column's buffer, into the
+    // outer margins of the page that the buffer is a part of.
+    void setRuledLines(const render::RuledLines &lines, const QRect &column, const QRect &area)
+    {
+        ruledLines = lines;
+        textColumn = column;
+        ruledArea = area;
+    }
+
+    bool WantsTextLines() const override { return ruledLines.visible(); }
+
+    void OnTextLine(const lvTextLine &line) override
+    {
+        if (line.block != ruledBlock) {
+            ruledBlock = line.block;
+            ruleExtent = blockRuleExtent(line.block);
+            // Rule where the font draws an underline, so a link covers the
+            // rule instead of adding a second line next to it. Keep fonts
+            // with unusual metrics close to the letters.
+            const auto font = line.block->getFont();
+            const int size = font.isNull() ? 0 : font->getSize();
+            ruleGap = font.isNull()
+                    ? 1
+                    : qBound(qMax(1, size / 24), font->getUnderlineOffset(), qMax(1, size / 5));
+        }
+        if (ruleExtent == RuleExtent::None)
+            return;
+        using Width = render::RuledLines::Width;
+        lvRect clip;
+        GetClipRect(&clip);
+        QRect bounds = QRect(clip.left, clip.top, clip.width(), clip.height())
+                               .intersected(QRect(0, 0, _dx, _dy));
+        int start = line.start, end = line.end;
+        if (ruledLines.width == Width::Text) {
+            start = line.textStart;
+            end = line.textEnd;
+        } else if (ruleExtent == RuleExtent::Column) {
+            const bool wide = ruledLines.width == Width::Page;
+            const auto &span = wide ? ruledArea : textColumn;
+            if (!line.startAtFloat)
+                start = line.vertical ? span.top() : span.left();
+            if (!line.endAtFloat)
+                end = line.vertical ? span.bottom() + 1 : span.right() + 1;
+            // The engine clips to the text. Only the ends of a rule may leave it.
+            if (wide && line.vertical)
+                bounds = QRect(bounds.left(), span.top(), bounds.width(), span.height());
+            else if (wide)
+                bounds = QRect(span.left(), bounds.top(), span.width(), bounds.height());
+        }
+        const int thickness = ruledLines.thickness;
+        // Away from the text is down, or left in vertical text.
+        const int edge = line.vertical ? line.edge - ruledLines.offset
+                                       : line.edge + ruleGap + ruledLines.offset;
+        const QRect rule = (line.vertical ? QRect(edge, start, thickness, end - start)
+                                          : QRect(start, edge, end - start, thickness))
+                                   .intersected(bounds);
+        if (rule.isEmpty())
+            return;
+        untouched = false;
+        const QRgb gray = ruledLines.ink();
+        // A text page is in Qt's format already. Other pages are converted at the end.
+        const QRgb ink = opaqueGray ? 0xff000000U | (dark ? gray ^ 0x00ffffffU : gray) : gray;
+        const int left = qMin(0, ruledArea.left());
+        render::paintRule(_data + 4 * left, _rowsize, rule.translated(-left, 0), line.vertical,
+                          ruledLines, ink);
+    }
+
     // The source of deferred images, to tell a placeholder from the picture.
     void setResources(ResourceCache *source) { resources = source; }
 
@@ -264,6 +419,7 @@ public:
     int visibleImages = 0;
     bool hasImages = false, hasText = false, hasUnsupportedFormatting = false;
     QVector<QRect> imageRegions;
+    QVector<ImagePlaceholder> placeholders;
     using LVColorDrawBuf::Draw;
 
     void Draw(int x, int y, const lUInt8 *bitmap, int width, int height,
@@ -288,6 +444,16 @@ public:
         const bool invertInk =
                 dark && (preserveContrast ? neutral : !neutral && !hasVisibleColor(color));
         const lUInt32 ink = normalizeTextColors ? 0 : invertInk ? color ^ 0x00ffffffU : color;
+        // Let CREngine handle clipping and its partial glyph policy.
+        if (opaqueGray && ink == 0 && width > 0 && height > 0 && x >= clip.left && y >= clip.top
+            && qint64(x) + width <= clip.right && qint64(y) + height <= clip.bottom) {
+            untouched = false;
+            for (int row = 0; row < height; ++row) {
+                auto *pixels = reinterpret_cast<QRgb *>(_data + size_t(y + row) * _rowsize);
+                pagePixels::drawBlack(pixels + x, bitmap + size_t(row) * width, width, dark);
+            }
+            return;
+        }
         LVColorDrawBuf::Draw(x, y, bitmap, width, height, &ink);
     }
 
@@ -382,14 +548,52 @@ public:
         // option instead blends transparency against a white background.
         if (dark)
             InvertRect(x, y, x + width, y + height);
+        const quint64 beforeDraw = resources ? resources->unreadyImageRequests() : 0;
         LVColorDrawBuf::Draw(image, x, y, width, height, dither);
+        if (resources && resources->unreadyImageRequests() != beforeDraw && right > left
+            && bottom > top && placeholders.size() < 128)
+            placeholders.append({ QRect(int(left), int(top), int(right - left), int(bottom - top)),
+                                  resources->failedImageIndex() });
         hasUnsupportedFormatting |= unsupportedImage && imageHasVisiblePixels;
         if (dark)
             InvertRect(x, y, x + width, y + height);
     }
 
 private:
+    enum class RuleExtent { None, Paragraph, Column };
+
+    // Tables and ruby have a layout of their own, and a float stands beside the
+    // lines of the page, such as a drop cap. They get no rules. Text in a box
+    // or a flex item keeps its rules inside its own width.
+    static RuleExtent blockRuleExtent(ldomNode *block)
+    {
+        auto extent = RuleExtent::Column;
+        for (auto *node = block; node && !node->isRoot(); node = node->getParentNode()) {
+            const auto style = node->getStyle();
+            if (style.isNull() || node->isNodeName("body"))
+                break;
+            if (node->getRendMethod() == erm_table || node->isFloatingBox())
+                return RuleExtent::None;
+            const bool background = style->background_color.type == css_val_color
+                    && !IS_COLOR_FULLY_TRANSPARENT(style->background_color.value);
+            RenderRectAccessor fmt(node);
+            if (background || css_is_flex(style->display)
+                || RENDER_RECT_HAS_FLAG(fmt, ORTHOGONAL_BOX)
+                || (node->isBoxingInlineBox() && !node->isEmbeddedBlockBoxingInlineBox(true))
+                || measureBorder(node, 0) || measureBorder(node, 1) || measureBorder(node, 2)
+                || measureBorder(node, 3))
+                extent = RuleExtent::Paragraph;
+        }
+        return extent;
+    }
+
+    render::RuledLines ruledLines;
+    QRect textColumn, ruledArea;
+    int ruleGap = 0;
+    const ldomNode *ruledBlock = nullptr;
+    RuleExtent ruleExtent = RuleExtent::None;
     QSize pageSize;
+    mutable bool opaqueGray = false;
     bool imageRegionsFull = false;
     bool unsupportedSource = false;
     bool imageHasVisiblePixels = false;
@@ -506,22 +710,29 @@ qint64 totalMemoryKib(const QByteArray &meminfo)
 
 qint64 availableMemoryKib(const QByteArray &meminfo)
 {
-    qint64 available = -1;
     qint64 free = -1;
+    qint64 inactiveFile = 0;
     for (const auto &line : meminfo.split('\n')) {
+        const auto readKib = [&] {
+            bool ok = false;
+            const auto fields = line.mid(line.indexOf(':') + 1).simplified();
+            const auto value = fields.split(' ').value(0).toLongLong(&ok);
+            return ok && value >= 0 ? value : qint64(-1);
+        };
         if (line.startsWith("MemAvailable:")) {
-            bool ok = false;
-            const qint64 value = line.mid(13).simplified().split(' ').value(0).toLongLong(&ok);
-            if (ok && value >= 0)
-                available = value;
+            const auto available = readKib();
+            if (available >= 0)
+                return available;
         } else if (line.startsWith("MemFree:")) {
-            bool ok = false;
-            const qint64 value = line.mid(8).simplified().split(' ').value(0).toLongLong(&ok);
-            if (ok && value >= 0)
-                free = value;
+            free = readKib();
+        } else if (line.startsWith("Inactive(file):")) {
+            inactiveFile = readKib();
         }
     }
-    return available >= 0 ? available : free;
+    // Older kernels omit MemAvailable. Count only inactive file pages as reclaimable.
+    if (free < 0 || inactiveFile < 0 || inactiveFile > std::numeric_limits<qint64>::max() - free)
+        return free;
+    return free + inactiveFile;
 }
 
 qint64 processRssKib(const QByteArray &status)
@@ -677,6 +888,14 @@ std::unique_ptr<Engine> createEngine(EngineFontInputs fonts)
     return std::make_unique<EngineDocument>(std::move(fonts));
 }
 
+QVector<ReadingFont> discoverInterfaceFonts(const EngineFontInputs &inputs)
+{
+    return discoverReadingFonts(inputs.sources, {}, [&](const QString &file) {
+        const auto *face = bundledFace(inputs.verifiedFontDigests.value(file));
+        return face ? face->description() : FontDescription{};
+    });
+}
+
 EngineDocument::EngineDocument(EngineFontInputs fonts) : fonts_(std::move(fonts))
 {
     ++liveDocuments;
@@ -720,15 +939,27 @@ bool EngineDocument::initializeFonts()
                 lString8(fonts_.contentAddressedFontDirectory.toUtf8().constData()));
     QMap<QString, std::shared_ptr<const LVFontFace>> inspected;
     const auto stamp = fontDiscoveryStamp(fonts_.sources);
-    if (stamp.isEmpty() || stamp != lastDiscovery.stamp) {
+    if (stamp.isEmpty() || stamp != lastDiscovery.stamp
+        || fonts_.verifiedFontDigests != lastDiscovery.digests) {
         lastDiscovery = {};
-        lastDiscovery.fonts =
-                discoverReadingFonts(fonts_.sources, [&](const QString &file, FT_FaceRec_ *face) {
+        lastDiscovery.digests = fonts_.verifiedFontDigests;
+        const auto lookup = [&](const QString &file) -> FontDescription {
+            const auto *face = bundledFace(fonts_.verifiedFontDigests.value(file));
+            if (!face)
+                return {};
+            lastDiscovery.metadata.insert(
+                    file, makeFontFace(lString8(file.toUtf8().constData()), face->metadata));
+            return face->description();
+        };
+        lastDiscovery.fonts = discoverReadingFonts(
+                fonts_.sources,
+                [&](const QString &file, FT_FaceRec_ *face) {
                     auto metadata =
                             fontMan->InspectOpenFont(lString8(file.toUtf8().constData()), face);
                     if (metadata)
                         lastDiscovery.metadata.insert(file, std::move(metadata));
-                });
+                },
+                lookup);
         if (!lastDiscovery.fonts.isEmpty())
             lastDiscovery.stamp = stamp;
     }
@@ -766,6 +997,9 @@ bool EngineDocument::initializeFonts()
                 registered &= fontMan->RegisterStaticFontFace(
                         lString8(file.toUtf8().constData()), int(index),
                         lString8(cjkFallbackFontFaces[index]), 400, false);
+        } else if (const auto *face = bundledFace(fonts_.verifiedFontDigests.value(file))) {
+            registered = fontMan->RegisterInspectedFont(
+                    *makeFontFace(lString8(file.toUtf8().constData()), face->metadata));
         } else {
             registered = fontMan->RegisterFont(lString8(file.toUtf8().constData()));
         }
@@ -833,6 +1067,14 @@ QString EngineDocument::layoutFontDigest() const
     }
     registeredFontDigest = QString::fromLatin1(catalog.result().toHex());
     return registeredFontDigest;
+}
+
+void EngineDocument::prepareLayoutFonts()
+{
+    // The first page estimate needs the checksums even on a book with
+    // no saved position. They live as long as this font manager.
+    if (!fontCatalog().isEmpty())
+        layoutFontDigest();
 }
 
 QStringList EngineDocument::fontFaces()
@@ -923,6 +1165,17 @@ QByteArray EngineDocument::documentCachePolicy() const
     return policy_;
 }
 
+int EngineDocument::parserFormat() const
+{
+    return source_ && source_->markdown() ? markdownCacheFormat : epubCacheFormat;
+}
+
+quint32 EngineDocument::parsedBookChecksum(int format) const
+{
+    return documentCacheChecksum(documentCachePolicy() + ":bionic-v3:" + bionic_.toUtf8(),
+                                 domVersion_, format);
+}
+
 bool EngineDocument::saveDocumentCache()
 {
     if (!engine_ || cacheDirectory_.isEmpty() || cacheFingerprint_.isEmpty()
@@ -952,6 +1205,10 @@ bool EngineDocument::saveDocumentCache()
 
 bool EngineDocument::saveDocumentCacheStep(int milliseconds)
 {
+    // A completed Hybrid build owns the cache even while the chapter is
+    // still visible. A turn can adopt it between two steps.
+    if (fullDocumentReady())
+        return full_->saveDocumentCacheStep(milliseconds);
     // The same book and key as saveDocumentCache(); a step that cannot write
     // leaves the rest to it.
     if (!engine_ || cacheDirectory_.isEmpty() || cacheFingerprint_.isEmpty()
@@ -1032,7 +1289,11 @@ bool EngineDocument::fastShaping() const
 {
     if (shapingOverride_ >= 0)
         return shapingOverride_ != 0;
-    return shapingText_ >= fastShapingMinimum && (!slices() || sliceSize() >= fastShapingMinimum);
+    if (!slices())
+        return shapingText_ >= fastShapingMinimum;
+    // One long layout of a chapter fills the caches and then uses them.
+    const int laidOut = sliceForcedEnd_ > 0 ? sliceForcedEnd_ - sliceFirst_ : sliceReach();
+    return qMin(shapingText_, laidOut) >= fastSliceShapingMinimum;
 }
 
 void EngineDocument::activateFastShaping() const
@@ -1044,17 +1305,39 @@ void EngineDocument::activateFastShaping() const
     koblazeSetPlainJoiner(fast);
 }
 
+void EngineDocument::configureFontParameters(const FontWeightAxis &axis,
+                                             const FontOpticalSizeAxis &optical)
+{
+    // Resolve the axes once per appearance. Looking up the family for every
+    // page would normalize font names even on a page cache hit.
+    renderOpticalSize_ = optical.available() ? opticalSize_ : 0;
+    renderWeight_ = axis.available() ? (bionic_ == "off" ? axisWeight_ : axis.defaultValue) : 400;
+    if (normalizeLightWeights_ && axis.available())
+        renderWeight_ = qMax(renderWeight_, qMin(400, axis.maximum));
+    activateFontParameters();
+}
+
 void EngineDocument::activateFontParameters() const
 {
     activateFastShaping();
-    const auto axis = weightAxis();
     // CREngine shares font parameters across documents. Restore this document's
     // values before layout or drawing so previews cannot change another book.
-    LVRendSetFontOpticalSize(opticalSizeAxis().available() ? opticalSize_ : 0);
-    int baseWeight = axis.available() ? (bionic_ == "off" ? axisWeight_ : axis.defaultValue) : 400;
-    if (normalizeLightWeights_ && axis.available())
-        baseWeight = qMax(baseWeight, qMin(400, axis.maximum));
-    LVRendSetBaseFontWeight(baseWeight);
+    LVRendSetFontOpticalSize(renderOpticalSize_);
+    LVRendSetBaseFontWeight(renderWeight_);
+}
+
+int EngineDocument::textHeight() const
+{
+    const int limit = verticalMarginLimitPixels(size_.height(), pixels_, spacing_);
+    return size_.height() - qMin(topMargin_, limit) - qMin(bottomMargin_, limit);
+}
+
+void EngineDocument::resizePage()
+{
+    const int limit = verticalMarginLimitPixels(size_.height(), pixels_, spacing_);
+    engine_->resizePage(
+            size_.width(), size_.height(),
+            lvRect(margin_, qMin(topMargin_, limit), margin_, qMin(bottomMargin_, limit)));
 }
 
 void EngineDocument::configure(QSize size, const QJsonObject &settings)
@@ -1110,19 +1393,19 @@ void EngineDocument::configure(QSize size, const QJsonObject &settings)
         widowsOrphans_ = "publisher";
     pixels_ = qBound(minimumFontPixels(), saved.value("font_pixels").toInt(defaultFontPixels()),
                      maximumFontPixels());
-    spacing_ =
-            qBound(100, saved.value("line_spacing").toInt(defaultLineSpacing), maximumLineSpacing);
+    spacing_ = qBound(minimumLineSpacing, saved.value("line_spacing").toInt(defaultLineSpacing),
+                      maximumLineSpacing);
     paragraphSpacing_ = appearance::paragraphSpacing(saved.value("paragraph_spacing"));
     paragraphIndent_ = appearance::paragraphIndent(saved.value("paragraph_indent"));
     skipOpeningIndent_ = saved.value("paragraph_indent_skip_opening").toBool(true);
     margin_ = qBound(0, saved.value("margin_pixels").toInt(defaultMarginPixels()),
-                     maximumMarginPixels());
+                     pageMarginBound(size.width()));
     topMargin_ =
             qBound(0, saved.value("top_margin_pixels").toInt(defaultVerticalMarginPixels(margin_)),
-                   maximumMarginPixels());
+                   pageMarginBound(size.width()));
     bottomMargin_ = qBound(
             0, saved.value("bottom_margin_pixels").toInt(defaultVerticalMarginPixels(margin_)),
-            maximumMarginPixels());
+            pageMarginBound(size.width()));
     const auto hyphenation = saved.value("hyphenation");
     hyphenation_ = hyphenation.isBool() ? (hyphenation.toBool() ? "auto" : "off")
                                         : hyphenation.toString("off");
@@ -1163,19 +1446,23 @@ void EngineDocument::configure(QSize size, const QJsonObject &settings)
     const auto optical = opticalSizeAxis();
     const double savedOptical = saved.value("font_optical_size").toDouble();
     opticalSize_ = normalizedOpticalSize(optical, savedOptical);
-    activateFontParameters();
+    configureFontParameters(axis, optical);
     chapterStartsSpread_ = saved.value("chapter_starts_spread").toBool(false);
     twoColumnsLandscape_ = saved.value("two_columns_landscape").toBool(false);
     columns_ = twoColumnsLandscape_ ? (size.width() > size.height() ? 2 : 1)
                                     : qBound(1, saved.value("columns").toInt(1), 2);
     columnSpacing_ = qBound(0, saved.value("column_spacing").toInt(readingPixels(60)),
-                            maximumMarginPixels());
+                            maximumLegacyColumnSpacingPixels());
     columnSpacingPercent_ = saved.value("column_spacing_percent").toInt(0);
     if (columnSpacingPercent_ < 100 || columnSpacingPercent_ > 300)
         columnSpacingPercent_ = 0;
     if (columnSpacingPercent_)
         columnSpacing_ = qRound(pixels_ * columnSpacingPercent_ / 100.0);
     hangingPunctuation_ = saved.value("hanging_punctuation").toBool(false);
+    ruledLines_ = appearance::ruledLines(saved.value("ruled_lines"));
+    ruledShade_ = appearance::ruledLinesShade(saved.value("ruled_lines_shade"));
+    ruledWidth_ = appearance::ruledLinesWidth(saved.value("ruled_lines_width"));
+    ruledOffset_ = appearance::ruledLinesOffset(saved.value("ruled_lines_offset"));
     spineNames_.clear();
     spineLocations_.clear();
     printedPages_.clear();
@@ -1257,13 +1544,12 @@ void EngineDocument::configure(QSize size, const QJsonObject &settings)
     engine_->setFontSize(rootFontPixels());
     // CSS sets the line height; the engine must not multiply it again.
     engine_->setDefaultInterlineSpace(100);
-    engine_->setPageMargins(lvRect(margin_, topMargin_, margin_, bottomMargin_));
     engine_->setPageHeaderInfo(0);
     engine_->setShowCover(false);
     engine_->setBackgroundColor(0xffffff);
     engine_->setTextColor(0);
     applyStyleSheet();
-    engine_->Resize(size.width(), size.height());
+    resizePage();
 }
 
 int EngineDocument::page() const
@@ -1373,6 +1659,7 @@ bool EngineDocument::go(int page)
 {
     if (!engine_ || page < 0 || page >= pages())
         return false;
+    lastTurn_ = 0;
     // goToPage updates its bookmark before marking the position initialized.
     // Resolve the lazy initial/restored position first, or it can reset this jump.
     engine_->getCurPage();
@@ -1408,6 +1695,7 @@ int EngineDocument::turnTarget(int from, int delta) const
 
 bool EngineDocument::goTo(const QString &position)
 {
+    lastTurn_ = 0;
     const QString prefix = QStringLiteral("#_doc_fragment_");
     const bool printed = position.startsWith(prefix);
     const int item = printed ? position.mid(prefix.size()).section('_', 0, 0).toInt()
@@ -1435,18 +1723,25 @@ bool EngineDocument::goTo(const QString &position)
         if (!target)
             return false;
         ldomXPointerEx pointer(target, 0);
-        if (!pointer.isVisible()) {
-            const auto fragment = [](ldomNode *node) {
-                while (node && !node->isNodeName("DocFragment"))
-                    node = node->getParentNode();
-                return node;
-            };
-            auto *chapter = fragment(target);
-            if (!pointer.nextVisibleText() || fragment(pointer.getNode()) != chapter) {
-                pointer = ldomXPointerEx(target, 0);
-                if (!pointer.prevVisibleText() || fragment(pointer.getNode()) != chapter)
-                    return false;
-                pointer.setOffset(pointer.getNode()->getText().length());
+        {
+#ifdef KOBLAZE_SOURCE_TEXT
+            // Only publisher-hidden markers need a nearby text anchor.
+            // Leave source-text mode before goTo() lays out the destination.
+            const KoblazeSourceText sourceText(slices() ? doc : nullptr);
+#endif
+            if (!pointer.isVisible()) {
+                const auto fragment = [](ldomNode *node) {
+                    while (node && !node->isNodeName("DocFragment"))
+                        node = node->getParentNode();
+                    return node;
+                };
+                auto *chapter = fragment(target);
+                if (!pointer.nextVisibleText() || fragment(pointer.getNode()) != chapter) {
+                    pointer = ldomXPointerEx(target, 0);
+                    if (!pointer.prevVisibleText() || fragment(pointer.getNode()) != chapter)
+                        return false;
+                    pointer.setOffset(pointer.getNode()->getText().length());
+                }
             }
         }
         return goTo(qstring(pointer.toString()));
@@ -1466,8 +1761,15 @@ bool EngineDocument::goTo(const QString &position)
             return false;
     }
 #endif
-    if (!showSliceOf(position) || pointer.toPoint().y < 0)
+    const int slice = sliceFirst_;
+    if (!showSliceOf(position) || !hasLayout(pointer)) {
+        // The search can end in another slice. Keep the position on its page.
+        // An interrupted layout has no pages, and resumeLayout() needs the
+        // position from before.
+        if (sliceFirst_ != slice && !layoutInterrupted_)
+            go(page());
         return false;
+    }
     engine_->goToBookmark(pointer);
     anchor_ = position;
     trim();
@@ -1498,7 +1800,13 @@ bool EngineDocument::style(int pixels, int spacing, const QString &face, int mar
 bool EngineDocument::applyAppearance(const appearance::Patch &patch, QSize size,
                                      OpeningProgress progress)
 {
-    return updateAppearance(patch, size, std::move(progress), AppearanceAction::Apply);
+    if (!updateAppearance(patch, size, std::move(progress), AppearanceAction::Apply))
+        return false;
+    if (!fullFailed_.isEmpty() && fullFailed_ != fullDocumentKey(settingsState())) {
+        fullFailed_.clear();
+        fullMemoryLimited_ = false;
+    }
+    return true;
 }
 
 bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size,
@@ -1588,6 +1896,18 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
     const int wordSpacing = settings.value("word_spacing").toInt(wordSpacing_);
     const int tracking = settings.value("justification_tracking").toInt(justificationTracking_);
     const bool hanging = settings.value("hanging_punctuation").toBool(hangingPunctuation_);
+    const auto ruled = settings.contains("ruled_lines")
+            ? appearance::ruledLines(settings.value("ruled_lines"))
+            : ruledLines_;
+    const auto ruledShade = settings.contains("ruled_lines_shade")
+            ? appearance::ruledLinesShade(settings.value("ruled_lines_shade"))
+            : ruledShade_;
+    const auto ruledWidth = settings.contains("ruled_lines_width")
+            ? appearance::ruledLinesWidth(settings.value("ruled_lines_width"))
+            : ruledWidth_;
+    const int ruledOffset = settings.contains("ruled_lines_offset")
+            ? appearance::ruledLinesOffset(settings.value("ruled_lines_offset"))
+            : ruledOffset_;
     if (size.width() < 320 || size.height() < 240)
         size = size_;
     const bool landscapeColumns =
@@ -1600,11 +1920,12 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
                                          : settings.value("column_spacing").toInt(columnSpacing_);
     const auto widowsOrphans = settings.value("widows_orphans").toString(widowsOrphans_);
     if (!engine_ || (gapPercent != 0 && (gapPercent < 100 || gapPercent > 300)) || columnSpacing < 0
-        || (!gapPercent && columnSpacing > maximumMarginPixels()) || columns < 1 || columns > 2
-        || pixels < minimumFontPixels() || pixels > maximumFontPixels() || spacing < 100
-        || spacing > maximumLineSpacing || margin < 0 || margin > maximumMarginPixels()
-        || topMargin < 0 || topMargin > maximumMarginPixels() || bottomMargin < 0
-        || bottomMargin > maximumMarginPixels() || weight < 0 || weight > 12
+        || (!gapPercent && columnSpacing > maximumLegacyColumnSpacingPixels()) || columns < 1
+        || columns > 2 || pixels < minimumFontPixels() || pixels > maximumFontPixels()
+        || spacing < minimumLineSpacing || spacing > maximumLineSpacing || margin < 0
+        || margin > pageMarginBound(size.width()) || topMargin < 0
+        || topMargin > pageMarginBound(size.width()) || bottomMargin < 0
+        || bottomMargin > pageMarginBound(size.width()) || weight < 0 || weight > 12
         || !validAlignment(alignment) || !appearance::validTracking(tracking)
         || !appearance::validWordSpacing(wordSpacing)
         || !appearance::validWidowsOrphans(widowsOrphans)
@@ -1669,7 +1990,8 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
     twoColumnsLandscape_ = landscapeColumns;
     columnSpacingPercent_ = gapPercent;
     if (!verticalChanged && !styled && !resized && weight == weight_ && dark == darkMode_
-        && !regroup && hideNonlinear == hideNonlinearFragments_)
+        && ruled == ruledLines_ && ruledShade == ruledShade_ && ruledWidth == ruledWidth_
+        && ruledOffset == ruledOffset_ && !regroup && hideNonlinear == hideNonlinearFragments_)
         return true;
     // Dark mode and outline thickness change pixels only. A whole book that
     // Hybrid rendering built for this appearance keeps its layout. It takes
@@ -1731,13 +2053,17 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
     opticalSize_ = opticalSize;
     bionic_ = bionic;
     darkMode_ = dark;
+    ruledLines_ = ruled;
+    ruledShade_ = ruledShade;
+    ruledWidth_ = ruledWidth;
+    ruledOffset_ = ruledOffset;
     normalizeLightWeights_ = normalizeLightWeights;
     normalizeBlankPages_ = normalizeBlankPages;
 #ifdef KOBLAZE_DROP_BLANK_PAGES
     document->setKoblazeDropBlankPages(normalizeBlankPages_);
 #endif
     normalizeBodyFontSize_ = normalizeBodyFontSize;
-    activateFontParameters();
+    configureFontParameters(axis, optical);
     hideNonlinearFragments_ = hideNonlinear;
     normalizeTextColors_ = normalizeTextColors;
     inpageFootnotes_ = inpageFootnotes;
@@ -1770,17 +2096,13 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
         engine_->propsApply(properties);
         engine_->requestRender();
         applyPublisherFontFallbacks();
-        engine_->setPageMargins(lvRect(margin, topMargin, margin, bottomMargin));
         applyBodyFont();
         engine_->setDefaultInterlineSpace(100);
         applyStyleSheet();
     }
     if (bionicChanged) {
         if (!cacheFingerprint_.isEmpty())
-            engine_->getDocProps()->setHex(
-                    DOC_PROP_FILE_CRC32,
-                    documentCacheChecksum(documentCachePolicy() + ":bionic-v3:" + bionic_.toUtf8(),
-                                          domVersion_));
+            engine_->getDocProps()->setHex(DOC_PROP_FILE_CRC32, parsedBookChecksum(parserFormat()));
         engine_->getDocument()->getProps()->setInt("kobalt.bionic.mode", bionic_ == "bold" ? 1 : 0);
         engine_->requestRender();
     }
@@ -1790,8 +2112,9 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
         engine_->setColumns(columns_);
         engine_->setColumnSpacing(columnSpacing_);
         size_ = size;
-        engine_->Resize(size.width(), size.height());
     }
+    if (styled || resized)
+        resizePage();
     cache_.clear();
     spareImage_ = {};
     damage_.clear();
@@ -1808,8 +2131,13 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
             return goTo(anchor);
         }
         if (repaintFull
-            && full_->applyAppearance(kobalt::appearance::Patch(kobalt::qt::object(
-                    { { "dark_mode", darkMode_ }, { "weight_steps", weight_ } }))))
+            && full_->applyAppearance(kobalt::appearance::Patch(
+                    kobalt::qt::object({ { "dark_mode", darkMode_ },
+                                         { "weight_steps", weight_ },
+                                         { "ruled_lines", ruledLines_ },
+                                         { "ruled_lines_shade", ruledShade_ },
+                                         { "ruled_lines_width", ruledWidth_ },
+                                         { "ruled_lines_offset", ruledOffset_ } }))))
             fullKey_ = fullDocumentKey(settingsState());
         return true;
     }
@@ -1832,7 +2160,7 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
                 engine_->setColumns(columns_);
                 engine_->setColumnSpacing(columnSpacing_);
                 size_ = previousSize;
-                engine_->Resize(size_.width(), size_.height());
+                resizePage();
                 return false;
             }
         }
@@ -1841,9 +2169,11 @@ bool EngineDocument::updateAppearance(const appearance::Patch &patch, QSize size
         // Slice starts belong to the old pagination. Rebuild them from the
         // chapter start before locating the reading position in the new layout.
         sliceFirst_ = sliceForcedEnd_ = sliceExtra_ = 0;
+        sliceTarget_ = textBefore(anchor);
         sliceTop_ = sliceEndTop_ = -1;
         sliceKeepsMargin_ = true;
         sliceHistory_.clear();
+        slicePlaces_.clear();
         relayout();
     }
     if (!renderLayout() || !extendSlice())
@@ -1965,14 +2295,14 @@ void EngineDocument::applyStyleSheet()
         // Some books set their page margins on a block that holds the whole
         // chapter instead of on the body. That block cannot be told apart from
         // one indented on purpose, so this stronger rule is a separate choice.
-        // It keeps the block's top and bottom spacing.
+        // It keeps the block's spacing before and after, which is at the top and
+        // bottom of horizontal text.
         if (normalizeWrapperMargins_)
             overrides += "body > div:only-child, body > section:only-child, "
                          "body > article:only-child, body > main:only-child { "
-                         "margin-left:0 !important; "
-                         "margin-right:0 !important; padding-left:0 !important; "
-                         "padding-right:0 !important; width:auto !important; "
-                         "min-width:0 !important; max-width:none !important; }\n";
+                         "margin-inline:0 !important; padding-inline:0 !important; "
+                         "inline-size:auto !important; min-inline-size:0 !important; "
+                         "max-inline-size:none !important; }\n";
     }
     // Normalize ink in PageDrawBuffer so SVG currentColor keeps its publisher
     // value. Clear CSS backgrounds outside SVG so theme ink stays readable.
@@ -1989,7 +2319,7 @@ void EngineDocument::applyStyleSheet()
     const double boundaryCssPixels = qCeil(256.0 * 96 / readingPpi.load()) / 256.0;
     if (normalizePageMargins_) {
         overrides +=
-                QString("body[data-kobalt-leading-image=\"1\"] { padding-top:%1px !important; }\n")
+                QString("body[data-kobalt-leading-image=\"1\"] { padding-block-start:%1px !important; }\n")
                         .arg(boundaryCssPixels, 0, 'f', 6);
     }
     if (hyphenation_ != "auto")
@@ -2008,7 +2338,9 @@ void EngineDocument::applyStyleSheet()
                 + "\" !important; }\n"
                   // Code keeps its fixed width; MathML keeps the math font and its layout metrics.
                   "pre, code, kbd, samp, tt, pre *, code *, kbd *, samp *, tt * { font-family: monospace !important; }\n"
-                  "math, math * { font-family: math !important; }\n";
+                  "math, math * { font-family: math !important; }\n"
+                  // Existing drop caps inherit the surrounding font, including the exceptions above.
+                  "*::-cr-existing-first-letter { font-family:inherit !important; }\n";
     }
     // Space each text block by its own font size. Blaze preserves the book's
     // line height inside floats, which lay out their text independently.
@@ -2019,7 +2351,8 @@ void EngineDocument::applyStyleSheet()
         const QString prose =
                 "p[data-kobalt-beautify=\"body\"], p[data-kobalt-beautify=\"opening\"], p[data-kobalt-beautify=\"first-letter\"]";
         if (beautifierSpacing_)
-            overrides += prose + " { margin-bottom:0 !important; padding-bottom:0 !important; }\n";
+            overrides +=
+                    prose + " { margin-block-end:0 !important; padding-block-end:0 !important; }\n";
         if (beautifierIndent_)
             overrides += prose
                     + " { text-indent:1.2em !important; }\n"
@@ -2030,7 +2363,7 @@ void EngineDocument::applyStyleSheet()
     }
     if (paragraphSpacing_ >= 0)
         overrides +=
-                QString("p[data-kobalt-paragraph-spacing=\"1\"] { margin-top:0 !important; margin-bottom:%1em !important; padding-top:0 !important; padding-bottom:0 !important; }\n")
+                QString("p[data-kobalt-paragraph-spacing=\"1\"] { margin-block:0 %1em !important; padding-block:0 !important; }\n")
                         .arg(paragraphSpacing_ / 100.0, 0, 'f', 2);
     if (paragraphIndent_ >= 0)
         overrides += QString("p[data-kobalt-paragraph=\"1\"] { text-indent:%1em !important; }\n")
@@ -2080,17 +2413,17 @@ void EngineDocument::applyStyleSheet()
 p + p, ul, ol, blockquote, pre {
     -cr-hint: late;
     -cr-only-if: inside-inpage-footnote;
-    margin-top: 0.4em !important;
+    margin-block-start: 0.4em !important;
 }
 ul, ol {
     -cr-hint: late;
     -cr-only-if: inside-inpage-footnote;
-    padding-left: 1.4em !important;
+    padding-inline-start: 1.4em !important;
 }
 blockquote {
     -cr-hint: late;
     -cr-only-if: inside-inpage-footnote;
-    margin-left: 1em !important;
+    margin-inline-start: 1em !important;
 }
 )css";
     }
@@ -2190,12 +2523,30 @@ void EngineDocument::setDarkMode(bool enabled)
     applyAppearance(kobalt::appearance::Patch(kobalt::qt::object({ { "dark_mode", enabled } })));
 }
 
-bool EngineDocument::loadNextImage()
+bool EngineDocument::retryImage(int index)
+{
+    return source_ && source_->resources && source_->resources->retryImage(index)
+            && refreshImages();
+}
+
+bool EngineDocument::loadNextImage(const std::function<bool()> &current)
 {
     if (!source_ || !source_->resources)
         return false;
-    source_->resources->loadNextImage();
-    return refreshImages();
+    bool redrawn = false;
+    source_->resources->loadNextImage(current, [&] {
+        QVector<int> placeholders;
+        for (auto it = cache_.cbegin(); it != cache_.cend(); ++it)
+            if (placeholderPages_.contains(it.key()))
+                placeholders.append(it.key());
+        redrawn = refreshImages();
+        for (int target : placeholders) {
+            if (current && !current())
+                break;
+            image(target);
+        }
+    });
+    return redrawn || refreshImages();
 }
 
 size_t EngineDocument::alternateLayoutBytes() const
@@ -2203,12 +2554,30 @@ size_t EngineDocument::alternateLayoutBytes() const
     return engine_ ? engine_->getDocument()->alternateLayoutBytes() : 0;
 }
 
-void EngineDocument::releaseImages()
+void EngineDocument::releaseImages(bool keepCurrentPage)
 {
     if (engine_)
         engine_->getDocument()->clearAlternateLayout();
     alternateViewport_ = {};
+    // Only keep pixels for publications eligible for the parsed-book cache.
+    // A placeholder must request its image through the new source on reopen.
+    QImage kept;
+    const int current = keepCurrentPage && engine_ ? page() : -1;
+    if (current >= 0 && !cacheDirectory_.isEmpty() && !cacheFingerprint_.isEmpty() && source_
+        && source_->resources && source_->resources->error().isEmpty()
+        && imageRevision_ == source_->resources->imageRevision()
+        && !placeholderPages_.contains(current) && cache_.contains(current)) {
+        const auto memory = currentMemorySample();
+        const auto budget = wholeBookMemoryBudget(memory.totalKib, memory.availableKib);
+        const auto &image = cache_.constFind(current).value();
+        const qint64 bytes = qint64(image.bytesPerLine()) * image.height();
+        if (bytes <= 6 * 1024 * 1024 && memory.availableKib > budget.minAvailableKib + bytes / 1024)
+            kept = image;
+    }
     cache_.clear();
+    retainedPageKey_ = kept.cacheKey();
+    if (!kept.isNull())
+        cache_.insert(current, kept);
     spareImage_ = {};
     damage_.clear();
     if (engine_)
@@ -2277,7 +2646,7 @@ QImage EngineDocument::imageFromAnchor(bool stayInChapter)
     if (pageIndex < 0 || pageIndex >= list->length()
         || (list->get(pageIndex)->flags & RN_PAGE_TYPE_COVER))
         return image(current);
-    const int screen = size_.height() - topMargin_ - bottomMargin_;
+    const int screen = textHeight();
     auto chapterLimits = [&] {
         int first = 0;
         int last = list->get(list->length() - 1)->start + list->get(list->length() - 1)->height;
@@ -2318,7 +2687,9 @@ QImage EngineDocument::imageFromAnchor(bool stayInChapter)
     // entry for one draw, on the worker that owns the layout.
     auto *entry = list->get(pageIndex);
     const int savedStart = entry->start, savedHeight = entry->height;
+    refreshImages();
     const auto kept = cache_.value(pageIndex);
+    const auto keptPlaceholders = placeholderPages_;
     const auto keptDamage = damage_;
     cache_.remove(pageIndex);
     entry->start = start;
@@ -2329,6 +2700,7 @@ QImage EngineDocument::imageFromAnchor(bool stayInChapter)
     cache_.remove(pageIndex);
     if (!kept.isNull())
         cache_.insert(pageIndex, kept);
+    placeholderPages_ = keptPlaceholders;
     damage_ = keptDamage;
     return result;
 }
@@ -2368,7 +2740,14 @@ QImage EngineDocument::image(int pageNumber)
         resources->setCurrentDecodedChapter(chapter);
     }
     const quint64 unready = resources ? resources->unreadyImageRequests() : 0;
+    const auto ruled = render::RuledLines::parse(ruledLines_, ruledShade_, ruledWidth_,
+                                                 ruledOffset_, readingPpi.load());
+    buffer.setRuledLines(ruled, engine_->textColumn(), result.rect());
     if (columns_ == 1) {
+#if defined(__ARMEL__) && defined(__ARM_NEON)
+        // Avoid paying for a conversion back on each page of an illustrated book.
+        buffer.tryTextPage = cache_.isEmpty() || pageTextOnly(cache_.constBegin().value());
+#endif
         engine_->drawColumn(buffer, pageNumber, 0);
     } else {
         result.fill(Qt::white);
@@ -2387,6 +2766,17 @@ QImage EngineDocument::image(int pageNumber)
                                 normalizeTextColors_, &imageInversion_, clipped.isNull() ? x : 0,
                                 width);
             part.setResources(resources);
+            // Page-wide rules continue into the outer margins. The space between
+            // the columns stays free, because their lines can be at other heights.
+            const auto column = engine_->textColumn();
+            QRect area(column.left(), 0, column.width(), result.height());
+            if (clipped.isNull()) {
+                if (x < result.width() / 2)
+                    area.setLeft(-x);
+                else
+                    area.setRight(result.width() - x - 1);
+            }
+            part.setRuledLines(ruled, column, area);
             engine_->drawColumn(part, pageNumber, i);
             buffer.hasTable |= part.hasTable;
             buffer.visibleImages += part.visibleImages;
@@ -2397,6 +2787,10 @@ QImage EngineDocument::image(int pageNumber)
                 QPainter(&result).drawImage(x, 0, clipped);
             for (const auto &region : part.imageRegions)
                 buffer.imageRegions.append(region.translated(x, 0));
+            for (auto placeholder : part.placeholders) {
+                placeholder.bounds.translate(x, 0);
+                buffer.placeholders.append(placeholder);
+            }
         }
     }
     // CREngine composites into 0x00RRGGBB. Qt's opaque RGB32 contract requires
@@ -2408,12 +2802,15 @@ QImage EngineDocument::image(int pageNumber)
     const bool boundedTiles = qint64(tileColumns) * tileRows <= 4096;
     QVector<uchar> colorTiles(boundedTiles ? tileColumns * tileRows : 0, 0);
     const auto format = QImage::Format(pageFormat.load());
-    hasColor = normalizePagePixels(result, darkMode_, boundedTiles ? &colorTiles : nullptr,
-                                   tileColumns, format == QImage::Format_RGBX8888);
+    if (!buffer.textPageReady())
+        hasColor = normalizePagePixels(result, darkMode_, boundedTiles ? &colorTiles : nullptr,
+                                       tileColumns, format == QImage::Format_RGBX8888);
     usePageFormat(result, format);
     PageContent content;
     content.images = { true, buffer.imageRegions };
-    content.imageOnly = buffer.imageRegions.size() == 1 && !buffer.hasText;
+    content.placeholders = buffer.placeholders;
+    // At the region limit one full-page rectangle represents many images.
+    content.imageOnly = buffer.visibleImages == 1 && !buffer.hasText;
     if (!buffer.hasTable && !buffer.hasText) {
         // A border or rule can draw visible content without glyphs or images.
         const auto paper = *reinterpret_cast<const quint32 *>(result.constScanLine(0));
@@ -2578,7 +2975,13 @@ bool EngineDocument::goToChapter(int index, const QString &position)
     if (index < 0 || index >= list.size() || list[index].position.isEmpty()
         || list[index].position == position)
         return true;
-    return goTo(list[index].position);
+    if (goTo(list[index].position))
+        return true;
+    // The first jump left the start of the spine item on screen. Its position
+    // comes before the first chapter in it, so take that of the page instead.
+    if (partOfBook() && !layoutInterrupted_)
+        go(page());
+    return false;
 }
 
 quint64 EngineDocument::layoutSignature() const
@@ -2597,7 +3000,43 @@ quint64 EngineDocument::layoutSignature() const
     mix(columns_ > 1 && chapterStartsSpread_);
     mix(verticalSpacing_ == "center" ? 2 : verticalSpacing_ == "expand" ? 1 : 0);
     mix(verticalSpacingScope_ == "protection");
+    // A slice can show more pages of the same layout.
+    mix(quint64(sliceEnd_));
+    mix(quint64(visiblePages_));
     return hash ? hash : 1;
+}
+
+// White space after a final line break is placed below its paragraph, which can
+// be the next page. Skip it to find where the text before `position` ends.
+static bool previousShownCharacter(ldomXPointerEx &position)
+{
+    while (position.prevVisibleChar()) {
+        // Decode the node once, even for long runs of preserved white space.
+        const auto text = position.getNode()->getText();
+        for (int offset = position.getOffset(); offset >= 0; --offset) {
+            if (!QChar::isSpace(text[offset])) {
+                position.setOffset(offset);
+                return true;
+            }
+        }
+        position.setOffset(0);
+    }
+    return false;
+}
+
+// The first visible text or image in or after an element. Empty for a position
+// in text or on an image, which already is content.
+static ldomXPointerEx firstContentFrom(const ldomXPointerEx &position)
+{
+    if (!position.isElement() || position.isImage() || position.getOffset() > 0)
+        return {};
+    auto content = position;
+    while (content.nextTextOrImage()) {
+        if (content.isVisible()
+            && (content.isImage() || !qstring(content.getNode()->getText()).trimmed().isEmpty()))
+            return content;
+    }
+    return {};
 }
 
 ldomXPointerEx EngineDocument::chapterOpeningHeading(const ChapterLink &link,
@@ -2620,18 +3059,17 @@ ldomXPointerEx EngineDocument::chapterOpeningHeading(const ChapterLink &link,
             break;
         const auto title = link.title.simplified();
         if (title.isEmpty()
-            || title.compare(qstring(node->getText()).simplified(), Qt::CaseInsensitive) != 0
-            || heading.toPoint().y < 0 || target.toPoint().y < 0)
+            || title.compare(qstring(node->getText()).simplified(), Qt::CaseInsensitive) != 0)
             break;
-        const int column = engine_->getBookmarkPage(heading, true);
-        if (column >= 0 && column == engine_->getBookmarkPage(target, true)) {
+        const int column = engine_->placedColumn(heading);
+        if (column >= 0 && column == engine_->placedColumn(target)) {
             const ldomXPointerEx first(engine_->getPageBookmark(column, true, true));
             if (!first.isNull() && heading.isPathPrefixOf(first)) {
                 // A line crossing the column top can precede its first bookmark.
                 auto previous = heading;
-                if (previous.prevVisibleText()
-                    && lastCharacterExtendsBelow(previous,
-                                                 engine_->getPageList()->get(column)->start))
+                lvRect rect;
+                if (previousShownCharacter(previous) && previous.getRect(rect)
+                    && rect.bottom > engine_->getPageList()->get(column)->start)
                     break;
                 return heading;
             }
@@ -2641,7 +3079,7 @@ ldomXPointerEx EngineDocument::chapterOpeningHeading(const ChapterLink &link,
     return {};
 }
 
-const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &index,
+const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &cached,
                                                                  const QVector<ChapterLink> &source,
                                                                  bool toc) const
 {
@@ -2650,43 +3088,56 @@ const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &i
     // counting replaces the list of the document on screen with an equal one
     // after a unit was opened ahead with the old list: equal entries keep
     // the index as well.
-    if (index.layout == layout && index.toc == toc) {
-        if (index.source.constData() == source.constData())
-            return index;
-        if (index.source == source) {
+    // A window prepared ahead can predate the image probes on the shared source.
+    if (cached.layout == layout && cached.toc == toc
+        && (cached.pendingImages.isEmpty() || source_->deferChapterImages)) {
+        if (cached.source.constData() == source.constData())
+            return cached;
+        if (cached.source == source) {
             // Share the new list, so that the next call compares one pointer.
-            index.source = source;
-            return index;
+            cached.source = source;
+            return cached;
         }
     }
-    index = {};
+    // A stop point can cancel an idle pass. Only publish a complete index,
+    // or a retry for the same layout would accept unfinished work.
+    ChapterIndex index;
     index.layout = layout;
     index.toc = toc;
     index.source = source;
     // Word counting adds lengths to the same TOC. Reuse its positions and
     // ordering instead of resolving every XPath again for the Stats graph.
-    if (!toc && &index != &contentsIndex_ && contentsIndex_.layout == layout
+    // In chapter mode the count can predate the text of this window. Its
+    // positions then name the start of the spine item, not the chapter.
+    const bool sameContents = windowFirst_ >= 0 && !externalChapters_;
+    if (!toc && &cached != &contentsIndex_ && contentsIndex_.layout == layout
         && contentsIndex_.positions && source.size() == contentsIndex_.links.size()
         && std::equal(source.cbegin(), source.cend(), contentsIndex_.links.cbegin(),
-                      [](const ChapterLink &a, const ChapterLink &b) {
-                          return a.position == b.position && a.title == b.title;
+                      [sameContents](const ChapterLink &a, const ChapterLink &b) {
+                          stopPoint();
+                          return (sameContents || a.position == b.position) && a.title == b.title;
                       })) {
         index.links = source;
-        for (int i = 0; i < index.links.size(); ++i)
+        for (int i = 0; i < index.links.size(); ++i) {
+            stopPoint();
+            index.links[i].position = contentsIndex_.links[i].position;
             index.links[i].page = contentsIndex_.links[i].page;
+        }
         index.positions = contentsIndex_.positions;
         index.openingPositions = contentsIndex_.openingPositions;
         index.order = contentsIndex_.order;
         index.sorted = contentsIndex_.sorted;
-        return index;
+        cached = std::move(index);
+        return cached;
     }
     index.positions = std::make_shared<ChapterPositions>();
-    index.links =
-            toc ? tocChapters(index.positions.get()) : chapterPages(source, index.positions.get());
-    if (&index == &contentsIndex_ && windowFirst_ >= 0 && !index.links.isEmpty()) {
+    index.links = toc ? tocChapters(index.positions.get(), &index.pendingImages)
+                      : chapterPages(source, index.positions.get());
+    if (&cached == &contentsIndex_ && windowFirst_ >= 0 && !index.links.isEmpty()) {
         constexpr int noEntry = -1, several = -2;
         index.spineChapters.fill(noEntry, spineItemCount_);
         for (int i = 0; i < index.links.size(); ++i) {
+            stopPoint();
             const int item = spineItemIndex(index.links[i].position);
             if (item < 0 || item >= spineItemCount_) {
                 index.spineChapters.clear();
@@ -2700,6 +3151,7 @@ const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &i
     QHash<ldomNode *, ldomXPointerEx> headings;
     index.sorted = true;
     for (int i = 0; i < index.links.size(); ++i) {
+        stopPoint();
         if (pointers[i].isNull() || !hasChapterPlace(index.links[i], pointers[i]))
             continue;
         const auto heading = chapterOpeningHeading(index.links[i], pointers[i]);
@@ -2714,6 +3166,7 @@ const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &i
     if (!headings.isEmpty()) {
         QSet<ldomNode *> linkedNodes;
         for (const int i : index.order) {
+            stopPoint();
             for (auto *node = pointers[i].getNode(); node && !linkedNodes.contains(node);
                  node = node->getParentNode())
                 linkedNodes.insert(node);
@@ -2723,6 +3176,7 @@ const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &i
         // Move every entry with that target together so the child still wins.
         // Keep a heading with its own destination separate from the paragraph.
         for (const int i : index.order) {
+            stopPoint();
             if (pointers[i].getOffset() != 0)
                 continue;
             const auto heading = headings.constFind(pointers[i].getNode());
@@ -2733,15 +3187,17 @@ const EngineDocument::ChapterIndex &EngineDocument::chapterIndex(ChapterIndex &i
     const auto &progress = index.progressPositions();
     if (index.sorted)
         std::stable_sort(index.order.begin(), index.order.end(), [&progress](int a, int b) {
+            stopPoint();
             return progress[a].compare(progress[b]) < 0;
         });
     else
         index.order.clear();
-    return index;
+    cached = std::move(index);
+    return cached;
 }
 
 namespace {
-QString chapterImage(ReaderSource &source, ldomNode *node)
+QString chapterImage(ReaderSource &source, ldomNode *node, ResourceCache::ReadBatch &batch)
 {
     while (node && !node->isNodeName("DocFragment"))
         node = node->getParentNode();
@@ -2764,7 +3220,7 @@ QString chapterImage(ReaderSource &source, ldomNode *node)
     }
     QByteArray bytes;
     if (source.resources) {
-        bytes = source.resources->readOptional(path, maxWrapper);
+        bytes = source.resources->readOptional(path, maxWrapper, &batch);
     } else {
         auto stream = source.container->OpenStream(cre(path).c_str(), LVOM_READ);
         if (!stream.isNull() && stream->GetSize() <= maxWrapper) {
@@ -2776,7 +3232,10 @@ QString chapterImage(ReaderSource &source, ldomNode *node)
         }
     }
     QString image;
-    if (!bytes.isEmpty()) {
+    // Most short chapters contain text only. Keep the XML path for wide
+    // encodings and entities that can supply markup.
+    if (bytes.contains("img") || bytes.contains("image") || bytes.contains(char(0))
+        || bytes.contains("<!ENTITY")) {
         QXmlStreamReader xml(bytes);
         bool body = false;
         while (!xml.atEnd()) {
@@ -2835,27 +3294,60 @@ QString chapterImage(ReaderSource &source, ldomNode *node)
 }
 } // namespace
 
-QVector<ChapterLink> EngineDocument::tocChapters(ChapterPositions *positions) const
+bool EngineDocument::prepareChapterImages(const std::function<bool()> &current)
+{
+    if (!source_ || !source_->deferChapterImages)
+        return true;
+    if (!current())
+        return false;
+    // Keep the publisher's order for the 128-file limit. After interruption
+    // chapterImage reuses both positive and negative results from this source.
+    if (partOfBook() && contents_.isEmpty()) {
+        // A reflow or chapter jump may have replaced the opening index.
+        chapters();
+        auto &index = contentsIndex_;
+        ResourceCache::ReadBatch batch;
+        const auto &pending = index.pendingImages;
+        for (int row : pending) {
+            if (!current())
+                return false;
+            index.links[row].labelImage =
+                    chapterImage(*source_, index.positions->at(row).getNode(), batch);
+        }
+        index.pendingImages.clear();
+    }
+    source_->deferChapterImages = false;
+    return current();
+}
+
+QVector<ChapterLink> EngineDocument::tocChapters(ChapterPositions *positions,
+                                                 QVector<int> *pendingImages) const
 {
     QVector<ChapterLink> result;
     if (!engine_)
         return result;
+    ResourceCache::ReadBatch batch;
+    ldomXPointer::PathCursor cursor;
     std::function<void(LVTocItem *, int)> visit = [&](LVTocItem *item, int depth) {
         if (!item || depth > 32 || result.size() >= maximumChapterEntries)
             return;
         for (int i = 0; i < item->getChildCount() && result.size() < maximumChapterEntries; ++i) {
+            stopPoint();
             auto *child = item->getChild(i);
             auto pointer = child->getXPointer();
-            const int start =
-                    pointer.isNull() || !inWindow(pointer.getNode()) || pointer.toPoint().y < 0
-                    ? -1
-                    : engine_->getBookmarkPage(pointer);
+            const int start = !pointer.isNull() && inWindow(pointer.getNode())
+                    ? engine_->placedPage(pointer)
+                    : -1;
             auto image = qstring(child->getLabelImage());
-            if (image.isEmpty() && source_ && !pointer.isNull() && !child->getChildCount())
-                image = chapterImage(*source_, pointer.getNode());
+            if (image.isEmpty() && source_ && !pointer.isNull() && !child->getChildCount()) {
+                if (pendingImages && source_->deferChapterImages && partOfBook())
+                    pendingImages->append(result.size());
+                else
+                    image = chapterImage(*source_, pointer.getNode(), batch);
+            }
             result.append({ qstring(child->getName()),
-                            pointer.isNull() ? QString() : qstring(child->getPath()), start, depth,
-                            0, image });
+                            pointer.isNull() ? QString() : qstring(child->getPath(&cursor)), start,
+                            depth, 0, image });
             if (positions)
                 positions->append(ldomXPointerEx(pointer));
             visit(child, depth + 1);
@@ -2894,10 +3386,10 @@ QVector<ChapterLink> EngineDocument::chapterPages(QVector<ChapterLink> links,
     if (!engine_)
         return {};
     for (auto &link : links) {
+        stopPoint();
         auto pointer = engine_->getDocument()->createXPointer(cre(link.position));
-        link.page = pointer.isNull() || !inWindow(pointer.getNode()) || pointer.toPoint().y < 0
-                ? -1
-                : engine_->getBookmarkPage(pointer);
+        link.page = !pointer.isNull() && inWindow(pointer.getNode()) ? engine_->placedPage(pointer)
+                                                                     : -1;
         positions->append(ldomXPointerEx(pointer));
     }
     return links;
@@ -2907,6 +3399,9 @@ QVector<ChapterLink> EngineDocument::chapterGraph() const
 {
     if (!engine_)
         return {};
+    // The graph takes its positions in this window from the contents.
+    if (windowFirst_ >= 0 && !externalChapters_ && !graph_.isEmpty())
+        chapters();
     return chapterIndex(graphIndex_, graph_, false).links;
 }
 
@@ -2939,16 +3434,18 @@ int EngineDocument::chapterEndPage(const QVector<ChapterLink> &links, int next) 
     auto position = chapterPosition(links, next);
     if (position.isNull())
         return link.page;
+    // The next chapter starts in a later slice, so this one fills the layout.
+    if (link.page < 0 && slices() && inWindow(position.getNode()))
+        return pages();
     const int column = engine_->getBookmarkPage(position, true);
     if (column < 0)
         return link.page;
     const int screen = engine_->screenOfColumn(column);
     // A chapter starting in the second column or below earlier text
     // shares its first screen with the preceding chapter.
-    const bool shared = engine_->firstColumn(screen) != column
-            || (position.prevVisibleChar() && position.toPoint().y >= 0
-                && engine_->getBookmarkPage(position, true) == column);
-    return screen + shared;
+    if (engine_->firstColumn(screen) != column)
+        return screen + 1;
+    return screen + (previousShownCharacter(position) && engine_->placedColumn(position) == column);
 }
 
 ChapterSelection EngineDocument::chapterSelection(const QVector<ChapterLink> &links) const
@@ -2963,8 +3460,8 @@ ChapterSelection EngineDocument::chapterSelectionAt(const QVector<ChapterLink> &
     if (result.current >= 0) {
         // An entry before the window has no page. The chapter starts with the window.
         const int first = qMax(0, links[result.current].page);
-        const int last =
-                result.next < 0 ? pages() - 1 : qMax(first, chapterEndPage(links, result.next) - 1);
+        const int end = result.next < 0 ? pages() : chapterEndPage(links, result.next);
+        const int last = qMax(first, qMin(end, pages()) - 1);
         result.page = qBound(1, page - first + 1, last - first + 1);
         result.pages = last - first + 1;
         estimateChapterPages(links, result);
@@ -2985,23 +3482,59 @@ QString EngineDocument::chapterTitle(const QString &position) const
 
 bool EngineDocument::hasChapterPlace(const ChapterLink &link, const ldomXPointerEx &pointer) const
 {
-    // An entry outside the window has no page, but its position still
-    // orders it before or after the window.
-    if (link.page < 0)
-        return !inWindow(pointer.getNode());
-    return link.page < pages();
+    // An entry outside the window or the slice has no page, but its position
+    // still orders it before or after the text on screen.
+    if (link.page >= 0)
+        return slices() || link.page < pages();
+    if (!inWindow(pointer.getNode()))
+        return true;
+    if (!slices())
+        return false;
+    // Hidden text has no page in any slice.
+    for (auto *node = pointer.getNode(); node; node = node->getParentNode()) {
+        if (!node->isElement())
+            continue;
+        const auto style = node->getStyle();
+        if (!style.isNull() && style->display == css_d_none)
+            return false;
+    }
+    return true;
 }
 
 ChapterSelection EngineDocument::chapterAround(const QVector<ChapterLink> &links,
                                                const QString &position) const
 {
-    ChapterSelection result;
     if (!engine_)
-        return result;
+        return {};
     auto *doc = engine_->getDocument();
-    const ldomXPointerEx current(doc->createXPointer(cre(position)));
-    if (current.isNull())
+    const ldomXPointerEx pointer(doc->createXPointer(cre(position)));
+    if (pointer.isNull())
+        return {};
+    const auto result = chapterAt(links, pointer);
+    // Nickel and links can give the start of a file, while the entry points to
+    // an element inside it. The chapter is then the one of the first content,
+    // as after a page turn. A selected entry keeps its own position.
+    if (result.next < 0 || !pointer.isElement() || !inWindow(pointer.getNode())
+        || (result.current >= 0 && links[result.current].position == position))
         return result;
+    const auto content = [&] {
+#ifdef KOBLAZE_SOURCE_TEXT
+        const KoblazeSourceText sourceText(slices() ? doc : nullptr);
+#endif
+        return firstContentFrom(pointer);
+    }();
+    // Content on a later page does not name the chapter of an empty page.
+    if (content.isNull() || chapterPosition(links, result.next).compare(content) > 0
+        || engine_->placedPage(content) != engine_->placedPage(pointer))
+        return result;
+    return chapterAt(links, content);
+}
+
+ChapterSelection EngineDocument::chapterAt(const QVector<ChapterLink> &links,
+                                           const ldomXPointerEx &current) const
+{
+    ChapterSelection result;
+    auto *doc = engine_->getDocument();
     // Lists from chapters() and chapterGraph() for this layout are sorted
     // already, so a binary search compares only a few retained positions.
     const auto *index = chapterIndexFor(links);
@@ -3140,11 +3673,22 @@ ChapterProgress EngineDocument::chapterPageCount(const std::function<bool()> &cu
 ChapterProgress EngineDocument::chapterProgressAt(const QString &position, int page) const
 {
     const auto links = chapters();
-    const auto selected = chapterSelectionAt(links, position, page);
+    auto selected = chapterSelectionAt(links, position, page);
     if (selected.current >= 0) {
         auto title = links[selected.current].title.trimmed();
         if (title.isEmpty())
             title = strings::get("reader.untitled_chapter");
+        // A story title and its first numbered section can start on the
+        // same screen. Keep the title and both destinations, but count the
+        // section from this screen so the next turn continues its countdown.
+        while (selected.next == selected.current + 1 && links[selected.current].page == page
+               && links[selected.next].page == page
+               && links[selected.next].depth > links[selected.current].depth) {
+            const auto child = chapterSelectionAt(links, links[selected.next].position, page);
+            if (child.current != selected.next)
+                break;
+            selected = child;
+        }
         return { title, selected.page, selected.pages };
     }
     if (selected.next >= 0)
@@ -3246,6 +3790,10 @@ QJsonObject EngineDocument::settingsState() const
               { "word_spacing", wordSpacing_ },
               { "justification_tracking", justificationTracking_ },
               { "hanging_punctuation", hangingPunctuation_ },
+              { "ruled_lines", ruledLines_ },
+              { "ruled_lines_shade", ruledShade_ },
+              { "ruled_lines_width", ruledWidth_ },
+              { "ruled_lines_offset", ruledOffset_ },
               { "widows_orphans", widowsOrphans_ },
               { "dom_version", domVersion_ },
               { "page_progression_rtl",

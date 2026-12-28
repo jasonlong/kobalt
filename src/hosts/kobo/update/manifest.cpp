@@ -39,6 +39,20 @@ bool parseVersion(const QString &tag, Version &version)
 
 } // namespace
 
+bool acceptsTag(UpdateChannel channel, const QString &tag, bool emergency)
+{
+    if (channel == UpdateChannel::Trial || channel == UpdateChannel::Nightly)
+        return !emergency;
+    Version version;
+    if (!parseVersion(tag, version))
+        return false;
+    if (channel == UpdateChannel::Stable)
+        return !tag.contains('-');
+    // Beta normally includes final releases and release candidates. Only a
+    // genuine beta can replace its regular feed during a GitHub outage.
+    return emergency ? tag.contains("-beta.") : !tag.contains("-nightly.");
+}
+
 bool newerRelease(const QString &tag, const QString &installed)
 {
     Version a, b;
@@ -62,7 +76,8 @@ bool newerPackage(const QString &tag, int offered, const QString &installed, int
     return newerRelease(tag, installed) || (offered && tag == installed && !current);
 }
 
-bool readManifest(const QByteArray &bytes, const QString &tag, int qtMajor, QJsonObject &files)
+bool readManifest(const QByteArray &bytes, const QString &tag, int qtMajor, QJsonObject &files,
+                  int *buildNumber)
 {
     const auto root = QJsonDocument::fromJson(bytes).object();
     files = root.value("files").toObject();
@@ -79,6 +94,8 @@ bool readManifest(const QByteArray &bytes, const QString &tag, int qtMajor, QJso
             || !sha.match(entry.value("sha256").toString()).hasMatch())
             return false;
     }
+    if (buildNumber)
+        *buildNumber = packageBuildNumber(root);
     return true;
 }
 } // namespace kobalt::update

@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QLockFile>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QTemporaryFile>
@@ -34,20 +35,25 @@ constexpr qint64 maxDatabaseBytes = (qint64(1) << 32) - 1;
 
 // SQLite reports a damaged file as CORRUPT or NOTADB. A lock or an I/O error
 // says nothing about the file's content, so it gets its own code.
-const char *failureCode(const QSqlError &error)
+const char *failureCode(int code, const char *ioError = "database-io")
 {
-    if (!error.isValid())
-        return "invalid-database";
-#if QT_VERSION >= QT_VERSION_CHECK(5, 3, 0)
-    const int code = error.nativeErrorCode().toInt() & 0xff;
-#else
-    const int code = error.number() & 0xff;
-#endif
+    code &= 0xff;
     if (code == 11 || code == 26)
         return "invalid-database";
     if (code == 5 || code == 6)
         return "database-busy";
-    return "database-io";
+    return ioError;
+}
+
+const char *failureCode(const QSqlError &error, const char *ioError = "database-io")
+{
+    if (!error.isValid())
+        return "invalid-database";
+#if QT_VERSION >= QT_VERSION_CHECK(5, 3, 0)
+    return failureCode(error.nativeErrorCode().toInt(), ioError);
+#else
+    return failureCode(error.number(), ioError);
+#endif
 }
 } // namespace
 
@@ -75,12 +81,12 @@ void run(QSqlDatabase &db, const QString &statement)
     check(q.exec(statement), "database-write");
 }
 
-QVariant scalar(QSqlDatabase &db, const QString &statement)
+QVariant scalar(QSqlDatabase &db, const QString &statement, const char *ioError = "database-io")
 {
     QSqlQuery q(db);
     q.setForwardOnly(true);
     if (!q.exec(statement) || !q.next())
-        throw Failure{ QString::fromLatin1(failureCode(q.lastError())) };
+        throw Failure{ QString::fromLatin1(failureCode(q.lastError(), ioError)) };
     return q.value(0);
 }
 
@@ -129,7 +135,7 @@ void validateSchema(QSqlDatabase &db, int version)
     for (const auto &table : tables) {
         QSqlQuery query(db);
         const auto name = QString::fromLatin1(table.name);
-        check(query.exec("PRAGMA table_info(" + name + ')'), "invalid-database");
+        check(query.exec("PRAGMA table_info(" + name + ')'), failureCode(query.lastError()));
         QMap<int, QString> primary;
         QStringList columns, types;
         while (query.next()) {
@@ -140,8 +146,8 @@ void validateSchema(QSqlDatabase &db, int version)
                 primary.insert(ordinal, query.value(1).toString());
         }
         // Positional INSERTs also require the declared column order and types.
-        check(!query.lastError().isValid()
-                      && columns == QString::fromLatin1(table.columns).split(',')
+        check(!query.lastError().isValid(), failureCode(query.lastError()));
+        check(columns == QString::fromLatin1(table.columns).split(',')
                       && types == QString::fromLatin1(table.types).split(',')
                       && primary.values() == QString::fromLatin1(table.primary).split(','),
               "invalid-database");
@@ -151,11 +157,18 @@ void validateSchema(QSqlDatabase &db, int version)
 void checkIntegrity(QSqlDatabase &db)
 {
     diagnostic("profile-integrity-check", {}, false);
-    check(scalar(db, "PRAGMA quick_check(1)").toString() == QStringLiteral("ok"),
-          "invalid-database");
+    const auto result = scalar(db, "PRAGMA quick_check(1)").toString();
+    if (result != QStringLiteral("ok")) {
+        // SQLite reports a page that it cannot read as a finding, with the error code in its text.
+        const auto unread =
+                QRegularExpression("unable to get the page\\. error code=(\\d+)").match(result);
+        check(false,
+              unread.hasMatch() ? failureCode(unread.captured(1).toInt()) : "invalid-database");
+    }
     QSqlQuery references(db);
-    check(references.exec("PRAGMA foreign_key_check"), "invalid-database");
-    check(!references.next() && !references.lastError().isValid(), "invalid-database");
+    check(references.exec("PRAGMA foreign_key_check"), failureCode(references.lastError()));
+    check(!references.next(), "invalid-database");
+    check(!references.lastError().isValid(), failureCode(references.lastError()));
 }
 
 void sessionSchema(QSqlDatabase &db)
@@ -206,15 +219,11 @@ void profileSchema(QSqlDatabase &db)
         "CREATE TABLE library_folders(key TEXT PRIMARY KEY,label TEXT NOT NULL,ordinal INTEGER NOT NULL)");
 }
 
-// Publish only a complete owned schema. An interruption before the rename
-// leaves no canonical database, so the next open can retry. The
-// initialization lock serializes publication between processes.
-void createDatabase(const QString &path, const QString &directory)
+} // namespace
+
+namespace storage::profile {
+void createSchema(const QString &stagingPath)
 {
-    QTemporaryFile stage(directory + "/.kobalt-db-init-XXXXXX");
-    check(stage.open(), "database-open");
-    const auto stagingPath = stage.fileName();
-    stage.close();
     const QString name = "kobalt-profile-init-" + QUuid::createUuid().toString();
     {
         auto db = QSqlDatabase::addDatabase("QSQLITE", name);
@@ -257,20 +266,43 @@ void createDatabase(const QString &path, const QString &directory)
         db.close();
     }
     QSqlDatabase::removeDatabase(name);
-    check(::rename(QFile::encodeName(stagingPath).constData(), QFile::encodeName(path).constData())
-                  == 0,
+}
+
+void publishDatabase(const QString &staged, const QString &path)
+{
+    mainthread::BlockingOperation blockingOperation("profile-publish");
+    check(::rename(QFile::encodeName(staged).constData(), QFile::encodeName(path).constData()) == 0,
           "database-publish");
-    const int parent = ::open(QFile::encodeName(directory).constData(), O_RDONLY);
+    const int parent = ::open(QFile::encodeName(QFileInfo(path).absolutePath()).constData(),
+                              O_RDONLY | O_CLOEXEC);
     check(parent >= 0, "database-publish");
     const bool synced = ::fsync(parent) == 0;
     ::close(parent);
     check(synced, "database-publish");
 }
 
+} // namespace storage::profile
+
+namespace {
+// Publish only a complete owned schema. An interruption before the rename
+// leaves no canonical database, so the next open can retry. The
+// initialization lock serializes publication between processes.
+void createDatabase(const QString &path, const QString &directory)
+{
+    QTemporaryFile stage(directory + "/.kobalt-db-init-XXXXXX");
+    check(stage.open(), "database-open");
+    const auto stagingPath = stage.fileName();
+    stage.close();
+    storage::profile::createSchema(stagingPath);
+    storage::profile::publishDatabase(stagingPath, path);
+}
+
 // Profile state other threads read: whether routine commits wait for a sync,
 // when the log was last synced, and whether the file may be opened at all.
 std::atomic_bool profileUnsynced{ false }, profileBlocked{ false },
         profileCheckpointRunning{ false };
+// An operation met damage in the open file. The next book opening checks it.
+std::atomic_bool profileSuspect{ false };
 // A failed checkpoint makes standby wait a while before asking for another,
 // so a full or failing card cannot keep the device awake.
 std::atomic<qint64> profileCheckpointFailed{ -1 };
@@ -283,8 +315,7 @@ qint64 monotonicMilliseconds()
             .count();
 }
 
-// Keep only metadata while the profile is closed. USB export invalidates the
-// check even when the host preserves the file's timestamps.
+// USB export invalidates the check even if the host preserves timestamps.
 QVector<qint64> fileStamp(const QString &path)
 {
     struct stat info{};
@@ -328,6 +359,9 @@ public:
             return db;
         if (db.isOpen())
             close();
+        check(!storage::profileDisabled(root)
+                      && !QFileInfo::exists(storage::profile::backupMarker(root)),
+              "storage-unavailable");
         open(root, path);
         return db;
     }
@@ -383,7 +417,22 @@ public:
         return done;
     }
 
-    void forgetIntegrityCheck() { checkedPath.clear(); }
+    void forgetIntegrityCheck()
+    {
+        checkedPath.clear();
+        if (closedInode >= 0)
+            ::close(std::exchange(closedInode, -1));
+    }
+
+    bool prepareSwitch()
+    {
+        // A failed operation invalidates the integrity check. Reopen through
+        // the normal checks in that case, and if the checkpoint fails.
+        if (!profileBlocked && wal && !checkedPath.isEmpty() && checkpoint(true))
+            return true;
+        close(true);
+        return false;
+    }
 
     void close(bool bookSwitch = false)
     {
@@ -404,9 +453,14 @@ public:
             q.finish();
             journal = journal && folded;
         }
-        if (journal && !checkedPath.isEmpty())
+        if (journal && !checkedPath.isEmpty()) {
+#ifdef O_PATH
+            // Keep the FAT inode alive across a clean book switch. O_PATH
+            // holds no SQLite connection and cannot read or write the database.
+            closedInode = ::open(QFile::encodeName(path_).constData(), O_PATH | O_CLOEXEC);
+#endif
             closedStamp = fileStamp(path_);
-        else
+        } else
             forgetIntegrityCheck();
         db.close();
         release();
@@ -438,27 +492,44 @@ private:
     {
         QElapsedTimer timer;
         timer.start();
-        const bool reuseCheck = std::exchange(checkedPath, QString()) == path
-                && !closedStamp.isEmpty()
+        const bool reuseCheck = checkedPath == path && !closedStamp.isEmpty()
                 && !QFileInfo::exists(path + "-wal") && !QFileInfo::exists(path + "-journal");
         const auto directory = QFileInfo(path).absolutePath();
         check(!root.isEmpty() && QDir().mkpath(directory), "create-directory");
         QLockFile initialization(directory + "/.kobalt-db-init.lock");
         if (!QFileInfo::exists(path))
             check(initialization.tryLock(1500), "database-busy");
-        if (!QFileInfo::exists(path))
+        if (!QFileInfo::exists(path)) {
+            // Preparation archives pending copies and orphan logs before initialization.
+            for (const auto *suffix : { ".repaired", "-journal", "-wal", "-shm" })
+                check(!QFileInfo::exists(path + QLatin1String(suffix)), "database-backup-pending");
             createDatabase(path, directory);
+        }
         initialization.unlock();
         // SQLite would open a read-only file read-only, and that connection
         // would stay open and fail every write. Refuse it, so a later
         // operation can open the file once it is writable.
         check(QFileInfo(path).isWritable(), "database-read-only");
+        // SQLite can delete a log when it sees a non-database. Keep the whole
+        // set for backup. Only a rollback journal larger than its 512-byte
+        // header can contain a page that restores the database header.
+        const QFileInfo journal(path + "-journal");
+        if ((journal.exists() || QFileInfo::exists(path + "-wal")
+             || QFileInfo::exists(path + "-shm"))
+            && journal.size() <= 512) {
+            QFile mainFile(path);
+            check(mainFile.open(QIODevice::ReadOnly), "database-open");
+            const auto signature = mainFile.read(16);
+            check(mainFile.error() == QFile::NoError, "database-io");
+            check(signature == QByteArray("SQLite format 3", 16), "invalid-database");
+        }
         name = "kobalt-profile-" + QUuid::createUuid().toString();
         db = QSqlDatabase::addDatabase("QSQLITE", name);
         db.setConnectOptions("QSQLITE_BUSY_TIMEOUT=1500");
         db.setDatabaseName(path);
         try {
             check(db.open(), "database-open");
+            forgetIntegrityCheck();
             // Take the exclusive lock before the first read. A log left by a
             // crash is then replayed with its index in memory, and no -shm
             // file is ever created.
@@ -518,7 +589,9 @@ private:
             // Validate and, if needed, migrate before changing journal mode.
             // A rejected file keeps its content; only a log left by a crash
             // is folded into it when the connection closes.
-            wal = scalar(db, "PRAGMA journal_mode=WAL")
+            // Changing journal mode can write the database header. A failed
+            // write must not count as a failed read during profile recovery.
+            wal = scalar(db, "PRAGMA journal_mode=WAL", "database-journal")
                             .toString()
                             .compare("wal", Qt::CaseInsensitive)
                     == 0;
@@ -529,7 +602,7 @@ private:
                 // SQLite's default; it bounds the log at about 1000 pages.
                 run(db, "PRAGMA wal_autocheckpoint=1000");
             } else {
-                check(scalar(db, "PRAGMA journal_mode=DELETE")
+                check(scalar(db, "PRAGMA journal_mode=DELETE", "database-journal")
                                       .toString()
                                       .compare("delete", Qt::CaseInsensitive)
                               == 0,
@@ -569,6 +642,7 @@ private:
     QSqlDatabase db;
     QString name, path_, synchronous, checkedPath;
     QVector<qint64> closedStamp;
+    int closedInode = -1;
     bool wal = false;
 };
 
@@ -636,6 +710,8 @@ bool guarded(QString *error, const std::function<void()> &operation)
             ok = true;
         } catch (const Failure &failure) {
             Profile::instance().forgetIntegrityCheck();
+            if (failure.code == QLatin1String("invalid-database"))
+                profileSuspect = true;
             if (error)
                 *error = failure.code;
         }
@@ -694,7 +770,8 @@ void closeProfile(bool keepClosed)
     };
     // USB can arrive before the first database operation. There is no handle
     // to close then, but a later first open must still see the export block.
-    if (drainWriterThread(blockIfRequested)) {
+    // A write that closes the profile cannot wait for itself. Nothing else runs on its thread.
+    if (onWriterThread() || drainWriterThread(blockIfRequested)) {
         runOnWriterThread([&] {
             Profile::instance().close();
             blockIfRequested();
@@ -706,6 +783,14 @@ void closeProfileAfterBook()
 {
     if (drainWriterThread())
         runOnWriterThread([] { Profile::instance().close(true); });
+}
+
+bool prepareProfileSwitch()
+{
+    bool kept = false;
+    if (drainWriterThread())
+        runOnWriterThread([&] { kept = Profile::instance().prepareSwitch(); });
+    return kept;
 }
 
 void closeProfileLater(std::function<void()> closed)
@@ -739,14 +824,19 @@ ProfileDatabaseState inspectProfileDatabase(const QString &directory, QString *e
     const auto path = Paths{ directory }.database();
     if (error)
         error->clear();
+    // Checks run when the file is opened, so close a connection that met damage.
+    if (profileSuspect)
+        closeProfile();
     if (!QFileInfo(path).exists() && !QFileInfo(path).isSymLink())
         return ProfileDatabaseState::Missing;
     QString code;
     if (profile::guarded(&code, [&] {
             profile::Connection connection;
             connection.open(directory, path);
-        }))
+        })) {
+        profileSuspect = false;
         return ProfileDatabaseState::Ready;
+    }
     if (error)
         *error = code;
     // Our application ID with a version this build does not know.
@@ -763,6 +853,11 @@ ProfileDatabaseState inspectProfileDatabase(const QString &directory, QString *e
         || code == QLatin1String("storage-unavailable"))
         return ProfileDatabaseState::InUse;
     return ProfileDatabaseState::Unavailable;
+}
+
+bool profileNeedsCheck()
+{
+    return profileSuspect;
 }
 
 void checkpointProfile()

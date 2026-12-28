@@ -1,6 +1,8 @@
 {
   "schema": 1,
   "kind": "kobalt-scenarios",
+  "success_title": "Validation run finished",
+  "failure_title": "Validation run failed",
   "books": {
     "benchmark": {"file": "tests/fixtures/kobalt-benchmark.kepub.epub", "sha256": "db5ab9da816ec6a5e5db2a8026e4137867195e152c94b9c2181a9774d3c5b9e4", "package": true},
     "war-and-peace": {"file": "build/screenshot-books/pg2600-epub3.epub", "sha256": "0353122c5a554193a8a777d8156e7a02d9c2014cce90b26891e2057edd30556c"},
@@ -97,7 +99,7 @@
     {
       "id": "book.close",
       "kind": "e2e",
-      "paths": ["src/reading/", "src/storage/", "src/engine/", "src/app/reader/window/", "src/ui/style/", "src/hosts/standalone/reader.cpp", "src/hosts/desktop/"],
+      "paths": ["src/reading/", "src/storage/", "src/engine/", "src/app/reader/window/", "src/ui/style/", "src/hosts/shared/reader_lifecycle_controller.cpp", "src/hosts/desktop/"],
       "book": "benchmark",
       "steps": [
         {"key": "PageDown"},
@@ -113,7 +115,7 @@
     {
       "id": "page.turn",
       "kind": "e2e",
-      "paths": ["src/reading/", "src/engine/", "src/app/reader/views/", "src/app/reader/window/reader_refresh.cpp"],
+      "paths": ["src/reading/", "src/engine/", "src/app/reader/views/", "src/app/reader/annotations/", "src/app/reader/navigation/", "src/app/reader/sleep/", "src/app/reader/settings/appearance_preview.cpp", "src/app/reader/window/opening.cpp", "src/app/reader/window/reader_refresh.cpp"],
       "book": "benchmark",
       "repeat": 20,
       "setup": [
@@ -142,7 +144,7 @@
     {
       "id": "page.turn.chapter",
       "kind": "e2e",
-      "paths": ["src/reading/", "src/engine/", "src/app/reader/views/", "src/app/reader/window/reader_refresh.cpp"],
+      "paths": ["src/reading/", "src/engine/", "src/app/reader/views/", "src/app/reader/annotations/", "src/app/reader/navigation/", "src/app/reader/sleep/", "src/app/reader/settings/appearance_preview.cpp", "src/app/reader/window/opening.cpp", "src/app/reader/window/reader_refresh.cpp"],
       "book": "benchmark",
       "steps": [
         {"press": "readingPage", "unless": "navigationChapters"},
@@ -162,7 +164,7 @@
     {
       "id": "panel.menu",
       "kind": "e2e",
-      "paths": ["src/app/reader/window/", "src/app/reader/views/", "src/ui/"],
+      "paths": ["src/app/reader/window/", "src/app/reader/views/", "src/app/reader/annotations/", "src/app/reader/navigation/", "src/app/reader/sleep/", "src/app/reader/settings/appearance_preview.cpp", "src/app/reader/window/opening.cpp", "src/ui/"],
       "book": "benchmark",
       "steps": [
         {"press": "readingPage"},
@@ -179,7 +181,7 @@
       "kind": "e2e",
       "opt_in": true,
       "repeat": 1,
-      "paths": ["src/app/reader/panels/chapter_graph.cpp", "src/app/reader/window/", "src/ui/"],
+      "paths": ["src/app/reader/navigation/chapter_graph.cpp", "src/app/reader/window/", "src/ui/"],
       "book": "benchmark",
       "steps": [
         {"press": "readingPage", "unless": "navigationStats"}, {"visible": "navigationStats"}, {"settle": true},
@@ -193,7 +195,7 @@
       "kind": "e2e",
       "opt_in": true,
       "repeat": 1,
-      "paths": ["src/app/reader/settings/appearance_panel.cpp", "src/app/reader/window/", "src/ui/"],
+      "paths": ["src/app/reader/settings/appearance_panel.cpp", "src/app/reader/settings/dialogs/appearance_sheet.cpp", "src/app/reader/settings/controls/", "src/app/reader/window/", "src/ui/"],
       "book": "benchmark",
       "setup": [
         {"widget": "appearanceFont", "property": "objectName", "is": "appearanceFont", "timeout": 15000, "check": "Reader prepared the appearance controls"}
@@ -210,7 +212,7 @@
       "kind": "e2e",
       "opt_in": true,
       "repeat": 1,
-      "paths": ["src/app/reader/settings/", "src/ui/controls/options.cpp", "src/ui/dialogs/choice_sheet.cpp"],
+      "paths": ["src/app/reader/settings/", "src/ui/controls/options/", "src/ui/dialogs/choice_sheet.cpp"],
       "book": "benchmark",
       "setup": [
         {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
@@ -266,7 +268,7 @@
     {
       "id": "panel.dictionary.long",
       "kind": "e2e",
-      "paths": ["src/app/reader/panels/dictionary_panel.cpp", "src/ui/", "src/app/reader/window/reader.cpp"],
+      "paths": ["src/app/reader/dictionaries/dictionary_panel.cpp", "src/ui/", "src/app/reader/window/reader.cpp"],
       "book": "benchmark",
       "needs": ["dictionary"],
       "steps": [
@@ -276,6 +278,7 @@
       "after": [
         {"press": "readingPage"},
         {"hidden": "dictionary"},
+        {"hidden": "annotationPopover"},
         {"settle": true}
       ],
       "sample": {"event": "panel-open", "panel": "dictionary", "field": "total_ms", "stages": true}
@@ -283,7 +286,7 @@
     {
       "id": "panel.dictionary.short",
       "kind": "e2e",
-      "paths": ["src/app/reader/panels/dictionary_panel.cpp", "src/ui/", "src/app/reader/window/reader.cpp"],
+      "paths": ["src/app/reader/dictionaries/dictionary_panel.cpp", "src/ui/", "src/app/reader/window/reader.cpp"],
       "book": "benchmark",
       "needs": ["dictionary"],
       "steps": [
@@ -293,12 +296,14 @@
       "after": [
         {"press": "readingPage"},
         {"hidden": "dictionary"},
+        {"hidden": "annotationPopover"},
         {"settle": true}
       ],
       "sample": {"event": "panel-open", "panel": "dictionary", "field": "total_ms", "stages": true}
     },
     {
       "id": "reflow.font-size",
+      "isolated_profile": true,
       "kind": "e2e",
       "paths": ["src/reading/", "src/engine/", "src/app/reader/window/", "dependencies/"],
       "book": "benchmark",
@@ -343,7 +348,7 @@
       "id": "book.close.library",
       "kind": "e2e",
       "opt_in": true,
-      "paths": ["src/reading/", "src/storage/", "src/app/reader/window/", "src/app/library/", "src/hosts/standalone/", "src/hosts/desktop/"],
+      "paths": ["src/reading/", "src/storage/", "src/app/reader/window/", "src/app/library/", "src/hosts/shared/", "src/hosts/desktop/"],
       "book": "benchmark",
       "steps": [
         {"key": "PageDown"},
@@ -366,7 +371,7 @@
       "id": "contents.panel",
       "kind": "e2e",
       "opt_in": true,
-      "paths": ["src/app/reader/panels/", "src/app/reader/window/", "src/engine/blaze/adapter/", "src/ui/"],
+      "paths": ["src/app/reader/panels/", "src/app/reader/activity/", "src/app/reader/annotations/", "src/app/reader/dictionaries/", "src/app/reader/navigation/", "src/app/reader/light/", "src/app/reader/window/", "src/engine/blaze/adapter/", "src/ui/"],
       "book": "benchmark",
       "steps": [
         {"press": "readingPage", "unless": "navigationChapters"},
@@ -389,7 +394,7 @@
       "id": "contents.jump",
       "kind": "e2e",
       "opt_in": true,
-      "paths": ["src/app/reader/panels/", "src/app/reader/window/", "src/reading/", "src/engine/"],
+      "paths": ["src/app/reader/panels/", "src/app/reader/activity/", "src/app/reader/annotations/", "src/app/reader/dictionaries/", "src/app/reader/navigation/", "src/app/reader/light/", "src/app/reader/window/", "src/reading/", "src/engine/"],
       "book": "benchmark",
       "steps": [
         {"press": "readingPage", "unless": "navigationChapters"},
@@ -429,6 +434,7 @@
     },
     {
       "id": "settings.dark-mode",
+      "isolated_profile": true,
       "kind": "e2e",
       "opt_in": true,
       "paths": ["src/app/reader/window/reader_settings.cpp", "src/app/reader/window/reader_refresh.cpp", "src/reading/", "src/engine/", "src/render/", "src/ui/"],
@@ -437,7 +443,7 @@
         {"press": "readingPage", "unless": "readingMenuSettings"},
         {"visible": "readingMenuSettings"},
         {"press": "readingMenuSettings"},
-        {"visible": "settingsPages"},
+        {"visible": "settingsDisplay"},
         {"press": "settingsDisplay"},
         {"reveal": "settingsDarkMode"},
         {"settle": true}
@@ -468,6 +474,7 @@
     },
     {
       "id": "settings.text-size",
+      "isolated_profile": true,
       "kind": "e2e",
       "opt_in": true,
       "paths": ["src/app/reader/settings/", "src/app/reader/window/", "src/ui/"],
@@ -476,7 +483,7 @@
         {"press": "readingPage", "unless": "readingMenuSettings"},
         {"visible": "readingMenuSettings"},
         {"press": "readingMenuSettings"},
-        {"visible": "settingsPages"},
+        {"visible": "settingsDisplay"},
         {"press": "settingsDisplay"},
         {"reveal": "settingsTextSize"},
         {"settle": true}
@@ -530,6 +537,7 @@
       "after": [
         {"press": "settingsWordSpacingClose"},
         {"hidden": "settingsWordSpacingPopup"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsClose"},
         {"hidden": "settingsPanel"},
         {"settle": true}
@@ -553,6 +561,7 @@
       "after": [
         {"press": "settingsTrackingClose"},
         {"hidden": "settingsTrackingPopup"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsClose"},
         {"hidden": "settingsPanel"},
         {"settle": true}
@@ -570,6 +579,7 @@
         {"press":"readingMenuSettings"},
         {"visible":"settingsStyling"},
         {"press":"settingsDisplay"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"mark":true},
         {"press":"settingsStyling"},
         {"press":"settingsWidowsOrphans"},
@@ -578,7 +588,8 @@
       "after": [
         {"press":"settingsWidowsOrphansClose"},
         {"hidden":"settingsWidowsOrphansPopup"},
-        {"press":"settingsDisplay"},
+        {"press": "settingsDisplay", "unless": "settingsBack"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press":"settingsClose"},
         {"hidden":"settingsPanel"},
         {"settle":true}
@@ -596,6 +607,7 @@
         {"press":"readingMenuSettings"},
         {"visible":"settingsStyling"},
         {"press":"settingsDisplay"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press":"settingsStyling"},
         {"press":"settingsWidowsOrphans"},
         {"event":"panel-open","panel":"styling"},
@@ -612,7 +624,8 @@
         {"hidden":"settingsWidowsOrphansPopup"}
       ],
       "teardown": [
-        {"press":"settingsDisplay"},
+        {"press": "settingsDisplay", "unless": "settingsBack"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press":"settingsClose"},
         {"hidden":"settingsPanel"},
         {"settle":true}
@@ -630,15 +643,18 @@
         {"press":"readingMenuSettings"},
         {"visible":"settingsStyling"},
         {"press":"settingsDisplay"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"mark":true},
         {"press":"settingsStyling"},
+        {"reveal":"settingsVerticalSpacing"},
         {"press":"settingsVerticalSpacing"},
         {"event":"panel-open","panel":"styling"}
       ],
       "after": [
         {"press":"settingsVerticalSpacingClose"},
         {"hidden":"settingsVerticalSpacingPopup"},
-        {"press":"settingsDisplay"},
+        {"press": "settingsDisplay", "unless": "settingsBack"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press":"settingsClose"},
         {"hidden":"settingsPanel"},
         {"settle":true}
@@ -656,7 +672,9 @@
         {"press":"readingMenuSettings"},
         {"visible":"settingsStyling"},
         {"press":"settingsDisplay"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press":"settingsStyling"},
+        {"reveal":"settingsVerticalSpacing"},
         {"press":"settingsVerticalSpacing"},
         {"event":"panel-open","panel":"styling"},
         {"press":"settingsVerticalSpacingClose"},
@@ -672,7 +690,8 @@
         {"hidden":"settingsVerticalSpacingPopup"}
       ],
       "teardown": [
-        {"press":"settingsDisplay"},
+        {"press": "settingsDisplay", "unless": "settingsBack"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press":"settingsClose"},
         {"hidden":"settingsPanel"},
         {"settle":true}
@@ -682,7 +701,7 @@
     {
       "id": "panel.acknowledgments",
       "kind": "e2e",
-      "paths": ["src/app/about/acknowledgments.cpp", "src/ui/"],
+      "paths": ["src/app/about/acknowledgments.cpp", "src/app/about/license_text.cpp", "src/app/about/license_text.h", "src/ui/"],
       "book": "benchmark",
       "setup": [
         {"press": "readingPage", "unless": "readingMenuSettings"},
@@ -702,6 +721,7 @@
       ],
       "sample": {"event": "panel-open", "panel": "acknowledgments", "field": "total_ms", "stages": true},
       "teardown": [
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsClose"},
         {"hidden": "settingsPanel"}
       ]
@@ -733,6 +753,7 @@
       "teardown": [
         {"press": "acknowledgmentsBack"},
         {"visible": "aboutVersion"},
+        {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsClose"},
         {"hidden": "settingsPanel"}
       ]
@@ -740,7 +761,7 @@
     {
       "id": "panel.footnote",
       "kind": "e2e",
-      "paths": ["src/app/reader/panels/link_panel.cpp", "src/ui/", "src/app/reader/window/reader.cpp"],
+      "paths": ["src/app/reader/navigation/link_panel.cpp", "src/ui/", "src/app/reader/window/reader.cpp"],
       "book": "notes",
       "steps": [
         {"hold": {"link": "long note"}},
@@ -957,7 +978,7 @@
         {"key":"PageDown"},
         {"event":"page-turn-painted","as":"turn5"},
         {"mark_end":true},
-        {"event":"native-sync-end","earlier":true,"as":"sync","timeout":600000}
+        {"event":"native-sync-end","where":{"ended":true},"earlier":true,"as":"sync","timeout":600000}
       ],
       "after": [
         {"settle":true},
@@ -980,7 +1001,261 @@
     {"id": "resources.layout", "kind": "e2e", "repeat": 3, "paths": ["src/"], "book": "benchmark", "fixture": {"cache": "cold", "starts": "after the open settled", "ends": "full-document-ready after three page turns, which start the background layout, and the reader settled", "mode": "hybrid"}, "steps": [{"close": true}, {"event": "book-close"}, {"forget": "benchmark"}, {"open": "benchmark"}, {"mark": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"event": "full-document-ready", "as": "whole", "earlier": true, "timeout": 120000, "where": {"from_cache": false}}, {"settle": true}, {"mark_end": true}], "sample": {"timer": true, "resources": true, "count": {"profile_transactions": "operation-start/profile-transaction", "profile_checkpoints": "profile-checkpoint", "native_saves": "native-save-start", "document_cache_saves": "document-cache-save"}, "stages": {"whole_pages": {"event": "whole", "field": "pages"}}}, "rendering": "hybrid"},
     {"id": "resources.turn.forward", "kind": "e2e", "repeat": 10, "paths": ["src/"], "book": "benchmark", "fixture": {"layout": "whole book ready", "turn": "PageDown", "mode": "hybrid"}, "expect": {"profile_transactions": 0, "profile_checkpoints": 0, "native_saves": 0, "document_cache_saves": 0}, "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"press": "readingPage", "unless": "navigationChapters"}, {"visible": "navigationChapters"}, {"press": "navigationChapters"}, {"visible": "chapter1"}, {"press": "chapter1"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000}, {"settle": true}], "steps": [{"mark": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "turn"}, {"settle": true}, {"wait_ms": 1000}, {"mark_end": true}], "sample": {"timer": true, "resources": true, "count": {"profile_transactions": "operation-start/profile-transaction", "profile_checkpoints": "profile-checkpoint", "native_saves": "native-save-start", "document_cache_saves": "document-cache-save"}, "stages": {"painted_ms": {"event": "turn", "field": "elapsed_ms"}}}, "rendering": "hybrid"},
     {"id": "resources.turn.backward", "kind": "e2e", "repeat": 10, "paths": ["src/"], "book": "benchmark", "fixture": {"layout": "whole book ready", "turn": "PageUp", "mode": "hybrid"}, "expect": {"profile_transactions": 0, "profile_checkpoints": 0, "native_saves": 0, "document_cache_saves": 0}, "setup": [{"settle": true}], "steps": [{"mark": true}, {"key": "PageUp"}, {"event": "page-turn-painted", "as": "turn"}, {"settle": true}, {"wait_ms": 1000}, {"mark_end": true}], "sample": {"timer": true, "resources": true, "count": {"profile_transactions": "operation-start/profile-transaction", "profile_checkpoints": "profile-checkpoint", "native_saves": "native-save-start", "document_cache_saves": "document-cache-save"}, "stages": {"painted_ms": {"event": "turn", "field": "elapsed_ms"}}}, "rendering": "hybrid"},
-    {"id": "resources.close", "kind": "e2e", "repeat": 3, "paths": ["src/"], "book": "benchmark", "fixture": {"layout": "whole book ready", "ends": "reader gone and its saves done", "mode": "hybrid"}, "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000}, {"settle": true}], "steps": [{"mark": true}, {"close": true}, {"event": "book-close", "earlier": true, "as": "closed"}, {"mark_end": true}], "after": [{"open": "benchmark"}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000}, {"settle": true}], "sample": {"timer": true, "resources": true, "count": {"profile_transactions": "operation-start/profile-transaction", "profile_checkpoints": "profile-checkpoint", "native_saves": "native-save-start", "document_cache_saves": "document-cache-save"}, "stages": {"book_close_ms": {"event": "closed", "field": "total_ms"}}}, "rendering": "hybrid"},
+    {"id": "resources.close", "kind": "e2e", "repeat": 3, "paths": ["src/"], "book": "benchmark", "fixture": {"layout": "whole book ready", "ends": "reader gone and its saves done", "mode": "hybrid"}, "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark", "fresh": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000}, {"settle": true}], "steps": [{"mark": true}, {"close": true}, {"event": "book-close", "earlier": true, "as": "closed"}, {"mark_end": true}], "after": [{"open": "benchmark", "fresh": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000}, {"settle": true}], "sample": {"timer": true, "resources": true, "count": {"profile_transactions": "operation-start/profile-transaction", "profile_checkpoints": "profile-checkpoint", "native_saves": "native-save-start", "document_cache_saves": "document-cache-save"}, "stages": {"book_close_ms": {"event": "closed", "field": "total_ms"}}}, "rendering": "hybrid"},
+    {
+      "id": "panel.styling.interactive.word-spacing",
+      "kind": "e2e",
+      "opt_in": true,
+      "paired": true,
+      "book": "benchmark",
+      "warmup": 1,
+      "repeat": 5,
+      "paths": ["src/app/reader/settings/", "src/ui/", "src/app/reader/window/reader_settings.cpp", "src/reading/style_sample.cpp"],
+      "fixture": {"mode": "interactive", "page_idle_ms": 0, "before_tap_ms": 500},
+      "steps": [
+        {"hidden": "settingsPanel"},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"settle": true},
+        {"press": "readingPage"},
+        {"visible": "readingMenuSettings"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "readingMenuSettings"},
+        {"visible": "settingsStyling"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsStyling"},
+        {"visible": "settingsWordSpacing"},
+        {"settle": true},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsWordSpacing"},
+        {"event": "panel-open", "panel": "styling"}
+      ],
+      "after": [
+        {"press": "settingsWordSpacingClose"},
+        {"hidden": "settingsWordSpacingPopup"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose"},
+        {"hidden": "settingsPanel"},
+        {"settle": true}
+      ],
+      "sample": {"event": "panel-open", "panel": "styling", "field": "total_ms", "stages": true}
+    },
+    {
+      "id": "panel.styling.interactive.tracking",
+      "kind": "e2e",
+      "opt_in": true,
+      "paired": true,
+      "book": "benchmark",
+      "warmup": 1,
+      "repeat": 5,
+      "paths": ["src/app/reader/settings/", "src/ui/", "src/app/reader/window/reader_settings.cpp", "src/reading/style_sample.cpp"],
+      "fixture": {"mode": "interactive", "page_idle_ms": 0, "before_tap_ms": 500},
+      "steps": [
+        {"hidden": "settingsPanel"},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"settle": true},
+        {"press": "readingPage"},
+        {"visible": "readingMenuSettings"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "readingMenuSettings"},
+        {"visible": "settingsStyling"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsStyling"},
+        {"visible": "settingsJustificationTracking"},
+        {"settle": true},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsJustificationTracking"},
+        {"event": "panel-open", "panel": "styling"}
+      ],
+      "after": [
+        {"press": "settingsTrackingClose"},
+        {"hidden": "settingsTrackingPopup"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose"},
+        {"hidden": "settingsPanel"},
+        {"settle": true}
+      ],
+      "sample": {"event": "panel-open", "panel": "styling", "field": "total_ms", "stages": true}
+    },
+    {
+      "id": "panel.styling.interactive.widows",
+      "kind": "e2e",
+      "opt_in": true,
+      "paired": true,
+      "book": "benchmark",
+      "warmup": 1,
+      "repeat": 5,
+      "paths": ["src/app/reader/settings/", "src/app/reader/window/reader_settings.cpp", "src/reading/style_sample.cpp"],
+      "fixture": {"mode": "interactive", "page_idle_ms": 0, "before_tap_ms": 500},
+      "steps": [
+        {"hidden": "settingsPanel"},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"settle": true},
+        {"press": "readingPage"},
+        {"visible": "readingMenuSettings"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "readingMenuSettings"},
+        {"visible": "settingsStyling"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsDisplay"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsStyling"},
+        {"visible": "settingsWidowsOrphans"},
+        {"settle": true},
+        {"wait_ms": 500},
+        {"settle": true},
+        {"press": "settingsWidowsOrphans"},
+        {"event": "panel-open", "panel": "styling"}
+      ],
+      "after": [
+        {"press": "settingsWidowsOrphansClose"},
+        {"hidden": "settingsWidowsOrphansPopup"},
+        {"press": "settingsDisplay", "unless": "settingsBack"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose"},
+        {"hidden": "settingsPanel"},
+        {"settle": true}
+      ],
+      "sample": {"event": "panel-open", "panel": "styling", "field": "total_ms", "stages": true}
+    },
+    {
+      "id": "panel.styling.settled.word-spacing",
+      "kind": "e2e",
+      "opt_in": true,
+      "paired": true,
+      "book": "benchmark",
+      "warmup": 1,
+      "repeat": 5,
+      "paths": ["src/app/reader/settings/", "src/ui/", "src/app/reader/window/reader_settings.cpp", "src/reading/style_sample.cpp"],
+      "fixture": {"mode": "settled", "page_idle_ms": 5000, "before_tap_ms": 1500},
+      "steps": [
+        {"hidden": "settingsPanel"},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"settle": true},
+        {"wait_ms": 5000},
+        {"settle": true},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"press": "readingPage"},
+        {"visible": "readingMenuSettings"},
+        {"press": "readingMenuSettings"},
+        {"visible": "settingsStyling"},
+        {"press": "settingsStyling"},
+        {"visible": "settingsWordSpacing"},
+        {"settle": true},
+        {"wait_ms": 1500},
+        {"settle": true},
+        {"press": "settingsWordSpacing"},
+        {"event": "panel-open", "panel": "styling"}
+      ],
+      "after": [
+        {"press": "settingsWordSpacingClose"},
+        {"hidden": "settingsWordSpacingPopup"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose"},
+        {"hidden": "settingsPanel"},
+        {"settle": true}
+      ],
+      "sample": {"event": "panel-open", "panel": "styling", "field": "total_ms", "stages": true}
+    },
+    {
+      "id": "panel.styling.settled.tracking",
+      "kind": "e2e",
+      "opt_in": true,
+      "paired": true,
+      "book": "benchmark",
+      "warmup": 1,
+      "repeat": 5,
+      "paths": ["src/app/reader/settings/", "src/ui/", "src/app/reader/window/reader_settings.cpp", "src/reading/style_sample.cpp"],
+      "fixture": {"mode": "settled", "page_idle_ms": 5000, "before_tap_ms": 1500},
+      "steps": [
+        {"hidden": "settingsPanel"},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"settle": true},
+        {"wait_ms": 5000},
+        {"settle": true},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"press": "readingPage"},
+        {"visible": "readingMenuSettings"},
+        {"press": "readingMenuSettings"},
+        {"visible": "settingsStyling"},
+        {"press": "settingsStyling"},
+        {"visible": "settingsJustificationTracking"},
+        {"settle": true},
+        {"wait_ms": 1500},
+        {"settle": true},
+        {"press": "settingsJustificationTracking"},
+        {"event": "panel-open", "panel": "styling"}
+      ],
+      "after": [
+        {"press": "settingsTrackingClose"},
+        {"hidden": "settingsTrackingPopup"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose"},
+        {"hidden": "settingsPanel"},
+        {"settle": true}
+      ],
+      "sample": {"event": "panel-open", "panel": "styling", "field": "total_ms", "stages": true}
+    },
+    {
+      "id": "panel.styling.settled.widows",
+      "kind": "e2e",
+      "opt_in": true,
+      "paired": true,
+      "book": "benchmark",
+      "warmup": 1,
+      "repeat": 5,
+      "paths": ["src/app/reader/settings/", "src/app/reader/window/reader_settings.cpp", "src/reading/style_sample.cpp"],
+      "fixture": {"mode": "settled", "page_idle_ms": 5000, "before_tap_ms": 1500},
+      "steps": [
+        {"hidden": "settingsPanel"},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"settle": true},
+        {"wait_ms": 5000},
+        {"settle": true},
+        {"hidden": "readingMenuSettings"},
+        {"visible": "readingPage"},
+        {"press": "readingPage"},
+        {"visible": "readingMenuSettings"},
+        {"press": "readingMenuSettings"},
+        {"visible": "settingsStyling"},
+        {"press": "settingsDisplay"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsStyling"},
+        {"visible": "settingsWidowsOrphans"},
+        {"settle": true},
+        {"wait_ms": 1500},
+        {"settle": true},
+        {"press": "settingsWidowsOrphans"},
+        {"event": "panel-open", "panel": "styling"}
+      ],
+      "after": [
+        {"press": "settingsWidowsOrphansClose"},
+        {"hidden": "settingsWidowsOrphansPopup"},
+        {"press": "settingsDisplay", "unless": "settingsBack"},
+        {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose"},
+        {"hidden": "settingsPanel"},
+        {"settle": true}
+      ],
+      "sample": {"event": "panel-open", "panel": "styling", "field": "total_ms", "stages": true}
+    },
     {"id": "hybrid.swap.type-tester", "kind": "e2e", "opt_in": true, "repeat": 5, "paths": ["src/reading/", "src/engine/", "src/app/reader/window/"], "book": "type-tester", "fixture": {"mode": "hybrid", "cache": "cold", "turn": "PageDown", "swap": "the first turn after full-document-ready adopts the whole book; back is a whole-book turn to the same page, for comparison"}, "steps": [{"close": true}, {"event": "book-close"}, {"open": "type-tester", "fresh": true}, {"event": "reader-shown"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "chapter"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000, "where": {"from_cache": false}}, {"settle": true}, {"wait_ms": 1000}, {"mark": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "swap", "where": {"whole_book": true}}, {"settle": true}, {"mark_end": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "next"}, {"settle": true}, {"wait_ms": 1000}, {"key": "PageUp"}, {"event": "page-turn-painted", "as": "back"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "again"}, {"settle": true}], "sample": {"timer": true, "stages": {"chapter_painted_ms": {"event": "chapter", "field": "elapsed_ms"}, "swap_painted_ms": {"event": "swap", "field": "elapsed_ms"}, "back_painted_ms": {"event": "back", "field": "elapsed_ms"}}}, "rendering": "hybrid"},
     {"id": "hybrid.swap.alice", "kind": "e2e", "opt_in": true, "repeat": 5, "paths": ["src/reading/", "src/engine/", "src/app/reader/window/"], "book": "alice", "fixture": {"mode": "hybrid", "cache": "cold", "turn": "PageDown", "swap": "the first turn after full-document-ready adopts the whole book; back is a whole-book turn to the same page, for comparison"}, "steps": [{"close": true}, {"event": "book-close"}, {"open": "alice", "fresh": true}, {"event": "reader-shown"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "chapter"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000, "where": {"from_cache": false}}, {"settle": true}, {"wait_ms": 1000}, {"mark": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "swap", "where": {"whole_book": true}}, {"settle": true}, {"mark_end": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "next"}, {"settle": true}, {"wait_ms": 1000}, {"key": "PageUp"}, {"event": "page-turn-painted", "as": "back"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "again"}, {"settle": true}], "sample": {"timer": true, "stages": {"chapter_painted_ms": {"event": "chapter", "field": "elapsed_ms"}, "swap_painted_ms": {"event": "swap", "field": "elapsed_ms"}, "back_painted_ms": {"event": "back", "field": "elapsed_ms"}}}, "rendering": "hybrid"},
     {"id": "hybrid.swap.moby-dick", "kind": "e2e", "opt_in": true, "repeat": 5, "paths": ["src/reading/", "src/engine/", "src/app/reader/window/"], "book": "moby-dick", "fixture": {"mode": "hybrid", "cache": "cold", "turn": "PageDown", "swap": "the first turn after full-document-ready adopts the whole book; back is a whole-book turn to the same page, for comparison"}, "steps": [{"close": true}, {"event": "book-close"}, {"open": "moby-dick", "fresh": true}, {"event": "reader-shown"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "chapter"}, {"settle": true}, {"event": "full-document-ready", "earlier": true, "timeout": 120000, "where": {"from_cache": false}}, {"settle": true}, {"wait_ms": 1000}, {"mark": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "swap", "where": {"whole_book": true}}, {"settle": true}, {"mark_end": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "next"}, {"settle": true}, {"wait_ms": 1000}, {"key": "PageUp"}, {"event": "page-turn-painted", "as": "back"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted", "as": "again"}, {"settle": true}], "sample": {"timer": true, "stages": {"chapter_painted_ms": {"event": "chapter", "field": "elapsed_ms"}, "swap_painted_ms": {"event": "swap", "field": "elapsed_ms"}, "back_painted_ms": {"event": "back", "field": "elapsed_ms"}}}, "rendering": "hybrid"},
@@ -1001,6 +1276,52 @@
     {"kind": "e2e", "paths": ["src/reading/", "src/engine/", "src/publication/", "src/app/reader/window/", "dependencies/"], "book": "opened", "opt_in": true, "repeat": 120, "id": "reading.turn.fast", "steps": [{"key": "PageDown"}, {"event": "page-turn-painted"}], "sample": {"event": "page-turn-painted", "field": "elapsed_ms", "stages": true}},
     {"kind": "memory", "unit": "KiB", "paths": ["src/", "dependencies/"], "book": "opened", "opt_in": true, "repeat": 1, "id": "reading.memory", "steps": [{"settle": true}], "sample": {"memory": "rss_kib"}},
     {
+      "id": "long-chapter.jump",
+      "kind": "e2e",
+      "opt_in": true,
+      "isolated_profile": true,
+      "paths": ["src/app/reader/", "src/reading/", "src/engine/", "src/publication/"],
+      "book": "opened",
+      "rendering": "fast",
+      "repeat": 3,
+      "steps": [
+        {"press": "readingPage", "unless": "navigationChapters"},
+        {"visible": "navigationChapters"},
+        {"press": "navigationChapters"},
+        {"visible": "chapter1"},
+        {"settle": true},
+        {"press": "chapter1"},
+        {"hidden": "contents"},
+        {"settle": true},
+        {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"},
+        {"settle": true},
+        {"close": true},
+        {"event": "book-close"},
+        {"open": "opened", "fresh": true},
+        {"event": "reader-shown"},
+        {"settle": true},
+        {"remember": "start"},
+        {"press": "readingPage", "unless": "navigationChapters"},
+        {"visible": "navigationChapters"},
+        {"press": "navigationChapters"},
+        {"visible": "chapter3"},
+        {"settle": true},
+        {"mark": true},
+        {"press": "chapter3"},
+        {"hidden": "contents"},
+        {"settle": true},
+        {"mark_end": true},
+        {"expect": "position", "not_as": "start", "check": "The jump changes the reading position"}
+      ],
+      "after": [
+        {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"},
+        {"settle": true}
+      ],
+      "sample": {"timer": true}
+    },
+    {
       "id": "check.settings.sections",
       "kind": "check",
       "opt_in": true,
@@ -1008,39 +1329,46 @@
       "book": "benchmark",
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
-        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsPages"},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"},
         {"press": "settingsDisplay"},
-        {"widget": "settingsDisplay", "is": true, "check": "Display opens"},
+        {"widget": "settingsDisplay", "is": true, "unless": "settingsBack", "check": "Display opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 0, "if": "settingsBack", "check": "Display opens"},
         {"reveal": "settingsDarkMode"},
         {"widget": "settingsDarkMode", "property": "visible", "is": true, "check": "Display shows Dark mode"},
         {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsControls"},
-        {"widget": "settingsControls", "is": true, "check": "Controls opens"},
+        {"widget": "settingsControls", "is": true, "unless": "settingsBack", "check": "Controls opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 1, "if": "settingsBack", "check": "Controls opens"},
         {"reveal": "settingsAnnotationInteraction"},
         {"widget": "settingsAnnotationInteraction", "property": "visible", "is": true, "check": "Controls shows the highlight interaction"},
         {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsDefaults"},
-        {"widget": "settingsDefaults", "is": true, "check": "Defaults opens"},
+        {"widget": "settingsDefaults", "is": true, "unless": "settingsBack", "check": "Defaults opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 2, "if": "settingsBack", "check": "Defaults opens"},
         {"reveal": "settingsRestoreBookDefaults"},
         {"widget": "settingsRestoreBookDefaults", "property": "visible", "is": true, "check": "Defaults shows Restore book defaults"},
         {"reveal": "settingsRestoreDefaults"},
         {"widget": "settingsRestoreDefaults", "property": "visible", "is": true, "check": "Defaults shows Restore appearance defaults"},
         {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsStyling"},
-        {"widget": "settingsStyling", "is": true, "check": "Styling opens"},
+        {"widget": "settingsStyling", "is": true, "unless": "settingsBack", "check": "Styling opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 3, "if": "settingsBack", "check": "Styling opens"},
         {"reveal": "settingsWordSpacing"},
         {"widget": "settingsWordSpacing", "property": "visible", "is": true, "check": "Styling shows Word spacing"},
         {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsSystem"},
-        {"widget": "settingsSystem", "is": true, "check": "System opens"},
+        {"widget": "settingsSystem", "is": true, "unless": "settingsBack", "check": "System opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 5, "if": "settingsBack", "check": "System opens"},
         {"reveal": "settingsTheming"},
         {"widget": "settingsTheming", "property": "visible", "is": true, "check": "System shows Theming"},
         {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsKosync"},
-        {"widget": "settingsKosync", "is": true, "check": "KOSync opens"},
+        {"widget": "settingsKosync", "is": true, "unless": "settingsBack", "check": "KOSync opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 7, "if": "settingsBack", "check": "KOSync opens"},
         {"press": "settingsBack", "if": "settingsBack"},
         {"press": "settingsAbout"},
-        {"widget": "settingsAbout", "is": true, "check": "About opens"},
+        {"widget": "settingsAbout", "is": true, "unless": "settingsBack", "check": "About opens"},
+        {"widget": "settingsPages", "property": "currentIndex", "is": 6, "if": "settingsBack", "check": "About opens"},
         {"widget": "aboutVersion", "property": "visible", "is": true, "check": "About shows the version"}
       ],
       "teardown": [
@@ -1064,7 +1392,7 @@
         {"expect": "font_pixels", "above": "start", "timeout": 30000, "check": "Larger raises the text size"},
         {"expect": "weight_steps", "above": "start", "check": "Heavier raises the weight"},
         {"expect": "margin_pixels", "above": "start", "check": "Wider raises the margins"},
-        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsPages"},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"},
         {"press": "settingsDefaults"}, {"reveal": "settingsRestoreBookDefaults"}, {"press": "settingsRestoreBookDefaults"},
         {"visible": "settingsRestoreBookConfirmation"}, {"press": "settingsConfirmBookDefaults"}, {"hidden": "settingsRestoreBookConfirmation"},
         {"widget": "settingsRestoreBookDefaults", "property": "enabled", "is": false, "check": "Restore book defaults shows the defaults as chosen"},
@@ -1090,7 +1418,7 @@
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
         {"remember": "start"},
-        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsPages"},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"},
         {"press": "settingsStyling"}, {"reveal": "settingsInpageFootnotes"},
         {"remember": "footnotes", "widget": "settingsInpageFootnotes"},
         {"press": "settingsInpageFootnotes"},
@@ -1123,7 +1451,7 @@
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
         {"remember": "start"},
-        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsPages"},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"},
         {"press": "settingsSystem"}, {"reveal": "settingsTheming"}, {"press": "settingsTheming"},
         {"reveal": "settingsUiFont"}, {"press": "settingsUiFont"}, {"visible": "settingsFontPopup"},
         {"choose": "Kalam", "in": "settingsFontChoices", "next": "settingsFontNext", "previous": "settingsFontPrevious", "keep": "interface"},
@@ -1148,7 +1476,7 @@
       "kind": "check",
       "opt_in": true,
       "needs": ["light"],
-      "paths": ["src/app/reader/panels/light_panel.cpp", "src/ui/controls/", "src/app/reader/window/"],
+      "paths": ["src/app/reader/light/", "src/ui/controls/", "src/app/reader/window/"],
       "book": "benchmark",
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
@@ -1173,6 +1501,7 @@
         {"expect": "dark_mode", "same_as": "start", "timeout": 10000, "check": "The page returns from dark mode"}
       ],
       "teardown": [
+        {"widget": "automaticBrightness", "restore": "brightness"}, {"widget": "automaticWarmth", "restore": "warmth"}, {"widget": "lightDarkMode", "restore": "dark"},
         {"press": "readingPage", "if": "lightPanel"}, {"hidden": "lightPanel"},
         {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
       ]
@@ -1186,7 +1515,7 @@
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
         {"remember": "start"},
-        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsPages"},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"},
         {"press": "settingsDisplay"}, {"reveal": "settingsDarkMode"},
         {"remember": "option", "widget": "settingsDarkMode"},
         {"press": "settingsDarkMode"},
@@ -1197,7 +1526,7 @@
         {"expect": "dark_mode", "not_as": "start", "timeout": 10000, "check": "The page follows dark mode"},
         {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true},
         {"expect": "dark_mode", "not_as": "start", "check": "Dark mode is saved"},
-        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsPages"},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"},
         {"press": "settingsDisplay"}, {"reveal": "settingsDarkMode"}, {"press": "settingsDarkMode"},
         {"widget": "settingsDarkMode", "same_as": "option", "check": "Dark mode turns back in Settings"},
         {"widget": "settingsDarkMode", "property": "enabled", "is": true, "timeout": 30000, "check": "Dark mode finishes applying again"},
@@ -1216,7 +1545,7 @@
       "kind": "check",
       "opt_in": true,
       "needs": ["rotation"],
-      "paths": ["src/app/reader/settings/appearance_panel.cpp", "src/app/reader/window/", "src/platform/", "src/hosts/kobo/common/orientation.h", "src/hosts/kobo/nickel-qt5/orientation.cpp", "src/hosts/kobo/nickel-qt6/orientation.cpp"],
+      "paths": ["src/app/reader/settings/appearance_panel.cpp", "src/app/reader/settings/dialogs/appearance_sheet.cpp", "src/app/reader/settings/controls/", "src/app/reader/window/", "src/platform/", "src/hosts/kobo/common/orientation.h", "src/hosts/kobo/nickel-qt5/orientation.cpp", "src/hosts/kobo/nickel-qt6/orientation.cpp"],
       "book": "benchmark",
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
@@ -1340,7 +1669,7 @@
       "kind": "check",
       "opt_in": true,
       "needs": ["dictionary"],
-      "paths": ["src/app/reader/panels/dictionary_panel.cpp", "src/dictionaries/", "src/app/reader/window/"],
+      "paths": ["src/app/reader/dictionaries/dictionary_panel.cpp", "src/dictionaries/", "src/app/reader/window/"],
       "book": "benchmark",
       "setup": [{"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}],
       "steps": [
@@ -1352,6 +1681,434 @@
       ],
       "teardown": [
         {"press": "readingPage", "if": "dictionary"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.page-turns",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/reading/", "src/app/reader/window/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}, {"key": "PageDown"}, {"event": "page-turn-painted"},
+        {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"key": "PageDown"},
+        {"event": "page-turn-painted"}, {"settle": true},
+        {"expect": "position", "not_as": "start", "check": "The next page turns the page"},
+        {"key": "PageUp"}, {"event": "page-turn-painted"}, {"key": "PageUp"}, {"event": "page-turn-painted"}, {"key": "PageUp"},
+        {"event": "page-turn-painted"}, {"settle": true},
+        {"expect": "position", "same_as": "start", "check": "The previous page returns to the same place"}
+      ],
+      "teardown": [
+        {"settle": true}
+      ]
+    },
+    {
+      "id": "check.chapters",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/navigation/", "src/engine/", "src/app/reader/window/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}, {"press": "readingPage", "unless": "navigationChapters"},
+        {"visible": "navigationChapters"}, {"press": "navigationChapters"}, {"visible": "chapter0"}, {"press": "chapter0"}, {"hidden": "contents"},
+        {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "navigationChapters"}, {"visible": "navigationChapters"}, {"press": "navigationChapters"},
+        {"widget": "contents", "property": "visible", "is": true, "check": "The chapter list opens"},
+        {"visible": "chapter4"}, {"press": "chapter4"}, {"hidden": "contents"}, {"settle": true},
+        {"expect": "position", "not_as": "start", "check": "A chapter opens its page"},
+        {"remember": "chapter"}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true},
+        {"expect": "position", "same_as": "chapter", "check": "The book opens again at the same place"}
+      ],
+      "teardown": [
+        {"press": "contentsClose", "if": "contentsClose"}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"settle": true}
+      ]
+    },
+    {
+      "id": "check.notes",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/reading/highlight_session.cpp", "src/app/reader/annotations/", "src/storage/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "readingMenuAnnotate"}, {"visible": "readingMenuAnnotate"}, {"press": "readingMenuAnnotate"},
+        {"hidden": "readingMenuControlsTop"}, {"hold": {"text": "discourtesy"}, "ms": 1000}, {"visible": "annotationAddNote"}, {"press": "annotationAddNote"},
+        {"widget": "noteText", "property": "visible", "is": true, "check": "Add note opens the note"},
+        {"type": "A note from the check", "into": "noteText"}, {"press": "noteSave"}, {"hidden": "noteText"},
+        {"expect": "highlight_count", "above": "start", "by": 1, "check": "The note adds its highlight"},
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}, {"press": "readingPage", "unless": "readingMenuAnnotate"},
+        {"visible": "readingMenuAnnotate"}, {"press": "readingMenuAnnotate"}, {"hidden": "readingMenuControlsTop"},
+        {"hold": {"text": "discourtesy"}, "ms": 1000}, {"visible": "annotationEditNote"}, {"press": "annotationEditNote"}, {"visible": "noteText"},
+        {"widget": "noteText", "property": "plainText", "is": "A note from the check", "check": "The note is saved"},
+        {"press": "noteCancel"}, {"hidden": "noteText"}, {"hold": {"text": "discourtesy"}, "ms": 1000}, {"visible": "annotationRemove"},
+        {"press": "annotationRemove"}, {"visible": "confirmRemoveAnnotation"}, {"press": "confirmRemoveAnnotation"}, {"hidden": "confirmRemoveAnnotation"},
+        {"expect": "highlight_count", "same_as": "start", "check": "Remove deletes the note and its highlight"}
+      ],
+      "teardown": [
+        {"press": "noteCancel", "if": "noteText"}, {"press": "annotationCancel", "if": "annotationCancel"},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.stats",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/navigation/chapter_graph.cpp", "src/app/reader/activity/", "src/library/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"press": "readingPage", "unless": "navigationStats"}, {"visible": "navigationStats"}, {"press": "navigationStats"},
+        {"widget": "chapterGraph", "property": "visible", "is": true, "check": "Stats opens"},
+        {"press": "graphActivity", "if": "graphActivity"}, {"press": "graphActivityCell", "if": "graphActivityCell"},
+        {"widget": "activityOverview", "property": "visible", "is": true, "timeout": 30000, "check": "Activity opens"},
+        {"press": "activityWelcomeClose", "if": "activityWelcomeClose"}, {"press": "activityCalendarTab"},
+        {"widget": "activityCalendar", "property": "visible", "is": true, "check": "The calendar opens"},
+        {"press": "activityRecordsTab"},
+        {"widget": "activityRecords", "property": "visible", "is": true, "check": "The records open"}
+      ],
+      "teardown": [
+        {"press": "activityClose", "if": "activityClose"}, {"hidden": "activity"}, {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.text-presets",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/settings/", "src/settings/text_presets.cpp", "src/reading/appearance_settings.cpp"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "navigationText"}, {"visible": "navigationText"}, {"press": "navigationText"},
+        {"visible": "textPresetToggle"}, {"press": "textPresetToggle", "unless": "textPresetAll"}, {"visible": "textPresetAll"},
+        {"press": "textPreset_modern"}, {"settle": true}, {"press": "navigationText", "if": "readingMenuPanel"}, {"hidden": "readingMenuPanel"}, {"press": "readingPage"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "font_face", "is": "NV Jost", "timeout": 30000, "check": "A preset changes the font"},
+        {"press": "readingPage", "unless": "navigationText"}, {"visible": "navigationText"}, {"press": "navigationText"}, {"visible": "appearanceLarger"},
+        {"press": "appearanceLarger"}, {"visible": "textPresetAll"}, {"press": "textPresetAll"}, {"visible": "textPresetGrid"},
+        {"press": "textPresetGrid", "at": [0.25, 0.16]}, {"visible": "textPresetNameInput"}, {"type": "Check preset", "into": "textPresetNameInput"},
+        {"press": "textPresetNameSave"}, {"hidden": "textPresetNameInput"},
+        {"expect": "display_settings.text_presets", "not_as": "start", "check": "Save adds a preset"},
+        {"press": "textPresetGalleryClose", "if": "textPresetGalleryClose"}, {"hidden": "textPresetGallery"},
+        {"settle": true}, {"press": "navigationText", "if": "readingMenuPanel"}, {"hidden": "readingMenuPanel"}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "font_pixels", "above": "start", "timeout": 30000, "check": "The larger text stays"}
+      ],
+      "teardown": [
+        {"press": "textPresetNameCancel", "if": "textPresetNameInput"}, {"press": "textPresetGalleryClose", "if": "textPresetGalleryClose"},
+        {"press": "readingPage", "unless": "navigationText"}, {"visible": "navigationText"}, {"press": "navigationText"}, {"visible": "textPresetAll"},
+        {"press": "textPreset_kobalt"}, {"settle": true}, {"press": "navigationText", "if": "readingMenuPanel"}, {"hidden": "readingMenuPanel"}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.header-footer",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/settings/", "src/app/reader/views/reading_page.cpp", "src/model/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "navigationLayout"}, {"visible": "navigationLayout"}, {"press": "navigationLayout"},
+        {"reveal": "headerFooter", "next": "appearanceNext", "previous": "appearancePrevious"}, {"press": "headerFooter"}, {"visible": "headerFooterView"},
+        {"press": "headerFooterPreset_alternative_a"}, {"press": "headerFooterClose"}, {"hidden": "headerFooterView"},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "header_footer_preset", "is": "alternative_a", "timeout": 30000, "check": "The page uses the chosen header and footer"},
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true},
+        {"expect": "header_footer_preset", "is": "alternative_a", "check": "The header and footer are saved"}
+      ],
+      "teardown": [
+        {"press": "headerFooterClose", "if": "headerFooterClose"}, {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.columns",
+      "kind": "check",
+      "opt_in": true,
+      "needs": ["rotation"],
+      "paths": ["src/app/reader/settings/", "src/app/reader/window/reader.cpp", "src/render/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
+        {"visible": "settingsDisplay"}, {"press": "settingsDisplay"}, {"reveal": "settingsColumnsSettings"}, {"press": "settingsColumnsSettings"},
+        {"visible": "settingsLandscapeColumns"}, {"press": "settingsLandscapeColumns"}, {"press": "settingsColumnsDone"}, {"hidden": "settingsColumnsPopup"},
+        {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "display_settings.two_columns_landscape", "is": true, "check": "Two columns turns on"},
+        {"press": "readingPage", "unless": "navigationLayout"}, {"visible": "navigationLayout"}, {"press": "navigationLayout"},
+        {"reveal": "orientation2", "next": "appearanceNext", "previous": "appearancePrevious"}, {"press": "orientation2"},
+        {"expect": "viewport_width", "same_as": "start", "field": "viewport_height", "timeout": 10000, "check": "Landscape swaps the width and the height"},
+        {"settle": true}, {"press": "navigationLayout"}, {"hidden": "orientation2"}, {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "columns", "is": 2, "timeout": 30000, "check": "Landscape shows two columns"},
+        {"remember": "page"}, {"key": "PageDown"}, {"event": "page-turn-painted"}, {"settle": true},
+        {"expect": "position", "not_as": "page", "check": "A page turns with two columns"},
+        {"press": "readingPage", "unless": "navigationLayout"}, {"visible": "navigationLayout"}, {"press": "navigationLayout"},
+        {"reveal": "orientation1", "next": "appearanceNext", "previous": "appearancePrevious"}, {"press": "orientation1"},
+        {"expect": "viewport_width", "same_as": "start", "timeout": 10000, "check": "Portrait restores the width"},
+        {"settle": true}
+      ],
+      "teardown": [
+        {"press": "settingsColumnsCancel", "if": "settingsColumnsPopup"}, {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "unless": "navigationLayout"}, {"visible": "navigationLayout"}, {"press": "navigationLayout", "unless": "orientation1"},
+        {"reveal": "orientation1", "next": "appearanceNext", "previous": "appearancePrevious"}, {"press": "orientation1"}, {"settle": true},
+        {"press": "navigationLayout"}, {"hidden": "orientation1"}, {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.theme.icons",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/settings/pages/theming_page.cpp", "src/ui/style/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
+        {"visible": "settingsDisplay"}, {"press": "settingsSystem"}, {"reveal": "settingsTheming"}, {"press": "settingsTheming"},
+        {"reveal": "settingsIconTheme"}, {"press": "settingsIconTheme"}, {"visible": "settingsIconTheme_soft_disc"}, {"press": "settingsIconTheme_soft_disc"},
+        {"hidden": "settingsIconTheme_soft_disc"},
+        {"widget": "applyingProgress", "property": "visible", "is": false, "timeout": 30000, "check": "The Applying theme notice closes"},
+        {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "display_settings.ui_icon_style", "is": "soft_disc", "timeout": 30000, "check": "The icons change"},
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true},
+        {"expect": "display_settings.ui_icon_style", "is": "soft_disc", "check": "The icons are saved"}
+      ],
+      "teardown": [
+        {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.sleep-screen",
+      "kind": "check",
+      "opt_in": true,
+      "needs": ["sleep-screens"],
+      "paths": ["src/app/reader/settings/sleep_gallery.cpp", "src/model/sleep_settings.h", "src/settings/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "start"}, {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
+        {"visible": "settingsDisplay"}, {"press": "settingsSystem"}, {"reveal": "settingsSleepScreen"}, {"press": "settingsSleepScreen"},
+        {"widget": "sleepGallery", "property": "visible", "is": true, "check": "The sleep screens open"},
+        {"press": "sleepGalleryNext"}, {"settle": true}, {"press": "sleepGalleryGrid", "at": [0.25, 0.25]},
+        {"press": "sleepGalleryClose", "if": "sleepGalleryClose"}, {"hidden": "sleepGallery"}, {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "display_settings.sleep_design", "not_as": "start", "check": "A sleep screen can be chosen"},
+        {"remember": "chosen"}, {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true},
+        {"expect": "display_settings.sleep_design", "same_as": "chosen", "check": "The sleep screen is saved"}
+      ],
+      "teardown": [
+        {"press": "sleepGalleryClose", "if": "sleepGalleryClose"}, {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.zen-mode",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/navigation/navigation_zen.cpp", "src/app/reader/settings/pages/zen_page.cpp"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
+        {"visible": "settingsDisplay"}, {"press": "settingsDisplay"}, {"reveal": "settingsZenMode"}, {"press": "settingsZenMode"}, {"settle": true},
+        {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true},
+        {"expect": "display_settings.zen_mode", "is": true, "check": "Zen mode turns on"},
+        {"press": "readingPage"}, {"visible": "readingMenuSettings"},
+        {"widget": "navigationLayout", "property": "visible", "is": false, "check": "The menu shows fewer tabs"},
+        {"press": "readingMenuSettings"}, {"visible": "settingsZenSettings"}, {"reveal": "settingsZenLeave"}, {"press": "settingsZenLeave", "ms": 4000},
+        {"settle": true}, {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"},
+        {"hidden": "settingsPanel", "timeout": 30000}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"settle": true},
+        {"expect": "display_settings.zen_mode", "is": false, "check": "Zen mode turns off"}
+      ],
+      "teardown": [
+        {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
+        {"visible": "settingsPanel"}, {"wait_ms": 300}, {"reveal": "settingsZenLeave", "if": "settingsZenSettings"},
+        {"press": "settingsZenLeave", "ms": 4000, "if": "settingsZenLeave"}, {"settle": true}, {"press": "settingsBack", "if": "settingsBack"},
+        {"press": "settingsClose", "if": "settingsClose"}, {"hidden": "settingsPanel", "timeout": 30000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.saved-words",
+      "kind": "check",
+      "opt_in": true,
+      "needs": ["dictionary"],
+      "paths": ["src/app/reader/dictionaries/", "src/dictionaries/", "src/storage/"],
+      "book": "benchmark",
+      "setup": [
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}, {"press": "readingPage", "unless": "readingMenuBookmarks"},
+        {"visible": "readingMenuBookmarks"}, {"press": "readingMenuBookmarks"}, {"visible": "wordsTab"}, {"press": "wordsTab"}, {"wait_ms": 1000},
+        {"press": "largeWord0", "if": "largeWord0"}, {"visible": "wordPageRemove", "if": "largeWord0"}, {"press": "wordPageRemove", "if": "wordPageRemove"},
+        {"visible": "confirmRemoveWord", "if": "wordPageRemove"}, {"press": "confirmRemoveWord", "if": "confirmRemoveWord"}, {"hidden": "wordPageRemove"},
+        {"wait_ms": 500}, {"press": "largeWord0", "if": "largeWord0"}, {"visible": "wordPageRemove", "if": "largeWord0"},
+        {"press": "wordPageRemove", "if": "wordPageRemove"}, {"visible": "confirmRemoveWord", "if": "wordPageRemove"},
+        {"press": "confirmRemoveWord", "if": "confirmRemoveWord"}, {"hidden": "wordPageRemove"}, {"wait_ms": 500}, {"press": "largeWord0", "if": "largeWord0"},
+        {"visible": "wordPageRemove", "if": "largeWord0"}, {"press": "wordPageRemove", "if": "wordPageRemove"},
+        {"visible": "confirmRemoveWord", "if": "wordPageRemove"}, {"press": "confirmRemoveWord", "if": "confirmRemoveWord"}, {"hidden": "wordPageRemove"},
+        {"wait_ms": 500}, {"hidden": "largeWord0"}, {"press": "wordPageBack", "if": "wordPageBack"}, {"press": "bookmarkListClose", "if": "bookmarkListClose"},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ],
+      "steps": [
+        {"hold": {"text": "discourtesy"}}, {"visible": "dictionary"},
+        {"widget": "dictionaryWord", "property": "text", "is_not": "", "timeout": 10000, "check": "The dictionary shows an entry"},
+        {"widget": "dictionarySave", "property": "checked", "is": true, "check": "The lookup saves the word"},
+        {"press": "readingPage"}, {"hidden": "dictionary"}, {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true},
+        {"press": "readingPage", "unless": "readingMenuBookmarks"}, {"visible": "readingMenuBookmarks"}, {"press": "readingMenuBookmarks"},
+        {"visible": "wordsTab"}, {"press": "wordsTab"},
+        {"widget": "largeWord0", "property": "visible", "is": true, "check": "The saved word is in the list"},
+        {"press": "largeWord0"},
+        {"widget": "wordPage", "property": "visible", "is": true, "check": "The word opens its page"},
+        {"press": "wordPageRemove"}, {"visible": "confirmRemoveWord"}, {"press": "confirmRemoveWord"}, {"hidden": "confirmRemoveWord"},
+        {"hidden": "largeWord0"}
+      ],
+      "teardown": [
+        {"press": "wordPageBack", "if": "wordPageBack"}, {"press": "bookmarkListClose", "if": "bookmarkListClose"},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.sync.account",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/sync/", "src/app/reader/settings/pages/kosync_page.cpp", "src/app/reader/controllers/kosync_controller.cpp"],
+      "book": "benchmark",
+      "setup": [
+        {"sync_server": "start"}, {"open": "benchmark"}, {"settle": true}
+      ],
+      "steps": [
+        {"press": "readingPage", "unless": "readingMenuSettings"}, {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"},
+        {"visible": "settingsDisplay"}, {"press": "settingsKosync"}, {"visible": "kosyncServer"}, {"press": "kosyncServer"}, {"visible": "kosyncInput"},
+        {"type": "https://127.0.0.1", "into": "kosyncInput"}, {"press": "kosyncEditSave"}, {"hidden": "kosyncInput"}, {"wait_ms": 50},
+        {"press": "kosyncUsername"}, {"visible": "kosyncInput"}, {"type": "kobalt-check", "into": "kosyncInput"}, {"press": "kosyncEditSave"},
+        {"hidden": "kosyncInput"}, {"wait_ms": 50}, {"press": "kosyncPassword"}, {"visible": "kosyncInput"}, {"type": "wrong-password", "into": "kosyncInput"},
+        {"press": "kosyncEditSave"}, {"hidden": "kosyncInput"}, {"wait_ms": 50}, {"press": "kosyncLogin"},
+        {"expect": "sync_server.refused", "is": 1, "check": "The server refuses a wrong password"},
+        {"widget": "kosyncStart", "property": "visible", "is": false, "check": "A wrong password does not sign in"},
+        {"widget": "kosyncPassword", "property": "enabled", "is": true, "timeout": 15000, "check": "The password can be changed"},
+        {"press": "kosyncPassword"}, {"visible": "kosyncInput"}, {"type": "kobalt-check-password", "into": "kosyncInput"}, {"press": "kosyncEditSave"},
+        {"hidden": "kosyncInput"}, {"wait_ms": 50}, {"press": "kosyncLogin"},
+        {"widget": "kosyncStart", "property": "visible", "is": true, "check": "The right password signs in"},
+        {"widget": "kosyncAutomatic", "property": "enabled", "is": true, "timeout": 15000, "check": "The sync mode can be chosen"},
+        {"press": "kosyncAutomatic"}, {"visible": "kosyncManual"}, {"press": "kosyncManual"}, {"hidden": "kosyncAutomaticPopup"}, {"press": "kosyncStart"},
+        {"widget": "kosyncNow", "property": "visible", "is": true, "check": "Sync is ready"},
+        {"press": "kosyncNow"},
+        {"expect": "sync_server.uploads", "is": 1, "timeout": 15000, "check": "Sync now sends the position"},
+        {"press": "kosyncAccount"}, {"visible": "kosyncLogout"},
+        {"widget": "kosyncLogout", "property": "enabled", "is": true, "timeout": 15000, "check": "Sign out is available after the sync"},
+        {"press": "kosyncLogout"}, {"visible": "kosyncLogoutConfirm"}, {"press": "kosyncLogoutConfirm"}, {"hidden": "kosyncLogoutDialog"},
+        {"widget": "kosyncLogin", "property": "visible", "is": true, "check": "Sign out removes the account"}
+      ],
+      "teardown": [
+        {"press": "kosyncKeep", "if": "kosyncChoice"}, {"press": "kosyncManualCancel", "if": "kosyncManualPrompt"},
+        {"press": "kosyncEditCancel", "if": "kosyncInput"}, {"press": "kosyncAccount", "if": "kosyncAccount"}, {"wait_ms": 300},
+        {"press": "kosyncLogout", "if": "kosyncLogout"}, {"wait_ms": 300}, {"press": "kosyncLogoutConfirm", "if": "kosyncLogoutConfirm"},
+        {"hidden": "kosyncLogoutDialog"}, {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"},
+        {"hidden": "settingsPanel", "timeout": 30000}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"settle": true}, {"sync_server": "stop"}, {"open": "benchmark"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.sync.positions",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/sync/", "src/app/reader/controllers/kosync_controller.cpp", "src/app/reader/views/sync_choice.cpp"],
+      "book": "benchmark",
+      "setup": [
+        {"sync_server": "start"}, {"open": "benchmark"}, {"settle": true}, {"press": "readingPage", "unless": "readingMenuSettings"},
+        {"visible": "readingMenuSettings"}, {"press": "readingMenuSettings"}, {"visible": "settingsDisplay"}, {"press": "settingsKosync"},
+        {"visible": "kosyncServer"}, {"press": "kosyncServer"}, {"visible": "kosyncInput"}, {"type": "https://127.0.0.1", "into": "kosyncInput"},
+        {"press": "kosyncEditSave"}, {"hidden": "kosyncInput"}, {"wait_ms": 50}, {"press": "kosyncUsername"}, {"visible": "kosyncInput"},
+        {"type": "kobalt-check", "into": "kosyncInput"}, {"press": "kosyncEditSave"}, {"hidden": "kosyncInput"}, {"wait_ms": 50}, {"press": "kosyncPassword"},
+        {"visible": "kosyncInput"}, {"type": "kobalt-check-password", "into": "kosyncInput"}, {"press": "kosyncEditSave"}, {"hidden": "kosyncInput"},
+        {"wait_ms": 50}, {"press": "kosyncLogin"}, {"visible": "kosyncStart"},
+        {"widget": "kosyncAutomatic", "property": "enabled", "is": true, "timeout": 15000, "check": "The sync mode can be chosen"},
+        {"press": "kosyncAutomatic"}, {"visible": "kosyncManual"}, {"press": "kosyncManual"}, {"hidden": "kosyncAutomaticPopup"}, {"press": "kosyncStart"},
+        {"visible": "kosyncNow"}, {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"},
+        {"hidden": "settingsPanel", "timeout": 30000}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"settle": true}, {"press": "readingPage", "unless": "navigationChapters"}, {"visible": "navigationChapters"}, {"press": "navigationChapters"},
+        {"visible": "chapter4"}, {"press": "chapter4"}, {"hidden": "contents"}, {"settle": true}, {"press": "readingPage", "if": "readingMenuControlsTop"},
+        {"hidden": "readingMenuControlsTop"}, {"settle": true}
+      ],
+      "steps": [
+        {"remember": "far"}, {"press": "readingPage", "unless": "readingMenuKosyncManual"}, {"visible": "readingMenuKosyncManual"},
+        {"press": "readingMenuKosyncManual"}, {"press": "kosyncManualConfirm", "if": "kosyncManualPrompt"},
+        {"expect": "sync_server.uploads", "is": 1, "timeout": 15000, "check": "Sync sends the position"},
+        {"hidden": "kosyncOpening", "timeout": 15000}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"settle": true}, {"sync_server": "other-device"}, {"press": "readingPage", "unless": "navigationChapters"}, {"visible": "navigationChapters"},
+        {"press": "navigationChapters"}, {"visible": "chapter0"}, {"press": "chapter0"}, {"hidden": "contents"}, {"settle": true},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"}, {"settle": true}, {"remember": "near"},
+        {"press": "readingPage", "unless": "readingMenuKosyncManual"}, {"visible": "readingMenuKosyncManual"}, {"press": "readingMenuKosyncManual"},
+        {"press": "kosyncManualConfirm", "if": "kosyncManualPrompt"}, {"hidden": "kosyncOpening", "timeout": 15000},
+        {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"widget": "kosyncChoice", "property": "visible", "is": true, "timeout": 15000, "check": "A position from another reader asks what to do"},
+        {"widget": "kosyncResume", "property": "enabled", "is": true, "timeout": 15000, "check": "The other position can be used"},
+        {"press": "kosyncKeep"}, {"hidden": "kosyncChoice"}, {"settle": true},
+        {"expect": "position", "same_as": "near", "check": "Stay here keeps the position"},
+        {"close": true}, {"event": "book-close"}, {"open": "benchmark"}, {"settle": true}, {"press": "readingPage", "unless": "readingMenuKosyncManual"},
+        {"visible": "readingMenuKosyncManual"}, {"press": "readingMenuKosyncManual"}, {"press": "kosyncManualConfirm", "if": "kosyncManualPrompt"},
+        {"hidden": "kosyncOpening", "timeout": 15000}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"visible": "kosyncChoice", "timeout": 15000},
+        {"widget": "kosyncResume", "property": "enabled", "is": true, "timeout": 15000, "check": "The other position is offered again"},
+        {"press": "kosyncResume"}, {"hidden": "kosyncChoice"}, {"settle": true},
+        {"expect": "position", "same_as": "far", "timeout": 10000, "check": "Jump ahead opens the position of the other reader"}
+      ],
+      "teardown": [
+        {"press": "kosyncKeep", "if": "kosyncChoice"}, {"press": "kosyncManualCancel", "if": "kosyncManualPrompt"},
+        {"press": "kosyncEditCancel", "if": "kosyncInput"}, {"press": "settingsBack", "if": "settingsBack"}, {"press": "settingsClose", "if": "settingsClose"},
+        {"hidden": "settingsPanel", "timeout": 30000}, {"press": "readingPage", "if": "readingMenuControlsTop"}, {"hidden": "readingMenuControlsTop"},
+        {"settle": true}, {"sync_server": "stop"}, {"open": "benchmark"}, {"settle": true}
+      ]
+    },
+    {
+      "id": "check.footnote",
+      "kind": "check",
+      "opt_in": true,
+      "paths": ["src/app/reader/navigation/link_panel.cpp", "src/engine/", "src/app/reader/window/"],
+      "book": "notes",
+      "setup": [
+        {"settle": true}
+      ],
+      "steps": [
+        {"hold": {"link": "long note"}}, {"visible": "selectionLink"}, {"press": "selectionLink"},
+        {"widget": "linkPanel", "property": "visible", "is": true, "check": "A note opens over the page"},
+        {"press": "linkClose"},
+        {"widget": "linkPanel", "property": "visible", "is": false, "check": "Close returns to the page"}
+      ],
+      "teardown": [
+        {"press": "linkClose", "if": "linkPanel"}, {"open": "benchmark"}, {"settle": true}
       ]
     }
   ]

@@ -37,6 +37,10 @@ SyncCoordinator::SyncCoordinator(Client &client, SyncNetworkFactory network, Con
     readerRetry_.setInterval(1000);
     connect(&readerRetry_, &QTimer::timeout, this, &SyncCoordinator::resume);
     connect(&deadline_, &QTimer::timeout, this, [this] {
+        // A slow but successful sign-in can leave little time for the optional
+        // bookmark request. Let its own short timeout finish discovery.
+        if (authenticating_ && client_.probingLogin())
+            return;
         const auto code = connecting_ ? "kosync.connection_timeout"
                 : readerReady_        ? "kosync.reader_timeout"
                                       : "kosync.timeout_error";
@@ -54,8 +58,7 @@ SyncCoordinator::SyncCoordinator(Client &client, SyncNetworkFactory network, Con
             ++backgroundFailures_;
         connecting_ = authenticating_ = false;
         client_.cancel();
-        flushWaiting_ = false;
-        complete(strings::get(code));
+        complete(strings::get(code), Outcome::TimedOut);
     });
 }
 
@@ -87,7 +90,8 @@ void SyncCoordinator::notify(EventKind kind, const QString &message, bool finalU
 
 bool SyncCoordinator::busy() const
 {
-    return client_.busy() || connecting_ || authenticating_ || bool(readerReady_);
+    return discovering_ || annotationRun_ || client_.busy() || connecting_ || authenticating_
+            || comparing_ || bool(readerReady_);
 }
 
 bool SyncCoordinator::connected() const
@@ -97,12 +101,12 @@ bool SyncCoordinator::connected() const
 
 bool SyncCoordinator::finalPending() const
 {
-    return finishing_ && finishingElapsed_.elapsed() < finishBudget;
+    return finalPhase_ != FinalPhase::Idle && finishingElapsed_.elapsed() < finishBudget;
 }
 
 bool SyncCoordinator::start(Connection connection, bool retryRead)
 {
-    if (busy() || finishing_)
+    if (busy() || finalPhase_ != FinalPhase::Idle)
         return false;
     ++epoch_;
     retryRead_ = retryRead;
@@ -114,7 +118,7 @@ bool SyncCoordinator::start(Connection connection, bool retryRead)
     }
     if (connection == Connection::Existing) {
         backgroundFailures_ = 0;
-        exchange(false);
+        exchange();
         return true;
     }
     const bool interactive = connection == Connection::Interactive;
@@ -129,19 +133,19 @@ bool SyncCoordinator::start(Connection connection, bool retryRead)
             if (!guard || epoch != epoch_)
                 return;
         }
-        exchange(false, interactive);
+        exchange(interactive);
     });
     return true;
 }
 
 bool SyncCoordinator::login(const QString &server, const QString &username, const QString &password,
-                            Client::Done done, Client::ServerDetected detected)
+                            Client::Done done, Client::ServerDetected detected, ServerType type)
 {
-    if (busy() || finishing_)
+    if (busy() || finalPhase_ != FinalPhase::Idle)
         return false;
     ++epoch_;
     authenticating_ = true;
-    prepareNetwork(true, [this, server, username, password, done, detected] {
+    prepareNetwork(true, [this, server, username, password, done, detected, type] {
         deadline_.start(10000);
         const auto epoch = epoch_;
         QPointer<SyncCoordinator> guard(this);
@@ -169,7 +173,7 @@ bool SyncCoordinator::login(const QString &server, const QString &username, cons
                     if (done)
                         done(error);
                 },
-                std::move(discoveryFinished));
+                std::move(discoveryFinished), type, Client::Login::ReviewSettings);
         if (guard && epoch == epoch_ && client_.busy())
             notify(EventKind::Status, strings::get("kosync.signing_in"));
     });
@@ -178,7 +182,7 @@ bool SyncCoordinator::login(const QString &server, const QString &username, cons
 
 bool SyncCoordinator::readwiseLibrary(Client::ReadwiseLibrary done)
 {
-    if (busy() || finishing_)
+    if (busy() || finalPhase_ != FinalPhase::Idle)
         return false;
     ++epoch_;
     authenticating_ = true;
@@ -224,7 +228,8 @@ void SyncCoordinator::prepareNetwork(bool interactive, Done ready)
         if (!interactive)
             backgroundFailures_ = connected ? 0 : backgroundFailures_ + 1;
         if (!connected) {
-            complete(unavailableConnection("preparation"), interactive);
+            complete(unavailableConnection("preparation"),
+                     interactive ? Outcome::InteractiveConnectionFailed : Outcome::Normal);
             return;
         }
         ready();
@@ -239,18 +244,19 @@ void SyncCoordinator::cancel()
 void SyncCoordinator::cancel(bool keepConnection)
 {
     ++epoch_;
+    stopAnnotations();
     // The pending position and the kind of sync that found it survive cancellation.
     if (network_)
         network_->cancel();
     if (!keepConnection)
         releaseConnection();
-    connecting_ = authenticating_ = uploading_ = false;
+    discovering_ = connecting_ = authenticating_ = uploading_ = comparing_ = false;
     client_.cancel();
     deadline_.stop();
     readerRetry_.stop();
     readerReady_ = {};
     finished_ = {};
-    finishing_ = flushWaiting_ = false;
+    finalPhase_ = FinalPhase::Idle;
     notify(EventKind::Cancelled);
 }
 
@@ -267,16 +273,17 @@ void SyncCoordinator::releaseConnection()
     network_->release();
 }
 
-void SyncCoordinator::complete(const QString &message, bool interactiveConnectionFailed)
+void SyncCoordinator::complete(const QString &message, Outcome outcome)
 {
-    uploading_ = false;
+    stopAnnotations();
+    uploading_ = comparing_ = false;
     readerRetry_.stop();
     readerReady_ = {};
     if (context().queueSyncTime)
         client_.queueSyncTime();
-    if (flushWaiting_) {
-        flushWaiting_ = false;
-        exchange(true);
+    if (finalPhase_ == FinalPhase::WaitingForUpload && outcome != Outcome::TimedOut) {
+        finalPhase_ = FinalPhase::Exchanging;
+        exchange();
         return;
     }
     ++epoch_;
@@ -284,14 +291,14 @@ void SyncCoordinator::complete(const QString &message, bool interactiveConnectio
     if (network_)
         network_->cancel();
     connecting_ = authenticating_ = false;
-    const bool finishing = finishing_;
     deadline_.stop();
-    finishing_ = false;
+    const bool finishing = std::exchange(finalPhase_, FinalPhase::Idle) != FinalPhase::Idle;
     auto finished = std::move(finished_);
     finished_ = {};
     QPointer<SyncCoordinator> guard(this);
     const auto epoch = epoch_;
-    notify(EventKind::Completed, message, finishing, interactiveConnectionFailed);
+    notify(EventKind::Completed, message, finishing,
+           outcome == Outcome::InteractiveConnectionFailed);
     if (guard && epoch == epoch_ && finished)
         finished();
 }
@@ -301,12 +308,13 @@ void SyncCoordinator::flush(bool enabled, Done done)
     QPointer<SyncCoordinator> guard(this);
     // A progress read can wait for the reader to settle. Start a fresh read
     // for the final exchange, which can finish even while the reader hides.
-    if (connecting_ || authenticating_ || readerReady_ || (client_.busy() && !uploading_)) {
+    if (discovering_ || annotationRun_ || connecting_ || authenticating_ || comparing_
+        || readerReady_ || (client_.busy() && !uploading_)) {
         cancel(true);
         if (!guard)
             return;
     }
-    if (!enabled || progress_.pending()) {
+    if (!enabled || (progress_.pending() && !client_.readwise())) {
         cancel();
         if (guard && done)
             done();
@@ -326,14 +334,15 @@ void SyncCoordinator::flush(bool enabled, Done done)
     if (!guard || epoch != epoch_)
         return;
     finishingElapsed_.start();
-    finishing_ = true;
     finished_ = std::move(done);
     deadline_.start(finishBudget);
     // Aborting an older PUT cannot prove that the server stopped its write.
     // Let it finish before the final read/write exchange, under one budget.
-    flushWaiting_ = uploading_;
-    if (!flushWaiting_)
-        exchange(true);
+    finalPhase_ = uploading_ ? FinalPhase::WaitingForUpload : FinalPhase::Exchanging;
+    if (progress_.pending())
+        finishReadwise(strings::get("kosync.pending"));
+    else if (finalPhase_ == FinalPhase::Exchanging)
+        exchange();
 }
 
 void SyncCoordinator::resume()
@@ -363,8 +372,9 @@ void SyncCoordinator::whenReady(Done ready)
     }
 }
 
-void SyncCoordinator::exchange(bool finalUpload, bool interactive)
+void SyncCoordinator::exchange(bool interactive)
 {
+    const bool finalUpload = finalPhase_ == FinalPhase::Exchanging;
     const auto initial = context();
     const auto document = initial.document;
     if (document.isEmpty()) {
@@ -383,6 +393,10 @@ void SyncCoordinator::exchange(bool finalUpload, bool interactive)
              metadata](Progress remote, const QString &error) {
                 if (!guard || epoch != epoch_)
                     return;
+                // Books uses its own catalog. A missing Reader EPUB does not
+                // prevent delivery of completed sessions for matched Books.
+                if (client_.readwise() && error == strings::get("readwise.no_match"))
+                    return finishReadwise(error);
                 if (!error.isEmpty()) {
                     complete(error);
                     return;
@@ -396,33 +410,25 @@ void SyncCoordinator::exchange(bool finalUpload, bool interactive)
                     if (!guard || epoch != epoch_)
                         return;
                     const auto local = finalUpload ? snapshot : context().local;
+                    const bool smart = interactive && client_.mode() == Mode::ManualSmartSync;
                     const auto action =
-                            progress_.observe(remote, local.position, client_.deviceId());
+                            progress_.observe(remote, local.position, client_.deviceId(), smart);
+                    if (action == Reconciler::Action::Compare) {
+                        compare(document, metadata, local, remote);
+                        return;
+                    }
                     if (action == Reconciler::Action::Choose) {
+                        requireProgressChoice();
                         automaticCandidate_ = !finalUpload && !interactive;
-                        complete(strings::get("kosync.pending"));
+                        finishWithAnnotations(ProgressResult::PendingChoice);
                         return;
                     }
-                    const bool renamed = remote.deviceId == client_.deviceId()
+                    const bool renamed = !smart && remote.deviceId == client_.deviceId()
                             && remote.device != client_.deviceName() && !local.position.isEmpty();
-                    if (action == Reconciler::Action::Current && !renamed) {
-                        completeProgressSync(finalUpload);
-                        return;
-                    }
-                    uploading_ = true;
-                    client_.push(document, local, metadata,
-                                 [this, guard, epoch, local, finalUpload](const QString &error) {
-                                     if (!guard || epoch != epoch_)
-                                         return;
-                                     if (error.isEmpty())
-                                         progress_.uploaded(local.position);
-                                     if (!error.isEmpty())
-                                         complete(error);
-                                     else
-                                         completeProgressSync(finalUpload);
-                                 });
-                    if (guard && epoch == epoch_ && client_.busy())
-                        notify(EventKind::Status, strings::get("kosync.syncing"));
+                    if (action == Reconciler::Action::Current && !renamed)
+                        synced();
+                    else
+                        upload(document, metadata, local);
                 };
                 if (finalUpload)
                     apply();
@@ -434,17 +440,109 @@ void SyncCoordinator::exchange(bool finalUpload, bool interactive)
         notify(EventKind::Status, strings::get("kosync.syncing"));
 }
 
-void SyncCoordinator::completeProgressSync(bool finalUpload)
+void SyncCoordinator::compare(const QByteArray &document, const Metadata &metadata,
+                              const Progress &local, const Progress &remote)
 {
-    if (!client_.recordSyncSuccess()) {
-        complete(strings::get("kosync.storage_error"));
+    // Keep the GET, engine comparison and possible PUT under one deadline.
+    // The engine can finish after cancellation or after the reader has moved.
+    comparing_ = true;
+    const auto epoch = epoch_;
+    QPointer<SyncCoordinator> guard(this);
+    auto compared = [this, guard, epoch, document, metadata, local, remote](Order order) {
+        if (!guard || epoch != epoch_ || !comparing_)
+            return;
+        comparing_ = false;
+        const auto current = context();
+        if (order == Order::Stale || current.readiness != Readiness::Ready
+            || current.document != document || current.local.position != local.position
+            || client_.mode() != Mode::ManualSmartSync) {
+            complete(strings::get("kosync.retry_later"));
+            return;
+        }
+        if (order == Order::LocalAhead) {
+            upload(document, metadata, local);
+            return;
+        }
+        progress_.offer(remote);
+        if (order == Order::Same) {
+            progress_.acceptRemote(local.position);
+            synced();
+            return;
+        }
+        requireProgressChoice();
+        if (order == Order::RemoteAhead)
+            smartJumpFrom_ = local.position;
+        finishWithAnnotations(ProgressResult::PendingChoice);
+    };
+    if (comparePositions)
+        comparePositions(remote.position, std::move(compared));
+    else
+        compared(Order::Unknown);
+}
+
+void SyncCoordinator::upload(const QByteArray &document, const Metadata &metadata,
+                             const Progress &local)
+{
+    const auto epoch = epoch_;
+    QPointer<SyncCoordinator> guard(this);
+    uploading_ = true;
+    client_.push(document, local, metadata, [this, guard, epoch, local](const QString &error) {
+        if (!guard || epoch != epoch_)
+            return;
+        if (!error.isEmpty()) {
+            complete(error);
+            return;
+        }
+        progress_.uploaded(local.position);
+        synced();
+    });
+    if (guard && epoch == epoch_ && client_.busy())
+        notify(EventKind::Status, strings::get("kosync.syncing"));
+}
+
+void SyncCoordinator::syncPausedAnnotations()
+{
+    if (!client_.syncAnnotations() || !annotations || finalPending())
         return;
+    if (annotationRun_) {
+        // Replace only the annotation request. Cancelling progress would also
+        // invalidate the open position dialog's comparison callback.
+        ++epoch_;
+        stopAnnotations();
+        deadline_.stop();
     }
+    if (!busy())
+        finishWithAnnotations(pendingProgress() ? ProgressResult::PendingChoice
+                                                : ProgressResult::Deferred);
+}
+
+void SyncCoordinator::stopAnnotations()
+{
+    if (!annotationRun_)
+        return;
+    annotationRun_->setProperty("cancelled", true);
+    annotationRun_->deleteLater();
+    annotationRun_ = nullptr;
+}
+
+void SyncCoordinator::synced()
+{
+    uploading_ = false;
+    if (!client_.recordSyncSuccess())
+        return complete(strings::get("kosync.storage_error"));
+    if (!client_.readwise())
+        return finishWithAnnotations(ProgressResult::Synced);
+    finishReadwise();
+}
+
+void SyncCoordinator::finishReadwise(QString progressMessage)
+{
+    const bool finalUpload = finalPhase_ == FinalPhase::Exchanging;
     // An older in-flight upload can finish after flush() starts. Give the
     // final progress exchange priority over any session work.
-    if (!client_.readwise() || flushWaiting_ || context().suspended
+    if (finalPhase_ == FinalPhase::WaitingForUpload || context().suspended
         || (finalUpload && (context().readiness == Readiness::Hidden || !finalPending()))) {
-        complete(strings::get("kosync.up_to_date"));
+        complete(progressMessage.isEmpty() ? strings::get("kosync.up_to_date") : progressMessage);
         return;
     }
     // The close checkpoint has committed the last session. Use only the
@@ -455,10 +553,12 @@ void SyncCoordinator::completeProgressSync(bool finalUpload)
     authenticating_ = true;
     QPointer<SyncCoordinator> guard(this);
     client_.syncReadwiseSessions(
-            [this, guard, epoch](QString error) {
+            [this, guard, epoch, progressMessage](QString error) {
                 if (!guard || epoch != epoch_)
                     return;
                 authenticating_ = false;
+                if (!progressMessage.isEmpty())
+                    return complete(progressMessage);
                 const auto success = client_.readwiseSessionsSynced() > 0
                         ? strings::get("readwise.sessions_synced")
                                   .arg(client_.readwiseSessionsSynced())
@@ -467,5 +567,62 @@ void SyncCoordinator::completeProgressSync(bool finalUpload)
                                          : strings::get("readwise.session_sync_error").arg(error));
             },
             finalUpload ? 1 : 3);
+}
+
+void SyncCoordinator::finishWithAnnotations(ProgressResult progress)
+{
+    if (client_.readwise() && progress == ProgressResult::PendingChoice)
+        return finishReadwise(strings::get("kosync.pending"));
+    if (!client_.syncAnnotations() || !annotations || finalPhase_ == FinalPhase::WaitingForUpload) {
+        const auto message = strings::get(
+                progress == ProgressResult::PendingChoice ? "kosync.pending" : "kosync.up_to_date");
+        if (discoverServer && finalPhase_ == FinalPhase::Idle && !client_.syncAnnotations()) {
+            Done finished;
+            if (releaseWifi_) {
+                finished = [guard = QPointer<SyncCoordinator>(this), epoch = epoch_, message] {
+                    if (guard && guard->epoch_ == epoch) {
+                        guard->discovering_ = false;
+                        guard->complete(message);
+                    }
+                };
+            }
+            if (discoverServer(finished) && releaseWifi_) {
+                // Each probe has its own timeout. A slow product page must
+                // not turn a successful progress exchange into a failure.
+                deadline_.stop();
+                discovering_ = true;
+                return;
+            }
+        }
+        return complete(message);
+    }
+    if (finalPhase_ == FinalPhase::Idle)
+        deadline_.start(60000);
+    annotationRun_ = new QObject(this);
+    annotations(
+            annotationRun_,
+            [guard = QPointer<SyncCoordinator>(this), epoch = epoch_,
+             progress](const QString &error, AnnotationResult result) {
+                if (!guard || epoch != guard->epoch_)
+                    return;
+                // A pause can run annotations offline. Only switch protocols
+                // after this exchange confirmed that progress sync works.
+                if (progress == ProgressResult::Synced && result == AnnotationResult::RequestFailed)
+                    guard->client_.annotationRequestFailed();
+                // The reader can resolve the choice during an Android retry.
+                // Neither a resolved choice nor deferred progress confirms an upload.
+                if (progress == ProgressResult::Deferred
+                    || (progress == ProgressResult::PendingChoice && !guard->pendingProgress()))
+                    return guard->complete(error);
+                if (progress == ProgressResult::PendingChoice) {
+                    auto message = strings::get("kosync.pending");
+                    if (!error.isEmpty())
+                        message += " " + error;
+                    return guard->complete(message);
+                }
+
+                guard->complete(error.isEmpty() ? strings::get("crosspoint.success")
+                                                : strings::get("crosspoint.partial").arg(error));
+            });
 }
 } // namespace kobalt::kosync

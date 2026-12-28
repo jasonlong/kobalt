@@ -1,18 +1,101 @@
 #include "reader_ui.h"
-#include "app/reader/views/opening.h"
+#include "reading/rendering_mode.h"
+#include <QScopeGuard>
+#include "app/reader/window/opening.h"
+#include "app/reader_window.h"
+#include "platform/api/reader_host_services.h"
+#include "ui/controls/options/described_option.h"
 #include "support/strings.h"
 #include "tests/support/host_presentation.h"
 #include "tests/support/paint_regions.h"
-#include "ui/dialogs/modals.h"
+#include "ui/dialogs/choice_modal.h"
 #include "ui/style/metrics.h"
 #include "ui/style/private_text.h"
 #include <QLabel>
 #include <QLocale>
 #include <QProgressBar>
+#include <QResizeEvent>
+#include <QSignalSpy>
 #include <QTest>
 
 using namespace kobalt;
 using test::PaintRegions;
+
+// A hidden reader can resize before it has a book and keep its controls when the hook starts.
+void ReaderUiTests::preparedReaderSurvivesAnimationChange()
+{
+    ReaderDisplay display;
+    ReaderHardware hardware;
+    ReaderIntegrations integrations;
+    hardware.pageButtons = hardware.reverseLandscapeButtons = [] { return false; };
+    auto support = PageAnimationSupport::Unavailable;
+    display.animationSupport = [&] { return support; };
+    std::shared_ptr<reader::PreparedControls> controls;
+    QJsonObject preferences;
+    QPointer<QWidget> window;
+    {
+        QWidget host;
+        reader::prepareControls(controls, display, hardware, integrations, false, &preferences,
+                                &host);
+        window = host.findChild<QWidget *>("preparedReaderControls");
+        QVERIFY(window && window->isHidden());
+        QResizeEvent resize(QSize(1072, 1448), window->size());
+        QCoreApplication::sendEvent(window, &resize);
+        QVERIFY(window->isHidden());
+        QPointer<QWidget> menu = window->findChild<QWidget *>("readingMenuSettings");
+        QPointer<ui::DescribedOption> option = dynamic_cast<ui::DescribedOption *>(
+                window->findChild<QWidget *>("settingsPageAnimations"));
+        QVERIFY(menu && option && !option->isEnabled());
+        // A host stylesheet can replace a control's palette after preparation.
+        const auto prepared = menu->palette();
+        auto changed = prepared;
+        changed.setColor(QPalette::Mid, QColor(234, 21, 182));
+        menu->setPalette(changed);
+        QVERIFY(menu->palette() != prepared);
+        support = PageAnimationSupport::Supported;
+        display.backButtonLabel = strings::get("library.exit_to_library");
+        reader::prepareControls(controls, display, hardware, integrations, false, &preferences,
+                                &host);
+        QVERIFY(window && menu && option);
+        QCOMPARE(menu->palette(), prepared);
+        auto *title = window->findChild<QLabel *>("readingMenuReturnTitle");
+        QVERIFY(title);
+        QCOMPARE(title->text(), display.backButtonLabel);
+        QCOMPARE(title->parentWidget()->accessibleName(), display.backButtonLabel);
+        QVERIFY(option->isEnabled());
+        QCOMPARE(option->descriptionText(), strings::get("settings.animations_description"));
+    }
+    QVERIFY(!window);
+    QWidget next;
+    reader::prepareControls(controls, display, hardware, integrations, false, &preferences, &next);
+    QVERIFY(next.findChild<QWidget *>("readingMenuSettings"));
+}
+
+// A book can open before all controls exist. The hook starts in between.
+void ReaderUiTests::partlyPreparedReaderSeesAnimationChange()
+{
+    ReaderDisplay display;
+    ReaderHardware hardware;
+    ReaderIntegrations integrations;
+    hardware.pageButtons = hardware.reverseLandscapeButtons = [] { return false; };
+    auto support = PageAnimationSupport::Unavailable;
+    display.animationSupport = [&] { return support; };
+    std::shared_ptr<reader::PreparedControls> controls;
+    QJsonObject preferences;
+    QWidget host;
+    const auto prepare = [&](bool onePart) {
+        return reader::prepareControls(controls, display, hardware, integrations, false,
+                                       &preferences, &host, onePart);
+    };
+    QVERIFY(!prepare(true));
+    QVERIFY(!prepare(true));
+    QVERIFY(!host.findChild<QWidget *>("settingsPageAnimations"));
+    support = PageAnimationSupport::Supported;
+    QVERIFY(prepare(false));
+    auto *option = dynamic_cast<ui::DescribedOption *>(
+            host.findChild<QWidget *>("settingsPageAnimations"));
+    QVERIFY(option && option->isEnabled());
+}
 
 void ReaderUiTests::openingProgressPaintsAfterTheEventLoop()
 {
@@ -156,12 +239,14 @@ void ReaderUiTests::openingHandoffLayout_data()
 {
     QTest::addColumn<bool>("dark");
     QTest::addColumn<bool>("protectedBook");
+    QTest::addColumn<bool>("resources");
+    QTest::newRow("resources") << false << false << true;
     for (bool dark : { false, true })
         for (bool protectedBook : { false, true })
             QTest::newRow(qPrintable(QString("%1-%2")
                                              .arg(dark ? "dark" : "light")
                                              .arg(protectedBook ? "protected" : "remembered")))
-                    << dark << protectedBook;
+                    << dark << protectedBook << false;
 }
 
 // Native handoff keeps the logo, completed bar and status anchors in both themes.
@@ -169,6 +254,7 @@ void ReaderUiTests::openingHandoffLayout()
 {
     QFETCH(bool, dark);
     QFETCH(bool, protectedBook);
+    QFETCH(bool, resources);
     for (const auto screen : { QSize(1072, 1448), QSize(1448, 1072), QSize(720, 1600),
                                QSize(1480, 720), QSize(320, 480) }) {
         QWidget owner;
@@ -215,14 +301,59 @@ void ReaderUiTests::openingHandoffLayout()
         const auto row = redirect->geometry().united(label->geometry());
         QVERIFY(qAbs(row.center().x() - view->rect().center().x()) <= 1);
         QVERIFY(view->findChild<QLabel *>("openingBrand")->isVisible());
-        opening->showFallback(OpeningFallback::Failure, brand);
+        opening->showFallback(resources ? OpeningFallback::Resources : OpeningFallback::Failure,
+                              brand);
         QVERIFY(!redirect->isVisible() && !bar->isVisible() && !hint->isVisible());
         auto *failure =
                 dynamic_cast<ui::ChoiceModal *>(view->findChild<QWidget *>("openingFailure"));
         QVERIFY(failure && failure->isVisible());
         QCOMPARE(failure->descriptionLabel()->text(),
-                 protectedBook ? strings::get("opening.failed_detail")
-                               : strings::get("opening.failed_detail_brand").arg("Tolino"));
+                 resources ? strings::get("opening.resources_detail")
+                         : protectedBook
+                         ? strings::get("opening.failed_detail")
+                         : strings::get("opening.failed_detail_brand").arg("Tolino"));
+    }
+}
+
+// A failed backup still offers the built-in reader.
+void ReaderUiTests::openingDamagedDatabase()
+{
+    for (const auto state : { OpeningFallback::FreshDatabase, OpeningFallback::DatabaseWrite }) {
+        QWidget owner;
+        auto opening = createOpening(&owner, {}, test::makeHostPresentation);
+        opening->window()->resize(1072, 1448);
+        opening->window()->show();
+        opening->showFallback(state, {});
+        auto *failure = dynamic_cast<ui::ChoiceModal *>(
+                opening->window()->findChild<QWidget *>("openingFailure"));
+        QVERIFY(failure && failure->isVisible());
+        QCOMPARE(failure->descriptionLabel()->text(),
+                 state == OpeningFallback::DatabaseWrite ? strings::get("error.database_write")
+                                                         : strings::get("error.database_fresh"));
+        QVERIFY(opening->window()->rect().contains(failure->card()->geometry()));
+    }
+    for (const auto *action : { "openingBack", "openingNative", "escape" }) {
+        QWidget owner;
+        auto opening = createOpening(&owner, {}, test::makeHostPresentation);
+        auto *view = opening->window();
+        view->resize(1072, 1448);
+        view->show();
+        opening->showFallback(OpeningFallback::Backup, {});
+        auto *failure =
+                dynamic_cast<ui::ChoiceModal *>(view->findChild<QWidget *>("openingFailure"));
+        QVERIFY(failure && failure->isVisible());
+        QCOMPARE(failure->titleLabel()->text(), strings::get("opening.backup_failed"));
+        QCOMPARE(failure->descriptionLabel()->text(), strings::get("error.database_backup"));
+        QVERIFY(view->rect().contains(failure->card()->geometry()));
+        QSignalSpy finished(view, &QDialog::finished);
+        if (qstrcmp(action, "escape") == 0)
+            QTest::keyClick(failure, Qt::Key_Escape);
+        else
+            view->findChild<QPushButton *>(action)->click();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished.first().first().toInt(),
+                 qstrcmp(action, "openingNative") == 0 ? int(QDialog::Accepted)
+                                                       : int(QDialog::Rejected));
     }
 }
 
@@ -265,6 +396,8 @@ void ReaderUiTests::openingMessages()
 
 void ReaderUiTests::openingCoverFirstFrame()
 {
+    const auto restore = qScopeGuard([] { renderingMode::setOverride(-1); });
+    renderingMode::setOverride(0);
     QWidget owner;
     auto opening = createOpeningSurface(&owner, false, test::makeHostPresentation);
     auto *view = opening->window();
@@ -272,7 +405,11 @@ void ReaderUiTests::openingCoverFirstFrame()
     QImage thumbnail(355, 503, QImage::Format_RGB32);
     thumbnail.fill(Qt::red);
     opening->setCover(thumbnail);
-    opening->prepareControls({});
+    opening->setReopening();
+    QVERIFY(view->findChildren<QProgressBar *>().isEmpty());
+    opening->prepareControls({}, OpeningControls::Waiting);
+    QCOMPARE(view->findChild<QLabel *>("openingHint")->text(),
+             QLocale().toUpper(strings::get("opening.reopening")));
     int frames = 0;
     opening->afterFirstPaint([&] {
         ++frames;
@@ -282,8 +419,18 @@ void ReaderUiTests::openingCoverFirstFrame()
         QVERIFY(view->findChild<QLabel *>("openingLabel")->isVisible());
         QVERIFY(view->findChild<QLabel *>("openingHint")->isVisible());
         auto *bar = view->findChild<QProgressBar *>("openingProgress");
-        QVERIFY(bar && bar->isVisible());
-        QCOMPARE(bar->value(), 0);
+        QVERIFY(bar && !bar->isVisible());
+        opening->showProgress(45);
+        QVERIFY(!bar->isVisible());
+        opening->prepareControls({}, OpeningControls::Slow);
+        QCOMPARE(view->findChild<QLabel *>("openingLabel")->text(),
+                 strings::get("opening.loading"));
+        QCOMPARE(view->findChild<QLabel *>("openingHint")->text(),
+                 QLocale().toUpper(strings::get("opening.may_take_a_while")));
+        QVERIFY(bar->isVisible());
+        QCOMPARE(bar->value(), 45);
+        QCOMPARE(view->grab().toImage().pixelColor(first.width() / 2, first.height() / 2),
+                 QColor(Qt::red));
     });
     view->show();
     QTRY_COMPARE(frames, 1);
@@ -291,6 +438,19 @@ void ReaderUiTests::openingCoverFirstFrame()
 
 void ReaderUiTests::openingLogoSplash()
 {
+    const auto restore = qScopeGuard([] { renderingMode::setOverride(-1); });
+    renderingMode::setOverride(1);
+    {
+        QWidget owner;
+        auto opening = createOpeningSurface(&owner, false, test::makeHostPresentation);
+        opening->prepareControls({}, OpeningControls::Slow);
+        auto *view = opening->window();
+        QCOMPARE(view->findChild<QLabel *>("openingLabel")->text(),
+                 strings::get("opening.loading"));
+        QCOMPARE(view->findChild<QLabel *>("openingHint")->text(),
+                 QLocale().toUpper(strings::get("opening.may_take_a_while")));
+    }
+    renderingMode::setOverride(2);
     for (bool dark : { false, true }) {
         for (const QSize size : { QSize(1072, 1448), QSize(1448, 1072) }) {
             QWidget owner;
@@ -302,7 +462,10 @@ void ReaderUiTests::openingLogoSplash()
             bool first = false, controls = false;
             opening->afterFirstPaint([&] {
                 first = true;
-                const auto pixels = view->grab().toImage();
+                auto *cancel = view->findChild<QPushButton *>("openingCancel");
+                QVERIFY(cancel && cancel->isVisible());
+                QImage pixels(size, QImage::Format_RGB32);
+                view->render(&pixels, QPoint(), QRegion(), QWidget::DrawWindowBackground);
                 const auto background = dark ? qRgb(0, 0, 0) : qRgb(255, 255, 255);
                 QRect ink;
                 for (int y = 0; y < pixels.height(); ++y)
@@ -317,7 +480,8 @@ void ReaderUiTests::openingLogoSplash()
                 // The wordmark extends beyond the narrower six-bar symbol.
                 QVERIFY(ink.width() > 80 * qMin(size.width() / 402.0, size.height() / 543.0));
                 QVERIFY(view->findChildren<QProgressBar *>().isEmpty());
-                opening->prepareControls({ { "dark_mode", dark } });
+                opening->prepareControls({ { "dark_mode", dark } }, OpeningControls::Slow);
+                QCOMPARE(view->findChild<QPushButton *>("openingCancel"), cancel);
                 opening->afterFirstPaint([&] { controls = true; });
             });
             view->show();
@@ -327,6 +491,17 @@ void ReaderUiTests::openingLogoSplash()
             QVERIFY(bar && bar->isVisible());
             opening->setProgress(20);
             QCOMPARE(bar->value(), 20);
+            opening->setReopening();
+            auto *label = view->findChild<QLabel *>("openingLabel");
+            auto *hint = view->findChild<QLabel *>("openingHint");
+            QCOMPARE(label->text(), strings::get("opening.loading"));
+            QCOMPARE(hint->text(), QLocale().toUpper(strings::get("opening.may_take_a_while")));
+            QVERIFY(label->geometry().bottom() < bar->geometry().top());
+            QVERIFY(hint->geometry().top() > bar->geometry().bottom());
+            for (auto *text : { label, hint }) {
+                QVERIFY(text->isVisible() && view->rect().contains(text->geometry()));
+                QVERIFY(ui::interfaceTextWidth(text->text(), text->font()) <= text->width());
+            }
         }
     }
     QWidget owner;
@@ -334,11 +509,15 @@ void ReaderUiTests::openingLogoSplash()
     bool prepared = false;
     splash->afterFirstPaint([&] { prepared = true; });
     splash->window()->show();
-    splash->window()->reject();
+    auto *cancel = splash->window()->findChild<QPushButton *>("openingCancel");
+    QVERIFY(cancel && cancel->isVisible());
+    QSignalSpy rejected(splash->window(), &QDialog::rejected);
+    cancel->click();
+    QCOMPARE(rejected.count(), 1);
     QCoreApplication::processEvents();
     QVERIFY(!prepared);
 
-    // A prepared book keeps the logo: progress and status calls
+    // A Hybrid opening keeps the logo. Progress and status calls
     // before the controls exist change nothing, and a fallback still
     // gets its controls.
     auto logoOnly = createOpeningSurface(&owner, false, test::makeHostPresentation);
@@ -348,6 +527,8 @@ void ReaderUiTests::openingLogoSplash()
     QVERIFY(!logoOnly->window()->findChild<QProgressBar *>("openingProgress"));
     logoOnly->showFallback(OpeningFallback::Protected);
     QVERIFY(logoOnly->window()->findChild<QProgressBar *>("openingProgress"));
+    QVERIFY(logoOnly->window()->findChild<QPushButton *>("openingCancel")->isHidden());
+    QCOMPARE(logoOnly->window()->findChildren<QPushButton *>("openingCancel").size(), 1);
 }
 
 void ReaderUiTests::openingFirstPaintCallback()

@@ -1,6 +1,12 @@
+#include "hosts/pocketbook/page_keys.h"
+#include "app/reader/navigation/bottom_navigation.h"
+#include "app/reader/navigation/menu_progress_strip.h"
+#include "app/reader/navigation/zen_stats_panel.h"
 #include "platform/api/reader_refresh.h"
+#include "reader_access.h"
 #include "suite.h"
 #include "fixture.h"
+#include <QResizeEvent>
 
 using namespace lifecycle;
 
@@ -110,11 +116,23 @@ void ReaderLifecycleTests::pageTurnsResumeWhenReaderIsShownAfterSleep()
     QTRY_VERIFY(!host.session()->busy() && position() == beforeSleep);
 }
 
+void ReaderLifecycleTests::readerAsPageOfAnotherWindow_data()
+{
+    QTest::addColumn<bool>("prepared");
+    QTest::addColumn<bool>("changedRotation");
+    QTest::newRow("fresh") << false << false;
+    QTest::newRow("prepared") << true << false;
+    QTest::newRow("prepared-different-controls") << true << true;
+}
+
 // Runs the reader as a page of another window's view stack, as Nickel
 // holds it on Kobo: the window is not modal, and the reader keeps its
 // refresh hints, takes page keys, sleeps, wakes and closes as a page.
 void ReaderLifecycleTests::readerAsPageOfAnotherWindow()
 {
+    QFETCH(bool, prepared);
+    QFETCH(bool, changedRotation);
+    int requests = 0;
     // Declared before the fixture, so the fixture deletes the reader
     // before the window goes away.
     QWidget mainWindow;
@@ -122,11 +140,6 @@ void ReaderLifecycleTests::readerAsPageOfAnotherWindow()
     CloseHost cleanup{ host };
     QSignalSpy opened(&host, &ReaderFixture::opened);
     const QSize screenSize = QGuiApplication::primaryScreen()->geometry().size();
-    host.open(fixture(), screenSize);
-    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
-    auto *reader = host.window();
-    QPointer<QWidget> readerPage = reader;
-
     mainWindow.setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
     auto *layout = new QVBoxLayout(&mainWindow);
     layout->setContentsMargins({});
@@ -135,6 +148,55 @@ void ReaderLifecycleTests::readerAsPageOfAnotherWindow()
     // Stands in for the view under the reader, such as Nickel's library.
     auto *underneath = new QWidget;
     stack->addWidget(underneath);
+    QPointer<QWidget> window, search, light, brightness, progress, pin, bar;
+    const QJsonObject theme;
+    QPointer<QObject> firstObserver;
+    std::function<bool()> firstHold;
+    if (prepared) {
+        auto services = desktop::readerHostServices();
+        services.display.desktopUi = false;
+        std::shared_ptr<reader::PreparedControls> controls;
+        reader::prepareControls(controls, services.display, services.hardware,
+                                services.integrations, changedRotation, &theme, stack);
+        window = stack->findChild<QWidget *>("preparedReaderControls");
+        QVERIFY(window && window->isHidden());
+        search = window->findChild<QWidget *>("search");
+        light = window->findChild<QWidget *>("lightPanel");
+        brightness = window->findChild<QWidget *>("brightnessNotice");
+        progress = window->findChild<QWidget *>("applyingProgress");
+        pin = window->findChild<QWidget *>("pinnedBookmark0");
+        bar = window->findChild<QWidget *>("bottomNavigation");
+        QVERIFY(search && light && brightness && progress && pin && bar);
+        QVERIFY(bar->isHidden());
+        host.configureServices = [controls, stack, &firstObserver,
+                                  &firstHold](ReaderHostServices &services) {
+            services.hardware.observeBluetooth = [&](QObject *context,
+                                                     std::function<void(BluetoothStatus)>) {
+                firstObserver = context;
+            };
+            services.hardware.holdWifiOff = [&](QObject *, std::function<bool()> decision) {
+                firstHold = std::move(decision);
+            };
+            services.display.parent = stack;
+            services.display.preparedControls = controls;
+        };
+    }
+    host.open(fixture(), screenSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    auto *reader = host.window();
+    QPointer<QWidget> readerPage = reader;
+    if (prepared) {
+        QCOMPARE(window.data(), reader);
+        QVERIFY(firstObserver && firstObserver->parent() == reader && firstHold);
+        auto *attached = reader->findChild<QWidget *>("search");
+        QVERIFY(attached);
+        if (changedRotation) {
+            QVERIFY(!search && !bar);
+        } else {
+            QCOMPARE(search.data(), attached);
+            QCOMPARE(reader->findChild<QWidget *>("bottomNavigation"), bar.data());
+        }
+    }
     reader->setWindowFlags(Qt::Widget);
     reader->setWindowModality(Qt::NonModal);
     stack->addWidget(reader);
@@ -222,21 +284,164 @@ void ReaderLifecycleTests::readerAsPageOfAnotherWindow()
     // show next.
     int finishedCalls = 0;
     bool pageHiddenAtFinish = false;
+    const bool reuse = prepared && !changedRotation;
+    auto *nextPage = new QWidget;
+    stack->addWidget(nextPage);
+    QPointer<QWidget> oldPage = reader->findChild<QWidget *>("readingPage");
+    QPointer<QWidget> toolbar = reader->findChild<QWidget *>("readingMenuReturn");
+    QPointer<QPushButton> link, chapters, zen, recent;
+    QPointer<reader::MenuProgressStrip> strip;
+    QPointer<reader::ZenStatsPanel> stats;
+    if (reuse) {
+        // A launch from Home can replace the book before its position check.
+        reader->homePositionPending = true;
+        auto *query = reader->findChild<QLineEdit *>("searchQuery");
+        QVERIFY(query);
+        query->setText("only in the first book");
+        QVERIFY(pin && reader->findChild<QWidget *>("pinnedBookmark0") == pin.data());
+        pin->setProperty("bookmark_position", turned);
+        pin->setToolTip("first book");
+        pin->setAccessibleName("first book");
+        pin->setEnabled(false);
+        link = bar->findChild<QPushButton *>("navigationLinkReturn");
+        chapters = bar->findChild<QPushButton *>("navigationChapters");
+        zen = reader->findChild<QPushButton *>("zenStats");
+        recent = reader->findChild<QPushButton *>("readingMenuRecentBooks");
+        strip = static_cast<reader::MenuProgressStrip *>(
+                reader->findChild<QWidget *>("readingMenuProgress"));
+        stats = static_cast<reader::ZenStatsPanel *>(reader->findChild<QWidget *>("zenStatsPanel"));
+        QVERIFY(link && chapters && zen && recent && strip && stats);
+        auto *navigation = static_cast<reader::BottomNavigation *>(bar.data());
+        navigation->setReturnLabel("Return to first", "old chapter");
+        navigation->select(int(NavigationDestination::Chapters), true, true);
+        strip->setPosition("123 of 456", 27, .27, { .25 }, 0);
+        stats->setFigures({ { { { "123", "min" } }, "First book" } });
+        zen->setChecked(true);
+        recent->setChecked(true);
+        QVERIFY(chapters->isChecked() && !link->text().isEmpty());
+        QVERIFY(!stats->text().isEmpty() && !strip->accessibleName().isEmpty());
+    }
+    std::shared_ptr<reader::PreparedControls> parkedControls;
     auto fixtureFinished = reader->finished;
-    reader->finished = [&, fixtureFinished](std::unique_ptr<ReaderSession> session) {
+    const auto finish = [&, fixtureFinished](std::unique_ptr<ReaderSession> session) {
         ++finishedCalls;
+        if (reuse) {
+            QVERIFY(session);
+            parkedControls = reader->park(nextPage);
+            QVERIFY(parkedControls);
+            QTimer::singleShot(0, &mainWindow, [&] {
+                pageHiddenAtFinish = readerPage && readerPage->isHidden();
+                host.releaseParkedReader();
+            });
+            return;
+        }
         // Runs after the close event returns and before the fixture
         // deletes the reader, which it also posts.
         QTimer::singleShot(0, &mainWindow,
                            [&] { pageHiddenAtFinish = readerPage && readerPage->isHidden(); });
         fixtureFinished(std::move(session));
     };
+    reader->finished = finish;
     reader->close();
     QTRY_COMPARE_WITH_TIMEOUT(finishedCalls, 1, 10000);
     QTRY_VERIFY(host.idle());
     QVERIFY(pageHiddenAtFinish);
-    QVERIFY(!readerPage);
     QVERIFY(mainWindow.isVisible());
+    if (!reuse) {
+        QVERIFY(!readerPage);
+        return;
+    }
+    QVERIFY(readerPage && search && toolbar && light);
+    QVERIFY(!firstObserver && !firstHold());
+    QVERIFY(!oldPage && bar && bar->isHidden());
+    QVERIFY(link && link->text().isEmpty() && link->accessibleName().isEmpty());
+    QVERIFY(chapters && !chapters->isChecked() && zen && !zen->isChecked());
+    QVERIFY(recent && !recent->isChecked());
+    QVERIFY(strip && strip->isHidden() && strip->accessibleName().isEmpty());
+    QVERIFY(stats && stats->isHidden() && stats->text().isEmpty());
+    QVERIFY(!platform::hasPageTurnHint(readerPage));
+    auto services = desktop::readerHostServices();
+    services.display.desktopUi = false;
+    reader::prepareControls(parkedControls, services.display, services.hardware,
+                            services.integrations, false, &theme, nextPage);
+    QCOMPARE(window->findChild<QWidget *>("bottomNavigation"), bar.data());
+    QVERIFY(bar->isHidden());
+    host.configureServices = [parkedControls, nextPage](ReaderHostServices &services) {
+        services.display.parent = nextPage;
+        services.display.preparedControls = parkedControls;
+    };
+    host.open(textBook, screenSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 30000);
+    QCOMPARE(host.window(), reader);
+    QVERIFY(!reader->homePositionPending);
+    QVERIFY(!firstHold());
+    QCOMPARE(reader->findChild<QWidget *>("bottomNavigation"), bar.data());
+    QCOMPARE(bar->findChild<QPushButton *>("navigationLinkReturn"), link.data());
+    QCOMPARE(reader->findChild<QWidget *>("zenStatsPanel"), stats.data());
+    QCOMPARE(reader->findChild<QWidget *>("readingMenuProgress"), strip.data());
+    QVERIFY(link->text().isEmpty() && stats->text().isEmpty() && strip->isHidden());
+    QCOMPARE(reader->findChild<QWidget *>("search"), search.data());
+    QCOMPARE(reader->findChild<QWidget *>("lightPanel"), light.data());
+    QVERIFY(light->isHidden());
+    QCOMPARE(reader->findChild<QWidget *>("brightnessNotice"), brightness.data());
+    QCOMPARE(reader->findChild<QWidget *>("applyingProgress"), progress.data());
+    QCOMPARE(reader->findChild<QWidget *>("pinnedBookmark0"), pin.data());
+    QVERIFY(pin && pin->isHidden() && pin->isEnabled());
+    QVERIFY(!pin->property("bookmark_position").isValid());
+    QVERIFY(pin->toolTip().isEmpty() && pin->accessibleName().isEmpty());
+    QVERIFY(brightness && brightness->isHidden() && progress && progress->isHidden());
+    QCOMPARE(reader->findChild<QWidget *>("readingMenuReturn"), toolbar.data());
+    QVERIFY(reader->findChild<QWidget *>("readingPage"));
+    stack->setCurrentWidget(nextPage);
+    reader->show();
+    QTRY_VERIFY(reader->isVisible() && !host.session()->busy());
+    QVERIFY(search->isHidden());
+    auto *query = reader->findChild<QLineEdit *>("searchQuery");
+    QVERIFY(query && query->text().isEmpty());
+    QVERIFY(reader->isEnabled() && toolbar->isEnabled());
+    QCOMPARE(host.session()->page(), 0);
+    // A surviving clicked connection from the first book would request the list twice.
+    reader->openRecentBook = [](const QString &) { return false; };
+    reader->recentBooks = [&](int, ReaderWindow::RecentBooksReady ready) {
+        if (ready) {
+            ++requests;
+            ready({});
+        }
+    };
+    auto *page = reader->findChild<QWidget *>("readingPage");
+    QTest::mouseClick(page, Qt::LeftButton, {}, page->rect().center());
+    QTRY_VERIFY(recent && recent->isVisible());
+    recent->click();
+    QCOMPARE(requests, 1);
+    recent->click();
+    QVERIFY(!recent->isChecked());
+    QVERIFY(chapters && chapters->isVisible());
+    auto *choices = reader->findChild<QWidget *>("choices");
+    QVERIFY(choices);
+    chapters->click();
+    QTRY_VERIFY(chapters->isChecked() && choices->isVisible());
+    chapters->click();
+    QTRY_VERIFY(!chapters->isChecked() && choices->isHidden());
+    // Recent Books binds the next book without a separate preparation pass.
+    // Rebuilding the discarded Chapters panel must not retain the new page.
+    QPointer<QWidget> oldChoices = choices;
+    reader->finished = finish;
+    reader->close();
+    QTRY_VERIFY(host.idle());
+    QVERIFY(readerPage && !oldChoices);
+    host.open(fixture(), screenSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 3, 30000);
+    QCOMPARE(host.window(), reader);
+    QCOMPARE(reader->findChildren<QWidget *>("readingPage").size(), 1);
+    QPointer<QWidget> lastPage = reader->findChild<QWidget *>("readingPage");
+    QVERIFY(reader->findChild<QWidget *>("choices"));
+    reader->show();
+    QTRY_VERIFY(reader->isVisible() && !host.session()->busy());
+    reader->finished = finish;
+    reader->close();
+    QTRY_VERIFY(host.idle());
+    QVERIFY(readerPage && bar);
+    QVERIFY(!lastPage);
 }
 
 void ReaderLifecycleTests::closeWithPendingBookmark()
@@ -395,6 +600,63 @@ void ReaderLifecycleTests::pageButtonsAfterTouchUseDeliveryTime()
     test::skipPageTurnWindow();
     host.window()->pageButton(1);
     QTRY_VERIFY(!host.session()->busy() && host.session()->page() == 3);
+}
+
+void ReaderLifecycleTests::pageResizeDuringHold()
+{
+    int holds = 0;
+    ReaderFixture host(testPaths(), testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(textBook, nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    auto *reader = host.window();
+    Canvas canvas(reader, nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    auto *page = static_cast<ReadingPage *>(reader->findChild<QWidget *>("readingPage"));
+    QVERIFY(page);
+    auto *timer = page->findChild<QTimer *>("readingPageHoldTimer");
+    QVERIFY(timer);
+    const QPoint point = page->rect().center();
+    const auto send = [&](QEvent::Type type, ulong timestamp) {
+        QMouseEvent event(type, point, page->mapToGlobal(point), Qt::LeftButton,
+                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                          Qt::NoModifier);
+        event.setTimestamp(timestamp);
+        QApplication::sendEvent(page, &event);
+    };
+    page->imageHeld = [&](QPoint) {
+        ++holds;
+        return true;
+    };
+
+    // Android can report the same reader size while the keyboard closes.
+    send(QEvent::MouseButtonPress, 1000);
+    QVERIFY(timer->isActive());
+    QResizeEvent repeat(reader->size(), reader->size());
+    QApplication::sendEvent(reader, &repeat);
+    QVERIFY(timer->isActive());
+    send(QEvent::MouseButtonRelease, 1950);
+    QCOMPARE(holds, 1);
+
+    // The host can change the safe area without changing the window size.
+    send(QEvent::MouseButtonPress, 3000);
+    QVERIFY(timer->isActive());
+    reader->refreshHostPresentation();
+    QVERIFY(!timer->isActive());
+    send(QEvent::MouseButtonRelease, 3950);
+    QCOMPARE(holds, 1);
+
+    send(QEvent::MouseButtonPress, 5000);
+    QVERIFY(timer->isActive());
+    reader->setFixedSize(nativeSize.transposed());
+    QCOMPARE(reader->size(), nativeSize.transposed());
+    QVERIFY(!timer->isActive());
+    send(QEvent::MouseButtonRelease, 5950);
+    QCOMPARE(holds, 1);
 }
 
 // Checks both page navigation and reflow while a contact is held.
@@ -735,6 +997,91 @@ void ReaderLifecycleTests::pageImageDuringHold()
     QCOMPARE(host.session()->state().value("position"), position);
 }
 
+// Checks that a held word still opens the dictionary when idle layout renumbers the page.
+void ReaderLifecycleTests::pageNumberDuringHold()
+{
+    const auto paths = testPaths();
+    QVERIFY(storage::writeJson(paths.preferences(), { { "highlight_help_seen", true } }));
+    QVERIFY(test::writeBook(profile, "hold.epub", test::lookupBook()));
+    ReaderFixture host(paths, testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(profile + "/hold.epub", nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    auto *page = static_cast<ReadingPage *>(host.window()->findChild<QWidget *>("readingPage"));
+    auto *dictionary = host.window()->findChild<QWidget *>("dictionary");
+    QVERIFY(page && dictionary);
+    QPoint point;
+    for (int y = 10; point.isNull() && y < page->height() / 2; y += 20) {
+        bool answered = false;
+        host.session()->annotationTokenAt({ 150, y }, [&](AnnotationToken token) {
+            if (!token.rectangles.isEmpty())
+                point = token.rectangles.first().center();
+            answered = true;
+        });
+        QTRY_VERIFY(answered);
+    }
+    QVERIFY(!point.isNull());
+    const auto gate = std::make_shared<QSemaphore>();
+    qt::invoke(engineWorker(), [gate] { gate->acquire(); }, Qt::QueuedConnection);
+    const auto release = qScopeGuard([gate] { gate->release(); });
+    QVERIFY(page->annotationDragStarted(point, -1));
+    page->annotationDragFinished(ReadingPage::DragEnd::Released);
+    reader::ReaderTestAccess(host.window()).renumberPage();
+    QVERIFY(!dictionary->isVisible());
+    gate->release();
+    QTRY_VERIFY(dictionary->isVisible());
+}
+
+// A short release must turn the page even if the word preview is already visible.
+void ReaderLifecycleTests::shortTapAfterHoldTimeout()
+{
+    ReaderFixture host(testPaths(), testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(textBook, nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    auto *page = static_cast<ReadingPage *>(host.window()->findChild<QWidget *>("readingPage"));
+    QVERIFY(page);
+    auto *timer = page->findChild<QTimer *>("readingPageHoldTimer");
+    QVERIFY(timer);
+    QVERIFY(host.session()->go(2));
+    QTRY_VERIFY(!host.session()->busy());
+    for (bool waitForPreview : { true, false }) {
+        const int before = host.session()->page();
+        const QPoint point(page->width() * 3 / 4, page->height() / 2);
+        const auto send = [&](QEvent::Type type, ulong timestamp) {
+            QMouseEvent event(type, point, page->mapToGlobal(point), Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                              Qt::NoModifier);
+            event.setTimestamp(timestamp);
+            QApplication::sendEvent(page, &event);
+        };
+        const ulong down = waitForPreview ? 1000 : 2000;
+        send(QEvent::MouseButtonPress, down);
+        QVERIFY(timer->isActive());
+        QTimerEvent timeout(timer->id());
+        QCoreApplication::sendEvent(timer, &timeout);
+        if (waitForPreview)
+            QTRY_VERIFY(!page->annotationHandleRect(true).isEmpty());
+        send(QEvent::MouseButtonRelease, down + 85);
+        QVERIFY(page->annotationHandleHitRegion().isEmpty());
+        QTRY_VERIFY(!host.session()->busy() && host.session()->page() == before + 1);
+        auto *dictionary = host.window()->findChild<QWidget *>("dictionary");
+        QVERIFY(!dictionary || !dictionary->isVisible());
+    }
+}
+
 void ReaderLifecycleTests::pageGestureBurstIgnoresRapidTurns()
 {
     ReaderFixture host(testPaths(), testFonts, testPlaceholder);
@@ -878,4 +1225,49 @@ void ReaderLifecycleTests::closeGuardUsesTapTime()
     QTest::lastMouseTimestamp = secondCloseTime;
     QVERIFY(click(canvas, open));
     QTRY_VERIFY(settingsVisible());
+}
+
+void ReaderLifecycleTests::pocketBookPageButtons()
+{
+    using namespace kobalt::pocketbook;
+
+    struct Window : QWidget
+    {
+        ReaderWindow *reader = nullptr;
+
+        void keyPressEvent(QKeyEvent *event) override
+        {
+            const int direction = event->key() == Qt::Key_PageDown ? 1 : -1;
+            reader->physicalPageButton(physicalPageKey(PageKeys::Side, direction), direction);
+        }
+    } window;
+
+    const auto paths = testPaths();
+    const QJsonObject actions{ { "page_upper", "previous" }, { "page_lower", "next" } };
+    QVERIFY(storage::writeJson(paths.preferences(), { { pageButtons::preferenceKey, actions } }));
+    ReaderFixture host(paths, testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    host.configureServices = [&](ReaderHostServices &services) {
+        services.display.parent = &window;
+        services.hardware.pageButtons = [] { return true; };
+        services.hardware.buttonControls = [] { return pageButtons::paging(); };
+        services.hardware.pageButtonDirection = [](QKeyEvent *key) {
+            return readerPageDirection(PageKeys::Side, key->key());
+        };
+    };
+    host.open(fixture(), nativeSize);
+    QTRY_VERIFY_WITH_TIMEOUT(host.window(), 30000);
+    window.reader = host.window();
+    window.resize(nativeSize);
+    window.show();
+    QTRY_VERIFY(window.reader->isVisible() && !host.session()->busy());
+    const auto position = [&] { return host.session()->state().value("position").toString(); };
+    const auto start = position();
+    // With swapped actions the lower button advances and the upper button returns.
+    test::skipPageTurnWindow();
+    QTest::keyClick(&window, Qt::Key_PageUp);
+    QTRY_VERIFY(!host.session()->busy() && position() != start);
+    test::skipPageTurnWindow();
+    QTest::keyClick(&window, Qt::Key_PageDown);
+    QTRY_VERIFY(!host.session()->busy() && position() == start);
 }

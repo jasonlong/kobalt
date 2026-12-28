@@ -3,10 +3,85 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
-for script in tools/ci/*.sh platforms/prepare-dependencies.sh cmake/prepare-dependencies.sh cmake/android/*.sh cmake/kobo/*.sh cmake/kindle/*.sh cmake/pocketbook/*.sh cmake/sdk-image.sh cmake/build-container.sh; do bash -n "$script"; done
+for script in tools/ci/*.sh platforms/prepare-dependencies.sh cmake/prepare-dependencies.sh cmake/android/*.sh cmake/kobo/*.sh cmake/kindle/*.sh cmake/pocketbook/*.sh cmake/sdk-image.sh cmake/build-container.sh cmake/kobuild.sh; do bash -n "$script"; done
 mkdir -p build
 scratch=$(mktemp -d "$root/build/release-check.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
+bash tools/git/test.sh
+# The SDK is opt-in. Preparing e-readers alone must not switch Android or CI.
+(
+    source cmake/kobuild.sh
+    unset CONTAINER_ENGINE KOBALT_BUILD_BACKEND KOBALT_UPDATE_TEST_SERVER KOBALT_ANDROID_IMAGE KOBUILD_HOME KOBALT_FONT_TABLE
+    root=$scratch/setup
+    mkdir -p "$root/build/kobuild"
+    if use_kobuild kobo; then exit 1; fi
+    KOBALT_BUILD_BACKEND=native use_kobuild kobo
+    # An SDK is ready only if both its version and its commit match the pins.
+    mkdir -p "$root/cmake" "$root/build/reader-sdk/current/host" "$root/build/kobuild/font-metadata"
+    echo 'set(commit abc123)' > "$root/cmake/install-kobuild.cmake"
+    echo fonts > "$root/build/kobuild/font-metadata/bundled_font_data.inc"
+    touch "$root/build/reader-sdk/kobuild"
+    echo 1.0.0-rc > "$root/build/reader-sdk/current/version"
+    echo "$(uname -s)-$(uname -m)" > "$root/build/reader-sdk/current/host/platform"
+    if kobuild_ready; then exit 1; fi
+    for commit in def456 abc123-modified; do
+        echo "$commit" > "$root/build/reader-sdk/current/commit"
+        if kobuild_ready; then exit 1; fi
+    done
+    echo abc123 > "$root/build/reader-sdk/current/commit"
+    kobuild_ready
+    echo 1.0.0 > "$root/build/reader-sdk/current/version"
+    if kobuild_ready; then exit 1; fi
+    echo 1.0.0-rc > "$root/build/reader-sdk/current/version"
+    echo 'set(commit PENDING)' > "$root/cmake/install-kobuild.cmake"
+    if kobuild_ready; then exit 1; fi
+    kobuild_ready() { return 0; }
+    export ANDROID_HOME="$scratch/android" QT_HOST_PATH="$scratch/qt" JAVA_HOME="$scratch/jdk"
+    export QT_ANDROID_ARM64_PATH="$scratch/android-qt"
+    use_kobuild kobo
+    if use_kobuild android || KOBALT_BUILD_BACKEND=container use_kobuild kobo ||
+        CONTAINER_ENGINE=podman use_kobuild kobo ||
+        KOBALT_UPDATE_TEST_SERVER=ON use_kobuild kobo; then exit 1; fi
+    CI=true use_kobuild kobo
+    mkdir -p "$JAVA_HOME/bin" "$QT_HOST_PATH/bin" "$QT_ANDROID_ARM64_PATH" \
+        "$ANDROID_HOME"/{platforms/android-36,ndk/27.2.12479018,build-tools/36.0.0}
+    touch "$ANDROID_HOME/platforms/android-36/android.jar"
+    for tool in "$JAVA_HOME/bin/java" "$QT_HOST_PATH/bin/androiddeployqt" "$ANDROID_HOME/build-tools/36.0.0/apksigner"; do
+        touch "$tool"
+        chmod +x "$tool"
+    done
+    use_kobuild android
+    if KOBALT_ANDROID_IMAGE=test use_kobuild android; then exit 1; fi
+    # Reject an altered host archive before unpacking or installing it.
+    cp cmake/install-kobuild.cmake "$root/cmake/"
+    echo bad > "$scratch/invalid.tar"
+    if KOBUILD_HOME="$scratch/uninstalled" KOBUILD_ARCHIVE="$scratch/invalid.tar" \
+        cmake -P "$root/cmake/install-kobuild.cmake" > "$scratch/error" 2>&1; then exit 1; fi
+    grep -Eq 'SHA-256 mismatch|No kobuild .* SDK for' "$scratch/error"
+    [[ ! -e $scratch/uninstalled ]]
+
+    # A matching archive stamp must not hide a stale version or commit.
+    installer="$root/cmake/install-kobuild.cmake"
+    if id=$(cmake -DPRINT_KOBUILD_ID=ON -P "$installer" 2>/dev/null); then
+        export KOBUILD_HOME="$root/build/reader-sdk"
+        unset KOBUILD_ARCHIVE
+        sdk="$KOBUILD_HOME/current"
+        touch "$KOBUILD_HOME/install.cmake"
+        printf '%s %s' "${id##*:}" "$(cd "$sdk" && pwd -P)" > "$KOBUILD_HOME/kobalt-sdk.sha256"
+        for field in version commit; do
+            sed -n "s/^set($field \\(.*\\))$/\\1/p" "$installer" > "$sdk/$field"
+        done
+        cmake -P "$installer" > "$scratch/installed"
+        grep -q 'Using installed kobuild' "$scratch/installed"
+        for field in version commit; do
+            mv "$sdk/$field" "$sdk/original"
+            echo stale > "$sdk/$field"
+            if cmake -P "$installer" > "$scratch/error" 2>&1; then exit 1; fi
+            grep -q "Unexpected kobuild $field" "$scratch/error"
+            mv "$sdk/original" "$sdk/$field"
+        done
+    fi
+)
 # The workspace calls the setup entry point from outside the checkout.
 mkdir -p "$scratch/setup/platforms" "$scratch/setup/cmake"
 cp platforms/prepare-dependencies.sh "$scratch/setup/platforms/"
@@ -14,6 +89,7 @@ printf 'echo "$1"\n' > "$scratch/setup/cmake/prepare-dependencies.sh"
 [[ $(bash "$scratch/setup/platforms/prepare-dependencies.sh" fixture) == fixture ]]
 cmake "-DTEST_TMP_ROOT=$scratch" -P tests/build/strings-test.cmake
 cmake "-DTEST_TMP_ROOT=$scratch" -P tools/checks/source-checks-test.cmake
+cmake "-DTEST_TMP_ROOT=$scratch" -P tests/build/validation-areas.cmake
 cmake "-DTEST_TMP_ROOT=$scratch" -P tests/build/test-validation-record.cmake
 cat > "$scratch/version.cmake" <<'CMAKE'
 include("$ENV{KOBALT_TEST_ROOT}/cmake/release-version.cmake")
@@ -42,6 +118,8 @@ done
 # Exercise the real CI wrapper with fixture SDK/package builders.
 mkdir -p "$scratch/ci/tools/ci" "$scratch/ci/cmake/kobo" "$scratch/ci-bin"
 cp tools/ci/{build,diagnostics}.sh "$scratch/ci/tools/ci/"
+cp cmake/{source-info.cmake,kobuild.sh} "$scratch/ci/cmake/"
+echo '{"buildNumber":42001}' > "$scratch/ci/source-info.json"
 printf '#!/bin/bash\nprintf "%%s\\n" "$KOBALT_RELEASE_VERSION"\n' > "$scratch/ci/tools/ci/version.sh"
 printf '#!/bin/bash\necho "fixture-$1"\n' > "$scratch/ci/cmake/sdk-image.sh"
 printf '#!/bin/bash\nexit 0\n' > "$scratch/ci-bin/docker"
@@ -49,12 +127,14 @@ chmod +x "$scratch/ci-bin/docker"
 cat > "$scratch/ci/cmake/kobo/build.sh" <<'SH'
 #!/bin/bash
 set -eu
-mkdir -p "build/kobo-$1"
+directory=build/kobo-$1
+[[ $KOBALT_BUILD_BACKEND == container ]]
+mkdir -p "$directory"
 suffix=
 [[ $KOBALT_VERBOSE_DIAGNOSTICS != ON ]] || suffix=-diagnostic
-printf '%s' "$KOBALT_VERBOSE_DIAGNOSTICS" > "build/kobo-$1/Kobalt-nickel-$1$suffix.zip"
-printf '%s' "$JOBS" > "build/kobo-$1/jobs"
-printf '%s' "$KOBALT_DOCKER_CPUS" > "build/kobo-$1/cpus"
+printf '%s' "$KOBALT_VERBOSE_DIAGNOSTICS" > "$directory/Kobalt-nickel-$1$suffix.zip"
+printf '%s' "$JOBS" > "$directory/jobs"
+printf '%s' "$KOBALT_DOCKER_CPUS" > "$directory/cpus"
 SH
 for target in qt5 qt6; do
     for channel in release interim; do
@@ -63,6 +143,7 @@ for target in qt5 qt6; do
         KOBALT_DOCKER_CPUS=2 JOBS=3 GITHUB_REF=$ref KOBALT_RELEASE_VERSION=v1.0-beta.6 PATH="$scratch/ci-bin:$PATH" \
             bash "$scratch/ci/tools/ci/build.sh" "$target"
         [[ $(cat "$scratch/ci/build/release/Kobalt-$target.zip") == "$expected" ]]
+        jq -e '.buildNumber == 42001' "$scratch/ci/build/release/build-$target.json" >/dev/null
         [[ $(cat "$scratch/ci/build/kobo-$target/jobs") == 3 ]]
         [[ $(cat "$scratch/ci/build/kobo-$target/cpus") == 2 ]]
     done
@@ -83,11 +164,109 @@ SH
     target="$target" name="$name" KOBALT_RELEASE_VERSION=v1.0-beta.6 PATH="$scratch/ci-bin:$PATH" \
         bash "$scratch/ci/tools/ci/build.sh" "$target"
     [[ $(cat "$scratch/ci/build/release/$name") == "$target" ]]
-    jq -e --arg target "$target" '.target == $target and (.sha256 | length == 64)' \
+    jq -e --arg target "$target" '.target == $target and .buildNumber == 42001 and (.sha256 | length == 64)' \
         "$scratch/ci/build/release/build-$target.json" >/dev/null
 done
 jq -e '.armhfSdk == "fixture-pocketbook-armhf" and .sdk == "fixture-pocketbook"' "$scratch/ci/build/release/build-pocketbook.json" >/dev/null
 (cd "$scratch/ci/build/release" && shasum -a 256 -c Kobalt-kindle-universal.zip.sha256)
+# The ABI jobs transfer the install tree and compiled build identity. Exercise
+# both sides through the public wrapper, including a stale runtime rejection.
+(
+    cd "$scratch/ci"
+    export PATH="$scratch/ci-bin:$PATH" KOBALT_RELEASE_VERSION=v1.0-beta.6
+    cat > cmake/kindle/build-runtime.sh <<'SH'
+set -eu
+runtime=${KOBALT_KINDLE_TARGET:-$1}
+mkdir -p "build/$runtime/package/bin"
+printf 'kobaltCommit = "%s"\nkobaltBuildNumber = "%s"\n' "$(git rev-parse --short HEAD)" "${FIXTURE_NUMBER:-42001}" > "build/$runtime/build_info.h"
+touch "build/$runtime/package/bin/test"
+chmod +x "build/$runtime/package/bin/test"
+SH
+    cp cmake/kindle/build-runtime.sh cmake/pocketbook/build.sh
+    cat > cmake/kindle/archive.cmake <<'CMAKE'
+if(NOT EXISTS "${BUILD}/package/bin/test" OR NOT EXISTS "${BUILD}-softfp/package/bin/test")
+    message(FATAL_ERROR "Missing Kindle ABI")
+endif()
+set(file Kobalt-kindle-universal.zip)
+file(WRITE "${BUILD}/${file}" "assembled")
+file(SHA256 "${BUILD}/${file}" hash)
+file(WRITE "${BUILD}/${file}.sha256" "${hash}  ${file}\n")
+CMAKE
+    cat > cmake/pocketbook/universal.cmake <<'CMAKE'
+if(NOT EXISTS "${SOFTFP}/bin/test" OR NOT EXISTS "${ARMHF}/bin/test")
+    message(FATAL_ERROR "Missing PocketBook ABI")
+endif()
+file(WRITE "${OUTPUT}" "assembled")
+CMAKE
+    for abi in kindle kindle-softfp pocketbook pocketbook-armhf; do
+        bash tools/ci/build.sh "$abi" --runtime
+        mv "build/$abi" "build/original-$abi"
+    done
+    for device in kindle pocketbook; do
+        bash tools/ci/build.sh "$device" --assemble
+        [[ $(cat "build/release/Kobalt-$device-universal.zip") == assembled ]]
+    done
+    [[ -x build/kindle-softfp/package/bin/test && -x build/pocketbook-armhf/package/bin/test ]]
+    FIXTURE_NUMBER=42000 bash tools/ci/build.sh kindle-softfp --runtime
+    if bash tools/ci/build.sh kindle --assemble; then echo 'Accepted a stale ABI' >&2; exit 1; fi
+
+    # Exercise the native CI matrix without downloading the real host archive.
+    export KOBALT_BUILD_BACKEND=native KOBALT_FONT_TABLE="$PWD/table" KOBUILD_HOME="$PWD/sdk"
+    mkdir -p sdk
+    touch table
+    cp "$scratch/ci-bin/docker" "$scratch/ci-bin/qemu-arm"
+    echo 'load_build_config() { export FIXTURE_OTA="$*"; }' > cmake/build-container.sh
+    echo 'execute_process(COMMAND "${CMAKE_COMMAND}" -E echo registered)' > cmake/load-lock.cmake
+    echo 'execute_process(COMMAND "${CMAKE_COMMAND}" -E echo native-sdk)' > cmake/install-kobuild.cmake
+    cat > sdk/kobuild <<'SH'
+set -eu
+if [[ $2 == qt* ]]; then
+    [[ $FIXTURE_OTA == "$PWD KOBALT_UPDATE_API_URL ON" ]]
+    [[ $CMAKE_C_COMPILER_LAUNCHER == "$PWD/build/ci-bin/ccache" && $CMAKE_CXX_COMPILER_LAUNCHER == "$CMAKE_C_COMPILER_LAUNCHER" ]]
+    if [[ $1 == test ]]; then
+        [[ ${FAIL_ADAPTER:-0} == 0 ]] || exit 17
+        mkdir -p "$KOBUILD_BUILD_ROOT/tests/$2"
+        touch "$KOBUILD_BUILD_ROOT/tests/$2/tested"
+    else
+        [[ $1 == build && -f $KOBUILD_BUILD_ROOT/$2/tested ]]
+        echo tested > "$KOBUILD_BUILD_ROOT/$2/Kobalt-nickel-$2-diagnostic.zip"
+    fi
+    exit 0
+fi
+[[ $1 == build ]]
+mkdir -p "$KOBUILD_BUILD_ROOT/$2/package/bin"
+printf 'kobaltCommit = "%s"\nkobaltBuildNumber = "42001"\n' "$(git rev-parse --short HEAD)" > "$KOBUILD_BUILD_ROOT/$2/build_info.h"
+touch "$KOBUILD_BUILD_ROOT/$2/package/bin/test"
+SH
+    for abi in kindle kindle-softfp pocketbook pocketbook-armhf; do
+        bash tools/ci/build.sh "$abi" --runtime
+        mv "build/kobuild/$abi" "build/native-$abi"
+    done
+    for device in kindle pocketbook; do
+        bash tools/ci/build.sh "$device" --assemble
+        jq -e '.sdk == "native-sdk"' "build/release/build-$device.json" >/dev/null
+    done
+    if KOBALT_BUILD_BACKEND=container bash tools/ci/build.sh kindle --assemble; then
+        echo 'Accepted a runtime from a different SDK' >&2; exit 1
+    fi
+    export KOBALT_PLATFORM_CCACHE=1
+    for target in qt5 qt6; do
+        GITHUB_REF=refs/heads/develop bash tools/ci/build.sh "$target"
+        [[ $(cat "build/release/Kobalt-$target.zip") == tested ]]
+        jq -e '.sdk == "native-sdk"' "build/release/build-$target.json" >/dev/null
+    done
+    # A restored table skips the Linux SDK pull and the font generator.
+    mkdir -p build/font-metadata
+    echo cached > build/font-metadata/bundled_font_data.inc
+    env -u KOBALT_FONT_TABLE CI=true KOBALT_CI_FONT_CACHE_HIT=true GITHUB_REF=refs/heads/develop \
+        bash tools/ci/build.sh qt5 > "$scratch/restore-fonts.log"
+    grep -Fxq 'Using cached font table' "$scratch/restore-fonts.log"
+    if FAIL_ADAPTER=1 GITHUB_REF=refs/heads/develop bash tools/ci/build.sh qt5; then
+        echo 'A failed adapter test did not block packaging' >&2; exit 1
+    fi
+    GITHUB_REF=refs/tags/v1.0-beta.6 bash tools/ci/build.sh qt5
+    jq -e '.sdk == "fixture-qt5"' build/release/build-qt5.json >/dev/null
+)
 env -u JOBS -u KOBALT_DOCKER_CPUS GITHUB_REF=refs/heads/develop KOBALT_RELEASE_VERSION=v1.0-beta.6 PATH="$scratch/ci-bin:$PATH" \
     bash "$scratch/ci/tools/ci/build.sh" qt6
 [[ $(cat "$scratch/ci/build/kobo-qt6/jobs") == "$(getconf _NPROCESSORS_ONLN)" ]]
@@ -110,6 +289,7 @@ elif [[ $1 == -P ]]; then
 else
     if [[ $1 == --preset ]]; then
         printf '%s\n' "$2" > "$KOBALT_NATIVE_FIXTURE/configure-preset"
+        printf '%s\n' "$@" > "$KOBALT_NATIVE_FIXTURE/configure-args"
     elif [[ $1 == --build && $2 == --preset ]]; then
         printf '%s\n' "$3" > "$KOBALT_NATIVE_FIXTURE/build-preset"
     fi
@@ -143,6 +323,7 @@ env "${environment[@]}" "$@"
 SH
 chmod +x "$scratch/native-bin/"*
 export KOBALT_NATIVE_FIXTURE="$scratch/native"
+export KOBALT_NATIVE_LINKER=default
 for ref in refs/heads/develop refs/heads/main refs/tags/v1.0-beta.6 refs/tags/v1.0; do
     [[ $ref != refs/tags/* ]] && expected=0 || expected=1
     GITHUB_REF=$ref KOBALT_TEST_ALL_VARIANTS=$((1 - expected)) JOBS=2 \
@@ -150,6 +331,7 @@ for ref in refs/heads/develop refs/heads/main refs/tags/v1.0-beta.6 refs/tags/v1
         PATH="$scratch/native-bin:$PATH" bash "$scratch/native/tools/ci/native-tests.sh"
     [[ $(cat "$scratch/native/variants") == "$expected" ]]
     [[ $(cat "$scratch/native/sdk-id") == fixture-sdk ]]
+    grep -Fxq -- '-DCMAKE_EXE_LINKER_FLAGS=' "$scratch/native/configure-args"
 done
 if GITHUB_REF=refs/tags/v1.0 KOBALT_NATIVE_FAILURE=7 JOBS=2 \
     CONTAINER_ENGINE="$scratch/native-bin/docker" CMAKE_COMMAND="$scratch/native-bin/cmake" \
@@ -160,18 +342,44 @@ GITHUB_REF=refs/heads/develop JOBS=2 KOBALT_TEST_SHARD=2 KOBALT_TEST_SHARDS=3 \
     CONTAINER_ENGINE="$scratch/native-bin/docker" CMAKE_COMMAND="$scratch/native-bin/cmake" \
     PATH="$scratch/native-bin:$PATH" bash "$scratch/native/tools/ci/native-tests.sh" test
 [[ $(cat "$scratch/native/ctest-args") == '--preset linux --parallel 2 -I 2,,3' ]]
+# CTest must start expensive tests first even when their indices come last.
+(
+    cd "$scratch/native"
+    mkdir -p build/desktop-linux
+    for i in {1..9}; do
+        echo "add_test(case$i cmake -E true)" >> build/desktop-linux/CTestTestfile.cmake
+        echo "case$i 1 $i" >> "build/costs-$((1 + i % 3)).txt"
+    done
+    ctest --test-dir build/desktop-linux --show-only=json-v1 > build/native-inventory.json
+    GITHUB_OUTPUT="$PWD/matrix" KOBALT_TEST_SHARDS=3 node "$root/tools/ci/native-shards.cjs"
+    grep -Fxq 'shards=[1,2,3]' matrix
+)
+run_planned_shard() {
+    KOBALT_USE_SHARD_PLAN=1 KOBALT_TEST_SHARD=3 KOBALT_TEST_SHARDS=3 JOBS=2 \
+        CONTAINER_ENGINE="$scratch/native-bin/docker" CMAKE_COMMAND="$scratch/native-bin/cmake" \
+        PATH="$scratch/native-bin:$PATH" bash "$scratch/native/tools/ci/native-tests.sh" test
+}
+run_planned_shard
+[[ $(cat "$scratch/native/ctest-args") == '--preset linux --parallel 2 -I 0,0,1,1,6,7' ]]
+ctest --test-dir "$scratch/native/build/desktop-linux" --parallel 2 -I 0,0,1,1,6,7 > "$scratch/shard.log"
+[[ $(awk '/Start +[0-9]+:/ {print $NF}' "$scratch/shard.log") == $'case7\ncase6\ncase1' ]]
+: > "$scratch/native/build/desktop-linux/shard-3"
+if run_planned_shard; then echo 'Accepted an empty shard plan' >&2; exit 1; fi
 rm "$scratch/native/ctest-args"
-GITHUB_REF=refs/heads/develop JOBS=2 \
+GITHUB_REF=refs/heads/develop JOBS=2 KOBALT_NATIVE_LINKER=lld \
     CONTAINER_ENGINE="$scratch/native-bin/docker" CMAKE_COMMAND="$scratch/native-bin/cmake" \
     PATH="$scratch/native-bin:$PATH" bash "$scratch/native/tools/ci/native-tests.sh" build
-[[ ! -e "$scratch/native/ctest-args" ]]
+[[ $(cat "$scratch/native/ctest-args") == '--preset linux --show-only=json-v1' ]]
 [[ $(cat "$scratch/native/configure-preset") == linux ]]
 [[ $(cat "$scratch/native/build-preset") == linux-tests ]]
+grep -Fxq -- '-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -Wl,--strip-debug' "$scratch/native/configure-args"
+grep -Fxq 'CCACHE_MAXSIZE=1500M' "$scratch/native/container-args"
 KOBALT_NATIVE_SANITIZE=1 JOBS=2 \
     CONTAINER_ENGINE="$scratch/native-bin/docker" CMAKE_COMMAND="$scratch/native-bin/cmake" \
     PATH="$scratch/native-bin:$PATH" bash "$scratch/native/tools/ci/native-tests.sh"
 [[ $(cat "$scratch/native/configure-preset") == linux-sanitize ]]
 [[ $(cat "$scratch/native/build-preset") == linux-sanitize ]]
+grep -Fxq -- '-DCMAKE_EXE_LINKER_FLAGS=' "$scratch/native/configure-args"
 [[ $(cat "$scratch/native/ctest-args") == '--preset linux-sanitize' ]]
 # The linked checkout's .git file must resolve inside the Linux container.
 git -C "$scratch/native" init -q
@@ -200,6 +408,7 @@ jq -es '([.[0]|keys[]] + [.[1]|keys[]]) as $keys | ($keys|length)==($keys|unique
 if env -u KOBALT_ANDROID_KEYSTORE bash cmake/android/sign-apk.sh missing.apk "$scratch/output.apk" > "$scratch/error" 2>&1; then echo 'Signing accepted a missing key' >&2; exit 1; fi
 [[ ! -e "$scratch/output.apk" ]]
 # The debug launcher must also work with macOS's Bash 3 and no signing mounts.
+unset QT_ANDROID_ARMV7_PATH
 export GITHUB_ACTIONS=true GITHUB_REPOSITORY=nicoverbruggen/kobalt
 cat > "$scratch/container-engine" <<'SH'
 #!/bin/bash
@@ -219,7 +428,7 @@ CI=1 CONTAINER_ENGINE="$scratch/container-engine" KOBALT_ANDROID_IMAGE=fixture-s
 exported="$scratch/export/application"
 mkdir -p "$exported/cmake/android" "$exported/cmake/kobo" "$exported/assets" "$exported/dependencies"
 cp dependencies/cache.cmake "$exported/dependencies/"
-cp cmake/{source-info.cmake,release-version.cmake,sdk-image.sh,build-config.cmake,build-container.sh,export-package.cmake,load-lock.cmake,validation-record.cmake} "$exported/cmake/"
+cp cmake/{source-info.cmake,release-version.cmake,sdk-image.sh,build-config.cmake,build-container.sh,kobuild.sh,export-package.cmake,load-lock.cmake,validation-record.cmake} "$exported/cmake/"
 cp cmake/android/build.sh "$exported/cmake/android/"
 cp cmake/kobo/build.sh "$exported/cmake/kobo/"
 printf '{"targetVersion":"1.0"}\n' > "$exported/assets/manifest.json"
@@ -235,9 +444,23 @@ grep -Fx 'https://kobo.example.org/ota' "$scratch/export-engine.log" > /dev/null
 # mounted at the fixed container path.
 [[ -d $exported/build/dependency-cache ]]
 [[ $(grep -cF -- "--volume $exported/build/dependency-cache:/dependency-cache" "$scratch/export-engine.log") == 2 ]]
-[[ $(grep -cF -- "-DKOBALT_DEPENDENCY_CACHE=/dependency-cache" "$scratch/export-engine.log") == 2 ]]
+[[ $(grep -cF -- "--target kobalt-font-metadata" "$scratch/export-engine.log") == 2 ]]
+[[ $(grep -cF -- "-DKOBALT_DEPENDENCY_CACHE=/dependency-cache" "$scratch/export-engine.log") == 4 ]]
 grep -Fx 'v9.8.7-beta.6' "$scratch/export-engine.log" > /dev/null
 grep -F 'fffffff OFF' "$scratch/export-engine.log" > /dev/null
+
+# A missing or empty cache entry must still generate the table on device builds.
+mkdir -p "$exported/build/font-metadata"
+for state in empty restored; do
+    table="$exported/build/font-metadata/bundled_font_data.inc"
+    : > "$table"
+    if [[ $state == restored ]]; then echo cached > "$table"; fi
+    env -u KOBALT_RELEASE_VERSION CI=true KOBALT_CI_FONT_CACHE_HIT=true CONTAINER_ENGINE="$scratch/container-engine" \
+        KOBALT_TEST_ENGINE_LOG="$scratch/$state.log" bash "$exported/cmake/android/build.sh"
+    grep -Fq 'cmake --preset android' "$scratch/$state.log"
+done
+grep -Fq -- '--target kobalt-font-metadata' "$scratch/empty.log"
+if grep -Fq -- '--target kobalt-font-metadata' "$scratch/restored.log"; then exit 1; fi
 
 # Local configuration is mandatory even when the URL is already exported.
 if env -u GITHUB_ACTIONS -u KOBALT_CONTAINER_BUILD_ORIGIN KOBALT_UPDATE_API_URL=https://kobo.example.org/ota \
@@ -260,6 +483,23 @@ env -u KOBALT_UPDATE_API_URL -u KOBALT_ANDROID_UPDATE_API_URL cmake \
 env -u KOBALT_ANDROID_UPDATE_API_URL KOBALT_UPDATE_API_URL= cmake \
     "-DSCRIPT=$root/cmake/build-config.cmake" "-DSETTINGS=$scratch/ota-settings" \
     -DEXPECTED_KOBO= -P "$scratch/check-ota-settings.cmake"
+# HTTP is limited to a Kobo trial on a private IPv4 address or loopback.
+for address in 10.1.2.3 172.16.0.1 172.31.1.1 192.168.1.40 127.0.0.1; do
+    KOBALT_UPDATE_API_URL="http://$address:8080/ota/trial/test" cmake \
+        -DOTA_VARIABLE=KOBALT_UPDATE_API_URL -P "$exported/cmake/build-config.cmake" >/dev/null
+done
+for url in 192.168.1.40:8080/ota 192.168.1.40:8080/ota/trial/../stable \
+        172.32.0.1:8080/ota/trial/test 10.1.1.260:8080/ota/trial/test 10.0.0.1:65536/ota/trial/test \
+        192.0168.1.40:80/ota/trial/test example.org:8080/ota/trial/test 8.8.8.8:8080/ota/trial/test; do
+    if KOBALT_UPDATE_API_URL="http://$url" cmake -DOTA_VARIABLE=KOBALT_UPDATE_API_URL \
+        -P "$exported/cmake/build-config.cmake" > "$scratch/error" 2>&1; then
+        echo "Unexpected HTTP URL accepted: $url" >&2; exit 1
+    fi
+done
+if KOBALT_ANDROID_UPDATE_API_URL=http://192.168.1.40:8080/ota/trial/test cmake \
+    -DOTA_VARIABLE=KOBALT_ANDROID_UPDATE_API_URL -P "$exported/cmake/build-config.cmake" > "$scratch/error" 2>&1; then
+    echo 'Android accepted HTTP' >&2; exit 1
+fi
 # Stop official packaging before starting the SDK without a URL.
 if env -u KOBALT_UPDATE_API_URL KOBALT_LOAD_LOCK_HELD=1 CONTAINER_ENGINE="$scratch/unused" \
     bash "$exported/cmake/kobo/build.sh" qt5 > "$scratch/error" 2>&1; then
@@ -270,6 +510,21 @@ if cmake -DOTA_REQUIRED=ON -DOTA_CONFIGURED=OFF -P cmake/kobo/package.cmake > "$
     echo 'Direct Kobo packaging accepted a missing OTA URL' >&2; exit 1
 fi
 grep -F 'Set KOBALT_UPDATE_API_URL' "$scratch/error" > /dev/null
+# Both release entry points must reject ARM64-only builds before calling Docker.
+reject_arm64_release() {
+    if env -u QT_ANDROID_ARMV7_PATH CI=true KOBALT_ANDROID_RELEASE=1 \
+        bash "$@" > "$scratch/error" 2>&1; then
+        echo "$* accepted an ARM64-only release" >&2; exit 1
+    fi
+    grep -F 'Set QT_ANDROID_ARMV7_PATH' "$scratch/error" > /dev/null
+}
+reject_arm64_release cmake/android/build.sh
+reject_arm64_release cmake/android/build.sh --unsigned
+reject_arm64_release tools/ci/build.sh android
+reject_arm64_release tools/ci/build.sh android --unsigned
+export QT_ANDROID_ARMV7_PATH="$scratch/qt-armv7"
+mkdir -p "$QT_ANDROID_ARMV7_PATH/lib/cmake/Qt6"
+touch "$QT_ANDROID_ARMV7_PATH/lib/cmake/Qt6/qt.toolchain.cmake" "$QT_ANDROID_ARMV7_PATH/lib/libQt6Sensors_armeabi-v7a.so"
 if env -u KOBALT_ANDROID_UPDATE_API_URL KOBALT_ANDROID_RELEASE=1 CONTAINER_ENGINE="$scratch/unused" \
     bash "$exported/cmake/android/build.sh" > "$scratch/error" 2>&1; then
     echo 'Public Android release accepted a missing OTA URL' >&2; exit 1
@@ -326,6 +581,14 @@ if env -u KOBALT_RELEASE_VERSION -u KOBALT_ANDROID_KEYSTORE KOBALT_ANDROID_RELEA
     echo 'Release export accepted a missing keystore' >&2; exit 1
 fi
 grep -F 'Missing KOBALT_ANDROID_KEYSTORE' "$scratch/error" > /dev/null
+CI=true KOBALT_PLATFORM_CCACHE=1 KOBALT_ANDROID_RELEASE=1 KOBALT_ANDROID_UPDATE_API_URL=https://android.example.org/ota \
+    CONTAINER_ENGINE="$scratch/container-engine" KOBALT_TEST_ENGINE_LOG="$scratch/unsigned.log" \
+    bash "$exported/cmake/android/build.sh" --unsigned
+grep -F 'CMAKE_CXX_COMPILER_LAUNCHER=/work/build/ci-bin/ccache' "$scratch/unsigned.log" > /dev/null
+grep -F 'KOBALT_UNSIGNED=1' "$scratch/unsigned.log" > /dev/null
+grep -F 'QT_ANDROID_ARMV7_PATH=/qt-armv7' "$scratch/unsigned.log" > /dev/null
+unset QT_ANDROID_ARMV7_PATH
+if grep -q 'KEYSTORE\|KEY_PASSWORD' "$scratch/unsigned.log"; then echo 'Unsigned job received signing configuration' >&2; exit 1; fi
 # The same metadata reader is used by native CMake configuration.
 cat > "$scratch/provenance.cmake" <<'CMAKE'
 include("$ENV{KOBALT_TEST_EXPORT}/cmake/source-info.cmake")
@@ -419,8 +682,8 @@ else
 fi
 SH
 chmod +x "$scratch/bin/gh"
-for name in Kobalt-qt5.zip Kobalt-qt6.zip Kobalt-android-arm64.apk Kobalt-kindle-universal.zip Kobalt-kindle-universal.zip.sha256 Kobalt-pocketbook-universal.zip Kobalt-sources.tar.gz \
-    Kobalt-android-arm64.apk.signing.txt build-android.json build-kindle.json build-pocketbook.json build-qt5.json build-qt6.json; do
+for name in Kobalt-qt5.zip Kobalt-qt6.zip Kobalt-android-universal.apk Kobalt-kindle-universal.zip Kobalt-kindle-universal.zip.sha256 Kobalt-pocketbook-universal.zip Kobalt-sources.tar.gz \
+    Kobalt-android-universal.apk.signing.txt build-android.json build-kindle.json build-pocketbook.json build-qt5.json build-qt6.json; do
     printf 'fixture\n' > "$scratch/draft/build/release/$name"
 done
 for version in v1.0-beta.4 v1.2.3; do
@@ -434,8 +697,8 @@ for version in v1.0-beta.4 v1.2.3; do
 release
 upload
 $version
-build/release/Kobalt-android-arm64.apk#Kobalt for Android
-build/release/Kobalt-android-arm64.apk.signing.txt#Android signing report
+build/release/Kobalt-android-universal.apk#Kobalt for Android
+build/release/Kobalt-android-universal.apk.signing.txt#Android signing report
 build/release/Kobalt-kindle-universal.zip#Kobalt for Kindle
 build/release/Kobalt-kindle-universal.zip.sha256#Kindle package checksum
 build/release/Kobalt-pocketbook-universal.zip#Kobalt for PocketBook
@@ -459,11 +722,70 @@ while IFS= read -r library; do
 done < <(jq -r '.native_libraries[]' dependencies/android-runtime.json)
 (cd "$scratch/apk" && cmake -E tar cf "$scratch/notices.apk" --format=zip lib)
 bash cmake/android/check-notices.sh "$scratch/notices.apk"
+if bash cmake/android/check-notices.sh "$scratch/notices.apk" --universal > "$scratch/error" 2>&1; then
+    echo 'Universal package check accepted an ARM64-only APK' >&2; exit 1
+fi
+mkdir -p "$scratch/apk/lib/armeabi-v7a"
+for library in "$scratch/apk/lib/arm64-v8a/"*; do
+    name=${library##*/}
+    cp "$library" "$scratch/apk/lib/armeabi-v7a/${name/arm64-v8a/armeabi-v7a}"
+done
+(cd "$scratch/apk" && cmake -E tar cf "$scratch/universal.apk" --format=zip lib)
+bash cmake/android/check-notices.sh "$scratch/universal.apk" --universal
+rm "$scratch/apk/lib/armeabi-v7a/libssl_3.so"
+(cd "$scratch/apk" && cmake -E tar cf "$scratch/missing-armv7.apk" --format=zip lib)
+if bash cmake/android/check-notices.sh "$scratch/missing-armv7.apk" --universal > "$scratch/error" 2>&1; then
+    echo 'Universal package check accepted missing ARMv7 OpenSSL' >&2; exit 1
+fi
 rm "$scratch/apk/lib/arm64-v8a/libc++_shared.so"
-(cd "$scratch/apk" && cmake -E tar cf "$scratch/missing-runtime.apk" --format=zip lib)
+(cd "$scratch/apk" && cmake -E tar cf "$scratch/missing-runtime.apk" --format=zip lib/arm64-v8a)
 if bash cmake/android/check-notices.sh "$scratch/missing-runtime.apk" > "$scratch/error" 2>&1; then
     echo 'Notice check accepted a changed APK runtime' >&2; exit 1
 fi
+# Direct builds and CI assembly use the same signer. Substitute only the SDK
+# tools so an incomplete input or output cannot reach the next step.
+(
+    export ANDROID_HOME="$scratch/android-signing" KOBUILD_ANDROID_BUILD_TOOLS=fixture
+    export KOBALT_ANDROID_KEYSTORE="$scratch/fixture-keystore" KOBALT_ANDROID_KEY_ALIAS=fixture
+    export KOBALT_ANDROID_KEYSTORE_PASSWORD=fixture KOBALT_ANDROID_KEY_PASSWORD=fixture
+    export KOBALT_ANDROID_CERT_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+    export sign_log="$scratch/sign.log"
+    tools="$ANDROID_HOME/build-tools/fixture"
+    mkdir -p "$tools"
+    cat > "$tools/zipalign" <<'SH'
+#!/bin/bash
+if [[ $1 == -f ]]; then cp "$5" "$6"; fi
+SH
+    cat > "$tools/apksigner" <<'SH'
+#!/bin/bash
+set -eu
+if [[ $1 == sign ]]; then
+    touch "$sign_log"
+    while [[ $1 != --out ]]; do shift; done
+    cp "${fixture_output:-$3}" "$2"
+else
+    echo "Signer #1 certificate SHA-256 digest: $KOBALT_ANDROID_CERT_SHA256"
+fi
+SH
+    chmod +x "$tools/zipalign" "$tools/apksigner"
+    output="$scratch/Kobalt-android-universal.apk"
+    for bad in notices missing-armv7; do
+        if bash cmake/android/sign-apk.sh "$scratch/$bad.apk" "$output" > "$scratch/error" 2>&1; then
+            echo 'Signed an incomplete runtime' >&2; exit 1
+        fi
+        grep -F 'APK runtime changed' "$scratch/error" > /dev/null
+        [[ ! -e $sign_log && ! -e $output ]]
+    done
+    if fixture_output="$scratch/missing-armv7.apk" bash cmake/android/sign-apk.sh \
+        "$scratch/universal.apk" "$output" > "$scratch/error" 2>&1; then
+        echo 'Exported an incomplete signed runtime' >&2; exit 1
+    fi
+    grep -F 'APK runtime changed' "$scratch/error" > /dev/null
+    [[ -e $sign_log && ! -e $output && ! -e $output.signing.txt ]]
+    bash cmake/android/sign-apk.sh "$scratch/universal.apk" "$output"
+    cmp "$scratch/universal.apk" "$output"
+    [[ -s $output.signing.txt ]]
+)
 # Verify that the staged runtime manifest receives the tag version.
 mkdir "$scratch/assets-project"
 cat > "$scratch/assets-project/CMakeLists.txt" <<'CMAKE'
@@ -522,28 +844,44 @@ mkdir -p "$lanes/tools/ci" "$lanes/cmake/kobo"
 cp tools/ci/validate.sh "$lanes/tools/ci/"
 cp cmake/load-lock.cmake "$lanes/cmake/"
 export KOBALT_LOAD_DIRECTORY="$scratch/load"
-unset JOBS KOBALT_DOCKER_CPUS
+unset JOBS KOBALT_DOCKER_CPUS KOBALT_VALIDATE_PARALLEL KOBALT_LOAD_LOCK_HELD LANE_WAIT
 # No container engine: the CPU share follows the core count only.
 export CONTAINER_ENGINE=false
-lane_fixture='name=$1; printf "%s %s %s %s\n" "$name" "$(date +%s)" "${JOBS:-}" "${KOBALT_DOCKER_CPUS:-}" >> "$LANE_LOG"; sleep 3; printf "%s end %s\n" "$name" "$(date +%s)" >> "$LANE_LOG"; [[ "${FAIL_LANE:-}" != "$name" ]]'
-printf '#!/bin/bash\n%s\n' "$lane_fixture" > "$lanes/lane.sh"
+cat > "$lanes/lane.sh" <<'SH'
+#!/bin/bash
+set -eu
+printf '%s start %s %s\n' "$1" "${JOBS:-}" "${KOBALT_DOCKER_CPUS:-}" >> "$LANE_LOG"
+case "${LANE_WAIT:-}:$1" in
+    overlap:linux|overlap:kobo-qt5)
+        # Both lanes must start before either can finish.
+        until grep -q '^linux start ' "$LANE_LOG" && grep -q '^kobo-qt5 start ' "$LANE_LOG"; do
+            (( SECONDS < 10 )) || { echo 'Lanes did not overlap' >&2; exit 1; }
+            sleep 0.05
+        done ;;
+    stop:*) sleep 10 ;;  # The test sends TERM as soon as both lanes start.
+    evaluation:kobo-qt5)
+        until [[ -e "$LANE_LOG.locked" ]]; do
+            (( SECONDS < 10 )) || { echo 'Evaluation did not start' >&2; exit 1; }
+            sleep 0.05
+        done ;;
+esac
+echo "$1 end" >> "$LANE_LOG"
+[[ "${FAIL_LANE:-}" != "$1" ]]
+SH
 printf '#!/bin/bash\nbash "%s" linux\n' "$lanes/lane.sh" > "$lanes/tools/ci/native-tests.sh"
 printf '#!/bin/bash\nbash "%s" kobo-$1\n' "$lanes/lane.sh" > "$lanes/cmake/kobo/build.sh"
 for cpus in 16 4; do
     export LANE_LOG="$scratch/lanes-$cpus.log"
     : > "$LANE_LOG"
-    KOBALT_VALIDATE_CPUS=$cpus bash "$lanes/tools/ci/validate.sh" linux kobo > "$scratch/validate.log" 2>&1 || { cat "$scratch/validate.log"; exit 1; }
-    # linux starts before kobo-qt5 ends only when the lanes run at the same time.
-    linux_start=$(awk '$1 == "linux" && $2 != "end" { print $2 }' "$LANE_LOG")
-    qt5_end=$(awk '$1 == "kobo-qt5" && $2 == "end" { print $3 }' "$LANE_LOG")
-    kobo_start=$(awk '$1 == "kobo-qt5" && $2 != "end" { print $2 }' "$LANE_LOG")
-    linux_end=$(awk '$1 == "linux" && $2 == "end" { print $3 }' "$LANE_LOG")
+    mode=serial
+    if [[ $cpus == 16 ]]; then mode=overlap; fi
+    LANE_WAIT=$mode KOBALT_VALIDATE_CPUS=$cpus bash "$lanes/tools/ci/validate.sh" linux kobo > "$scratch/validate.log" 2>&1 || { cat "$scratch/validate.log"; exit 1; }
     if [[ $cpus == 16 ]]; then
-        [[ $linux_start -lt $qt5_end && $kobo_start -lt $linux_end ]] || { echo 'Lanes did not overlap on 16 cores' >&2; cat "$LANE_LOG"; exit 1; }
-        grep -q '^linux [0-9]* 4 $' "$LANE_LOG" && grep -q '^kobo-qt5 [0-9]* 4 4$' "$LANE_LOG" \
+        grep -q '^linux start 4 $' "$LANE_LOG" && grep -q '^kobo-qt5 start 4 4$' "$LANE_LOG" \
             || { echo 'Lanes did not get a quarter of the cores' >&2; cat "$LANE_LOG"; exit 1; }
     else
-        [[ $linux_end -le $kobo_start ]] || { echo 'Lanes overlapped on 4 cores' >&2; cat "$LANE_LOG"; exit 1; }
+        [[ $(cut -d' ' -f1,2 "$LANE_LOG") == $'linux start\nlinux end\nkobo-qt5 start\nkobo-qt5 end\nkobo-qt6 start\nkobo-qt6 end' ]] \
+            || { echo 'Lanes ran out of order on 4 cores' >&2; cat "$LANE_LOG"; exit 1; }
     fi
 done
 : > "$LANE_LOG"
@@ -551,17 +889,30 @@ if FAIL_LANE=kobo-qt6 KOBALT_VALIDATE_CPUS=16 bash "$lanes/tools/ci/validate.sh"
     echo 'A failing lane passed the validation' >&2; exit 1
 fi
 if bash "$lanes/tools/ci/validate.sh" android > /dev/null 2>&1; then echo 'Accepted an unknown lane' >&2; exit 1; fi
+wait_for_lane() {
+    local attempt
+    for attempt in {1..200}; do
+        if grep -q "^$1 start " "$LANE_LOG"; then return 0; fi
+        kill -0 "$run" 2>/dev/null || break
+        sleep 0.05
+    done
+    kill -TERM "$run" 2>/dev/null || true
+    wait "$run" || true
+    cat "$scratch/validate.log" >&2
+    echo "$1 did not start" >&2
+    exit 1
+}
 # Stopping the run stops every lane.
 : > "$LANE_LOG"
-KOBALT_VALIDATE_CPUS=16 bash "$lanes/tools/ci/validate.sh" linux kobo > "$scratch/validate.log" 2>&1 &
+LANE_WAIT=stop KOBALT_VALIDATE_CPUS=16 bash "$lanes/tools/ci/validate.sh" linux kobo > "$scratch/validate.log" 2>&1 &
 run=$!
-for _ in $(seq 50); do [[ $(grep -c . "$LANE_LOG") -ge 2 ]] && break; sleep 0.2; done
-[[ $(grep -c . "$LANE_LOG") -ge 2 ]] || { echo 'The lanes did not start' >&2; exit 1; }
+wait_for_lane linux
+wait_for_lane kobo-qt5
 kill -TERM "$run"
 wait "$run" && { echo 'A stopped run passed' >&2; exit 1; }
-sleep 1
+for _ in $(seq 50); do pgrep -f "$lanes/lane.sh" > /dev/null || break; sleep 0.05; done
 if pgrep -f "$lanes/lane.sh" > /dev/null; then echo 'A lane kept running after the run stopped' >&2; exit 1; fi
-grep -q ' end ' "$LANE_LOG" && { echo 'A lane finished after the run stopped' >&2; exit 1; }
+grep -q ' end$' "$LANE_LOG" && { echo 'A lane finished after the run stopped' >&2; exit 1; }
 # An evaluation that starts during the run waits for it. A Kobo build in the
 # run must not register again: it would wait for the evaluation, which waits
 # for the run.
@@ -570,12 +921,13 @@ cat > "$scratch/evaluation.cmake" <<'CMAKE'
 set(KOBALT_LOAD_DIRECTORY "$ENV{KOBALT_LOAD_DIRECTORY}")
 include("$ENV{KOBALT_LANES}/cmake/load-lock.cmake")
 kobalt_lock_evaluation("$ENV{KOBALT_LANES}")
+file(TOUCH "$ENV{LANE_LOG}.locked")
 kobalt_wait_for_builds("$ENV{KOBALT_LANES}")
 CMAKE
 : > "$LANE_LOG"
-KOBALT_VALIDATE_CPUS=4 bash "$lanes/tools/ci/validate.sh" kobo > "$scratch/validate.log" 2>&1 &
+LANE_WAIT=evaluation KOBALT_VALIDATE_CPUS=4 bash "$lanes/tools/ci/validate.sh" kobo > "$scratch/validate.log" 2>&1 &
 run=$!
-sleep 1
+wait_for_lane kobo-qt5
 KOBALT_LANES=$lanes cmake -P "$scratch/evaluation.cmake" > /dev/null 2>&1 &
 evaluation=$!
 for _ in $(seq 30); do kill -0 "$run" 2> /dev/null || kill -0 "$evaluation" 2> /dev/null || break; sleep 1; done
@@ -584,4 +936,5 @@ if kill -0 "$run" 2> /dev/null || kill -0 "$evaluation" 2> /dev/null; then
     echo 'The validation run and an evaluation waited for each other' >&2; exit 1
 fi
 wait "$run" || { cat "$scratch/validate.log"; exit 1; }
+wait "$evaluation"
 echo 'PASS: validation lanes'

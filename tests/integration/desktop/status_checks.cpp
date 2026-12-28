@@ -1,3 +1,7 @@
+#include "app/reader/settings/dialogs/field_chooser.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/sliders/setting_slider.h"
+#include "ui/controls/page_scrubber.h"
 #include "fixture.h"
 
 namespace desktop_tests {
@@ -275,6 +279,13 @@ void checkHeaderFooterSizes(int preset, bool dark)
     auto *progress = fixture.widget("headerFooterProgressBar_bottom");
     QVERIFY(fixture.reveal(progress));
     QVERIFY(view->rect().contains(QRect(progress->mapTo(view, QPoint()), progress->size())));
+    // A six-inch screen in landscape shows this row first on its second page,
+    // with the first page's space above it.
+    if (preset == 4) {
+        QVERIFY(fixture.widget("headerFooterPrevious")->isEnabled());
+        auto *heading = fixture.widget("headerFooterTitle")->parentWidget();
+        QVERIFY(progress->mapTo(view, QPoint()).y() - heading->height() >= ui::px(48));
+    }
     QCOMPARE(header->mapTo(view, QPoint()).x(), footer->mapTo(view, QPoint()).x());
     QCOMPARE(header->width(), footer->width());
     auto *divider = fixture.widget("headerFooterSizeDivider");
@@ -417,6 +428,29 @@ void checkHeaderFooterSizes(int preset, bool dark)
     QCOMPARE(fixture.state().value("header_footer_preset").toString(), QString("default"));
     QTRY_VERIFY(!fixture.window.readerWindow()->pendingStorageSave());
     QCOMPARE(storage::readJson(fixture.paths.preferences()).value(customKey), savedCustom);
+    // Editing a preset asks before overwriting an existing custom layout.
+    QTRY_VERIFY(view->isEnabled());
+    QVERIFY(fixture.press("headerFooterProgressBar_top"));
+    QTRY_VERIFY(fixture.visible("keepCustomLayout"));
+    QVERIFY(fixture.press("keepCustomLayout"));
+    QTRY_VERIFY(!fixture.visible("replaceCustom"));
+    QVERIFY(!page->progressAtTop());
+    QCOMPARE(fixture.state().value("header_footer_preset").toString(), QString("default"));
+    QTRY_VERIFY(!fixture.window.readerWindow()->pendingStorageSave());
+    QCOMPARE(storage::readJson(fixture.paths.preferences()).value(customKey), savedCustom);
+    QTRY_VERIFY(view->isEnabled());
+    QVERIFY(fixture.press("headerFooterProgressBar_top"));
+    QTRY_VERIFY(fixture.visible("replaceCustomLayout"));
+    QVERIFY(fixture.press("replaceCustomLayout"));
+    QTRY_VERIFY(!fixture.visible("replaceCustom") && page->progressAtTop());
+    QTRY_COMPARE(fixture.state().value("header_footer_preset").toString(), QString("custom"));
+    QTRY_VERIFY(!fixture.window.readerWindow()->pendingStorageSave());
+    QCOMPARE(storage::readJson(fixture.paths.preferences())
+                     .value(customKey)
+                     .toObject()
+                     .value("progress_bar_position")
+                     .toString(),
+             QString("top"));
     QTRY_VERIFY(view->isEnabled());
     QVERIFY(selectSize(header, true));
     QTRY_COMPARE(header->value(), maximumSize);
@@ -439,6 +473,8 @@ void checkHeaderFooterSizes(int preset, bool dark)
                 && !fixture.state().value("preview_busy").toBool());
     page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
     QVERIFY(!page->chrome.headerEnabled && page->chrome.footerEnabled);
+    QCOMPARE(fixture.state().value("header_footer_preset").toString(), QString("custom"));
+    QVERIFY(page->progressAtTop());
     QCOMPARE(page->chrome.headerSize, maximumSize);
     QCOMPARE(page->chrome.footerSize, maximumSize);
     QVERIFY(fixture.press("readingPage"));
@@ -471,13 +507,20 @@ void checkMenuBookProgress(int preset, bool dark)
     QTRY_VERIFY(fixture.visible("menuView_minimal"));
     QVERIFY(fixture.widget("menuView_minimal")->property("checked").toBool());
     QVERIFY(capture(fixture, screenshotVariant(preset, dark) + "-settings-menu-style"));
+    const auto savedMenuView = [&fixture] {
+        return storage::readJson(fixture.paths.preferences()).value("default_menu_view");
+    };
+    const auto menuCaption = [&fixture] {
+        auto *row = dynamic_cast<ui::CaptionButton *>(fixture.widget("settingsDefaultMenuView"));
+        return row ? row->caption() : QString();
+    };
     QVERIFY(fixture.press("menuView_none"));
     QTRY_VERIFY(!fixture.visible("menuViewPopup"));
-    QTRY_COMPARE(
-            storage::readJson(fixture.paths.preferences()).value("default_menu_view").toString(),
-            QString("none"));
+    QCOMPARE(menuCaption(), strings::get("settings.menu_view_standard").toUpper());
+    QVERIFY(savedMenuView().isUndefined());
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel") && !toolbar->isVisible());
+    QCOMPARE(savedMenuView(), QJsonValue("none"));
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(strip->isVisible());
     QCOMPARE(tabs->geometry().topLeft(), strip->geometry().bottomLeft() + QPoint(0, 1));
@@ -612,11 +655,11 @@ void checkMenuBookProgress(int preset, bool dark)
     QTRY_VERIFY(fixture.widget("menuView_minimal"));
     QVERIFY(fixture.press("menuView_minimal"));
     QTRY_VERIFY(!fixture.visible("menuViewPopup"));
-    QTRY_COMPARE(
-            storage::readJson(fixture.paths.preferences()).value("default_menu_view").toString(),
-            QString("minimal"));
+    QCOMPARE(menuCaption(), strings::get("settings.menu_view_minimal").toUpper());
+    QCOMPARE(savedMenuView(), QJsonValue("none"));
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel") && !toolbar->isVisible());
+    QCOMPARE(savedMenuView(), QJsonValue("minimal"));
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(toolbar->isVisible() && tabs->isVisible() && !strip->isVisible());
     QVERIFY(capture(fixture, screenshotVariant(preset, dark) + "-menu-minimal"));

@@ -1,4 +1,5 @@
 #pragma once
+#include <QFile>
 #include <QJsonObject>
 #include <QMap>
 #include <QStringList>
@@ -13,12 +14,26 @@
 #include <memory>
 #include <vector>
 
+class QImage;
+
 namespace kobalt {
 // Streams keep names and offsets, never pointers into cache storage. Evicting a
 // resource therefore releases its bytes even while the engine retains a stream.
 class ResourceCache
 {
 public:
+    enum class Format { Epub, Markdown };
+
+    Format format() const { return format_; }
+
+    void setProviderCachePolicy(const QByteArray &key, bool disk)
+    {
+        providerCacheKey_ = key;
+        diskCacheAllowed_ = disk;
+    }
+
+    bool diskCacheAllowed() const { return diskCacheAllowed_; }
+
     enum class Failure { None, Transfer, Limit, Cancelled, Changed };
     static constexpr qint64 blockBytes = 64 * 1024;
     static constexpr qint64 budgetBytes = 32 * 1024 * 1024;
@@ -37,8 +52,26 @@ public:
         quint32 crc = 0;
     };
 
-    using CheckedLoader =
-            std::function<bool(const QString &, const Sink &, QString *, MemberCrc *)>;
+    using Current = std::function<bool()>;
+    static constexpr int initialTimeoutMs = 5000;
+
+    // One sequential pass over a publication on the engine worker. Only
+    // local ZIP access opens the file. The caller owns its lifetime, even
+    // when a scan is cancelled or the document outlives the scan.
+    struct ReadBatch
+    {
+        QFile archive;
+    };
+
+    struct Transfer
+    {
+        Current current;
+        int timeoutMs = initialTimeoutMs;
+        ReadBatch *batch = nullptr;
+    };
+
+    using CheckedLoader = std::function<bool(const QString &, const Sink &, QString *, MemberCrc *,
+                                             const Transfer &)>;
     using ImageProbe = std::function<QSize(const QString &)>;
     using Statistics = std::function<QJsonObject()>;
 
@@ -48,8 +81,10 @@ public:
         std::function<bool()> cancelled;
         Statistics statistics;
         ImageProbe imageProbe;
+        Format format = Format::Epub;
     };
 
+    ~ResourceCache();
     ResourceCache(QStringList names, Access access);
 
     // Replaces the loader of the access by one that can vouch for its bytes.
@@ -66,7 +101,23 @@ public:
                   Statistics transferStatistics = {}, ImageProbe imageProbe = {});
     QSize deferredImageSize(const QString &name);
     bool imageReady(const QString &name);
-    bool loadNextImage();
+
+    // The failed resource of the last placeholder, or -1 while loading.
+    int failedImageIndex() const { return failedImageIndex_; }
+
+    void imageDecoded(const QString &name) { retryTimeouts_.remove(name); }
+
+    void imageDecodeFailed(const QString &name);
+    bool retryImage(int index);
+    // Only the deferred draw path can accept pixels in place of a byte stream.
+    using ImageLoader = std::function<bool(const QString &, const Sink &, QString *, QImage &,
+                                           const Transfer &)>;
+
+    void setImageLoader(ImageLoader loader) { imageLoader_ = std::move(loader); }
+
+    bool loadNextImage(const Current &current = {}, const std::function<void()> &redraw = {});
+    bool drawPreview(const std::function<void()> &draw);
+    QImage nativeRaster(const QString &name);
     bool loadImage(const QString &name);
     // Keep dimensions and integrity checks, but no encoded resource bytes.
     // Also drops the decoded images.
@@ -155,11 +206,13 @@ public:
 
     const QStringList &names() const { return names_; }
 
-    QByteArray readBounded(const QString &name, qint64 limit);
-    QByteArray readOptional(const QString &name, qint64 limit);
+    QByteArray readBounded(const QString &name, qint64 limit, ReadBatch *batch = nullptr);
+    QByteArray readOptional(const QString &name, qint64 limit, ReadBatch *batch = nullptr);
     // After advisory inspection, let the engine retry with its normal resource
     // budget. Transfer, cancellation and changed-byte failures remain fatal.
     bool resumeAfterInspection();
+    // A chapter that could not be read must not keep the others closed.
+    void retryAfterFailure();
     qint64 size(const QString &name);
     qint64 read(const QString &name, qint64 offset, void *buffer, qint64 count);
 
@@ -178,12 +231,22 @@ private:
         std::vector<std::unique_ptr<char[]>> blocks;
     };
 
+    Format format_;
+    QByteArray providerCacheKey_;
+    bool diskCacheAllowed_ = true;
     QStringList names_;
     bool searchNamesByBisection_;
     Loader loader_;
     CheckedLoader checkedLoader_;
     Statistics transferStatistics_;
     ImageProbe imageProbe_;
+    ImageLoader imageLoader_;
+    // Only the idle loader and the full-size viewer may fetch pixels during a draw.
+    std::function<bool(const QString &)> loadOnDraw_;
+    // One source bitmap pending a draw. The scaled pixels use the usual cache.
+    std::unique_ptr<QImage> raster_;
+    QString rasterName_;
+    QSet<QString> nativeImages_;
     QMap<QString, QSize> imageSizes_;
     QSet<QString> readyImages_;
     QStringList pendingImages_;
@@ -194,7 +257,10 @@ private:
     std::list<QString> recent_;
     QString error_;
     Failure failure_ = Failure::None;
-    QSet<QString> failedImages_;
+
+    QMap<QString, QString> failedImages_;
+    QMap<QString, int> retryTimeouts_;
+    int failedImageIndex_ = -1;
 
     struct Decoded
     {
@@ -222,11 +288,11 @@ private:
     void trimDecoded(qint64 room, const QString &incoming = {});
     void storeDecoded(const QString &name, QSize size, DecodedPixels pixels,
                       const QString &chapter = {}, bool growth = true);
-    QString imageError_;
     qint64 loadNs_ = 0;
     qint64 allocated_ = 0, peak_ = 0, transferred_ = 0, loads_ = 0, evictions_ = 0;
-    bool fetchImage(const QString &name);
-    Entry *ensure(const QString &name, qint64 limit = budgetBytes);
+    bool fetchImage(const QString &name, const Current &current = {});
+    Entry *ensure(const QString &name, qint64 limit = budgetBytes, QImage *raster = nullptr,
+                  const Transfer *request = nullptr);
     void evict();
 };
 } // namespace kobalt

@@ -1,18 +1,24 @@
 #include "platform/posix/diagnostics.h"
+#ifdef KOBALT_DEVICE_EVAL
+#  include "dictionaries/stardict.h"
+#  include "tools/scenario/device.h"
+#  include "tools/scenario/sync_server.h"
+#endif
 #include "annotation_export.h"
-#include "app/reader/views/annotation_exporter.h"
-#include "hosts/standalone/reader.h"
-#include "hosts/standalone/library_progress.h"
-#include "hosts/standalone/start_screen.h"
+#include "app/reader/annotations/annotation_exporter.h"
+#include "hosts/shared/reader_lifecycle_controller.h"
+#include "hosts/shared/library_progress.h"
+#include "hosts/shared/start_screen.h"
 #include "ui/style/scale.h"
 #include "services.h"
 #include "runtime.h"
-#include "hosts/standalone/canvas.h"
-#include "hosts/standalone/window_geometry.h"
+#include "hosts/shared/canvas.h"
+#include "hosts/shared/window_geometry.h"
 #include "refresh.h"
 #include "canvas_refresh.h"
 #include "assets.h"
 #include "library_source.h"
+#include "library_files.h"
 #include "library_open.h"
 #include "app/library/library_view.h"
 #include "library/library_store.h"
@@ -23,8 +29,6 @@
 #include "support/strings.h"
 #include "support/reading_density.h"
 #include <QApplication>
-#include <QCryptographicHash>
-#include <QFile>
 #include <QCloseEvent>
 #include <QDebug>
 #include <QDir>
@@ -32,11 +36,11 @@
 #include <QFileInfo>
 #include <QPushButton>
 #include <QSettings>
-#include "app/library/library_view.h"
 #include <QJniObject>
 #include <QScopedValueRollback>
 #include <QStackedLayout>
 #include <QStandardPaths>
+#include <QStyleHints>
 #include <QTimer>
 #include <utility>
 
@@ -48,16 +52,42 @@ namespace {
 // the reader has.
 constexpr qint64 openingGeometryLimitMs = 1500;
 
+QString profileDirectory()
+{
+    const auto home = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+#ifdef KOBALT_DEVICE_EVAL
+    return home + "/eval/profile";
+#else
+    return home;
+#endif
+}
+
+ReaderHostServices readerServices()
+{
+    auto services = android::readerHostServices();
+#ifdef KOBALT_DEVICE_EVAL
+    services.integrations.dictionary = [] {
+        return std::make_unique<FolderDictionaries>(profileDirectory() + "/dictionaries");
+    };
+    services.integrations.deferKosync = {};
+    scenario::useSyncServer(services);
+#endif
+    return services;
+}
+
 class Window : public QWidget
 {
 public:
     Window(EngineFontInputs fonts, QString placeholder)
         : controller(
-                  storage::Paths{ QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                                  + "/config" },
-                  std::move(fonts), std::move(placeholder),
+                  storage::Paths{ profileDirectory() + "/config" }, std::move(fonts),
+                  std::move(placeholder),
                   [this] {
-                      auto services = android::readerHostServices();
+                      auto services = readerServices();
+                      services.lifecycle.exitCancelled = [this] {
+                          discardReplacement();
+                          syncPageButtons();
+                      };
                       services.integrations.annotationExporter = [this](QWidget *reader) {
                           return reader::pickerAnnotationExporter(reader, this,
                                                                   android::writeAnnotationExport);
@@ -73,14 +103,15 @@ public:
                       return services;
                   },
                   [](Qt::ScreenOrientation) { /* Android owns display rotation. */ }),
-          store(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/config",
-                std::make_shared<android::LibrarySource>())
+          store(profileDirectory() + "/config", std::make_shared<android::LibrarySource>())
     {
+#ifndef KOBALT_DEVICE_EVAL
         // The app's cache folder holds parsed books, so the system can reclaim
         // the space and backups leave it out.
         controller.setDocumentCacheDirectory(
                 QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
                 + "/blaze-documents");
+#endif
         controller.setOpeningResources(android::configureOpeningResources);
         setWindowTitle("Cobalt Reader");
         // Match the activity's edge-to-edge layout. A normal Qt window can
@@ -97,53 +128,49 @@ public:
         layout->setContentsMargins(0, 0, 0, 0);
         const auto services = android::readerHostServices();
         colorSchemes = services.display.colorSchemes;
-        start = new standalone::StartScreen(services.display.presentation, store,
-                                            services.display.textScale, nullptr, {},
-                                            QGraphicsItem::NoCache);
+        start = new shell::StartScreen(services.display.presentation, store,
+                                       services.display.textScale, nullptr, {},
+                                       QGraphicsItem::NoCache);
         start->setUpdates(services.integrations.checkForUpdate);
         start->setLibrarySystemBarBorders(true);
         // A book picked while the library is shown joins it; see openBook.
-        connect(start, &standalone::StartScreen::libraryOpenRequested, this,
+        connect(start, &shell::StartScreen::libraryOpenRequested, this,
                 [] { android::activity("chooseBook"); });
-        connect(start, &standalone::StartScreen::addFolderRequested, this,
+        connect(start, &shell::StartScreen::addFolderRequested, this,
                 [] { android::activity("chooseFolder"); });
-        connect(start, &standalone::StartScreen::exitRequested, this, &QWidget::close);
-        connect(start, &standalone::StartScreen::bookRequested, this,
+        start->bindOpening(controller, [this] { close(); });
+        connect(start, &shell::StartScreen::bookRequested, this,
                 [this](const QString &key) { openLibraryBook(key); });
-        connect(start, &standalone::StartScreen::passageRequested, this,
-                [this](const QString &key, const QString &position) {
-                    openLibraryBook(key, position);
-                });
-        connect(start, &standalone::StartScreen::markUnreadRequested, this,
-                [this](const QString &key) {
-                    const auto book = store.index().books.value(key);
-                    const auto path = book.folder.isEmpty() ? key : cachePath(key);
-                    if (controller.resetBook(path))
-                        store.setMark(key, library::Book::Mark::Unread);
-                    else
-                        start->showLibraryError(
-                                tr("The book's reading settings and position could not be reset."));
-                });
-        connect(start, &standalone::StartScreen::removeFolderRequested, this,
+        connect(start, &shell::StartScreen::passageRequested, this, &Window::openLibraryBook);
+        connect(start, &shell::StartScreen::markUnreadRequested, this, [this](const QString &key) {
+            const auto book = store.index().books.value(key);
+            const auto path =
+                    book.folder.isEmpty() ? key : android::libraryCachePath(appData(), book);
+            if (controller.resetBook(path))
+                store.setMark(key, library::Book::Mark::Unread);
+            else
+                start->showLibraryError(
+                        tr("The book's reading settings and position could not be reset."));
+        });
+        connect(start, &shell::StartScreen::removeFolderRequested, this,
                 [this](const QString &key) {
                     store.removeFolder(key);
                     android::releaseFolder(key);
                 });
-        connect(start, &standalone::StartScreen::removeBookRequested, this,
-                [this](const QString &key) {
-                    const auto book = store.index().books.value(key);
-                    // A book opened on its own is Kobalt's copy; delete it with the entry.
-                    if (book.folder.isEmpty()
-                        && QFileInfo(QFileInfo(key).absolutePath()).canonicalFilePath()
-                                == importedBooks())
-                        QFile::remove(key);
-                    store.removeBook(key);
-                });
+        connect(start, &shell::StartScreen::removeBookRequested, this, [this](const QString &key) {
+            if (!android::removeLibraryBook(store, key, appData()))
+                start->library()->showNotice(strings::get("library.remove_book"),
+                                             strings::get("library.remove_copy_failed"));
+        });
+        connect(start, &shell::StartScreen::libraryThemeApplied, this, [this](bool dark) {
+            setPalette(start->palette());
+            android::setLibraryDark(dark);
+        });
         start->setSingleBooksAreCopies(true);
         start->setResourceFolders(android::resourceFolderLabels, android::chooseResourceFolder);
         applyLibraryTheme();
         layout->addWidget(start);
-        canvas = new standalone::WidgetCanvas(this, QGraphicsItem::NoCache);
+        canvas = new shell::WidgetCanvas(this, QGraphicsItem::NoCache);
         layout->addWidget(canvas);
         auto *readerRefresh =
                 new android::CanvasRefresh(canvas, android::refreshAvailable, submitRefresh);
@@ -153,11 +180,11 @@ public:
         libraryHandoff.setInterval(16);
         connect(&libraryHandoff, &QTimer::timeout, this, [this] {
             const bool geometryReady = android::libraryGeometryReady()
-                    && standalone::contentFitsSurface(*this, android::libraryContentSize());
+                    && shell::contentFitsSurface(*this, android::libraryContentSize());
             const auto size = contentsRect().size();
-            const auto step = standalone::libraryHandoffStep(geometryReady, libraryWait.elapsed(),
-                                                             size, libraryPreparedSize);
-            if (step == standalone::LibraryHandoffStep::Wait)
+            const auto step = shell::libraryHandoffStep(geometryReady, libraryWait.elapsed(), size,
+                                                        libraryPreparedSize);
+            if (step == shell::LibraryHandoffStep::Wait)
                 return;
             if (libraryPreparedSize != size) {
                 start->setGeometry(contentsRect());
@@ -166,7 +193,7 @@ public:
             }
             // Allow a pass for queued layout and proxy updates when the insets
             // are ready. At the deadline, reveal using the current geometry.
-            if (step == standalone::LibraryHandoffStep::Prepare)
+            if (step == shell::LibraryHandoffStep::Prepare)
                 return;
             if (!geometryReady)
                 qWarning()
@@ -178,9 +205,16 @@ public:
             libraryHandoff.stop();
             syncPageButtons();
         });
-        connect(&controller, &standalone::ReaderController::retiring, this, [this] {
+        connect(start, &shell::StartScreen::openingPresented, this, [this] {
+            if (surfaceHandoff.active() && !libraryHandoff.isActive()) {
+                layout->setCurrentWidget(start);
+                surfaceHandoff.present(true);
+            }
+        });
+        connect(&controller, &ReaderLifecycleController::retiring, this, [this] {
+            android::activity("readerRetired");
             if (layout->currentWidget() == canvas) {
-                surfaceHandoff.hold([](standalone::WidgetCanvas *surface) {
+                surfaceHandoff.hold([](shell::WidgetCanvas *surface) {
                     new android::CanvasRefresh(surface, android::refreshAvailable, submitRefresh,
                                                false);
                 });
@@ -209,20 +243,31 @@ public:
             reader->graphicsProxyWidget()->update();
             layout->setCurrentWidget(canvas);
             layout->setStackingMode(QStackedLayout::StackOne);
+            surfaceHandoff.present(true);
             canvas->viewport()->repaint();
             start->releaseOpening();
             openingHandoff.stop();
+            android::activity("readerPresented");
             syncPageButtons();
-            reader->checkpoint();
             qInfo() << "Kobalt frame ready";
         });
         qApp->installEventFilter(this);
         android::setCallbacks(
                 this,
-                [this](const QString &path, qint64 request) {
+                [this](const QString &path, qint64 request, android::FinishImport finish) {
                     if (!request) {
+                        if (path.isEmpty()) {
+                            cancelSupersededCopy();
+                            return;
+                        }
                         libraryOpen.cancel();
-                        openBook(path);
+                        const auto open = [this, path, finish = std::move(finish)](bool ok) {
+                            if (ok)
+                                openBook(path, {}, shell::StartScreen::Origin::Direct, finish);
+                            else if (finish)
+                                finish(false);
+                        };
+                        start->finishSettingsForOpen(open);
                         return;
                     }
                     const auto selection = libraryOpen.complete(request);
@@ -262,6 +307,9 @@ public:
                 [] { android::setPageButtonsAvailable(false); });
         connect(qApp, &QGuiApplication::applicationStateChanged, this,
                 [this, textScale = services.display.textScale](Qt::ApplicationState state) {
+                    if ((state == Qt::ApplicationHidden || state == Qt::ApplicationSuspended)
+                        && start->libraryShown())
+                        start->library()->prepareForSleep();
                     // The system font size can change in Settings while Kobalt is in the background.
                     if (state == Qt::ApplicationActive && layout->currentWidget() == start
                         && start->libraryShown())
@@ -272,33 +320,30 @@ public:
                         && ui::largeTextScale(textScale()) != ui::platformTextScale())
                         controller.reload(pixels());
                     syncPageButtons();
-                    if (state != Qt::ApplicationActive && controller.window())
+                    if (state != Qt::ApplicationActive && controller.reading())
                         controller.window()->checkpoint();
                 });
-        connect(&controller, &standalone::ReaderController::openingProgress, start,
-                &standalone::StartScreen::setProgress);
-        connect(&controller, &standalone::ReaderController::reopeningBook, start,
-                &standalone::StartScreen::setReopening);
-        connect(&controller, &standalone::ReaderController::openingCover, start,
-                &standalone::StartScreen::setCover);
-        connect(&controller, &standalone::ReaderController::opened, this, [this, readerRefresh] {
+        connect(&controller, &ReaderLifecycleController::opened, this, [this, readerRefresh] {
+            shell::recordLibraryProgress(controller, store, openedKey, openedPath);
+            openedPath = controller.path();
+            openedKey = controller.sourceKey();
             if (!openedKey.isEmpty())
                 store.setOpened(openedKey);
+            controller.enableRecentBooks(store);
             auto *reader = controller.window();
             readerRefresh->setReaderPage(reader->refreshPage());
             canvas->setContent(reader);
             setPalette(reader->palette());
             sizeCanvas();
             reader->show();
-            surfaceHandoff.present(true);
             setUpdatesEnabled(true);
             openingWait.invalidate();
             openingHandoff.start();
             QSettings settings;
-            settings.remove("lastBook");
-            settings.sync();
+            if (settings.contains("lastBook"))
+                settings.remove("lastBook");
         });
-        connect(&controller, &standalone::ReaderController::failed, this,
+        connect(&controller, &ReaderLifecycleController::failed, this,
                 [this](const QString &error) {
                     failedOpening = true;
                     android::setPageButtonsAvailable(false);
@@ -308,10 +353,11 @@ public:
                     setReadingMode(false);
                     start->showLibraryError(error);
                     layout->setCurrentWidget(start);
+                    surfaceHandoff.present(true);
                     syncPageButtons();
                     qWarning() << "Kobalt reader error:" << error;
                 });
-        connect(&controller, &standalone::ReaderController::closed, this, [this] {
+        connect(&controller, &ReaderLifecycleController::closed, this, [this] {
             android::setPageButtonsAvailable(false);
             if (closing) {
                 android::activity("exitReader");
@@ -320,15 +366,27 @@ public:
             }
             openingHandoff.stop();
             layout->setStackingMode(QStackedLayout::StackOne);
-            standalone::recordLibraryProgress(controller, store, openedKey, openedPath);
+            shell::recordLibraryProgress(controller, store, openedKey, openedPath);
             applyLibraryTheme();
-            controller.prepareReaderControls(pixels());
-            setReadingMode(false);
-            if (!failedOpening)
-                start->showLibrary();
-            libraryPreparedSize = {};
-            libraryWait.start();
-            libraryHandoff.start();
+            // A recent-book switch can keep the reader's insets and captured
+            // frame. Restore the Library only on exit, cancellation or failure.
+            const auto recent = controller.takeRecentBook(store);
+            if (!replacementPath.isEmpty()) {
+                auto finish = std::exchange(replacementImport, {});
+                if (finish && !finish(true)) {
+                    replacementPath.clear();
+                    returnToLibrary();
+                    return;
+                }
+                openBook(std::exchange(replacementPath, {}), {},
+                         shell::StartScreen::Origin::HeldFrame);
+                return;
+            }
+            if (!recent.isEmpty() && store.index().books.contains(recent)) {
+                openLibraryBook(recent);
+                return;
+            }
+            returnToLibrary();
         });
         QTimer::singleShot(0, this, [this] {
             if (!android::launchingBook())
@@ -340,8 +398,26 @@ public:
         });
     }
 
+#ifdef KOBALT_DEVICE_EVAL
+    void startBenchmark(scenario::DeviceRun &run)
+    {
+        const auto services = readerServices();
+        run.header["target"] = "android";
+        run.header["model"] = services.hardware.deviceName;
+        run.header["firmware"] = QSysInfo::productVersion();
+        run.unattended = true;
+        run.busy = [this] {
+            return openingHandoff.isActive()
+                    || (controller.window() && layout->currentWidget() != canvas);
+        };
+        run.start(*this, controller, *canvas, services,
+                  [this](const QString &path) { openBook(path); });
+    }
+#endif
+
     ~Window() override
     {
+        discardReplacement();
         android::setCallbacks(nullptr, {}, {});
         qApp->removeEventFilter(this);
         // The Library disconnects its store callback while the store is still alive.
@@ -349,14 +425,19 @@ public:
     }
 
 private:
-    standalone::ReaderController controller;
+    ReaderLifecycleController controller;
     library::Store store;
     QStackedLayout *layout;
-    standalone::StartScreen *start;
+    shell::StartScreen *start;
     // The library entry of the book being read, and the local file it opened.
     QString openedKey, openedPath;
-    standalone::WidgetCanvas *canvas;
-    standalone::SurfaceHandoff surfaceHandoff{ *this };
+    // The latest requested file may still be waiting for the loader to paint.
+    QString openingPath;
+    // Open With waits for an interactive save before replacing the reader.
+    QString replacementPath;
+    android::FinishImport replacementImport;
+    shell::WidgetCanvas *canvas;
+    shell::SurfaceHandoff surfaceHandoff{ *this };
     android::CanvasRefresh *libraryRefresh = nullptr;
     QTimer libraryHandoff;
     QElapsedTimer libraryWait;
@@ -384,17 +465,43 @@ private:
 
     void applyLibraryTheme()
     {
-        const bool dark = controller.preferences().value("dark_mode").toBool(false);
-        start->applyLibraryTheme(controller.preferences(), controller.fontSources(), colorSchemes);
-        setPalette(start->palette());
-        android::setLibraryDark(dark);
+        start->applyLibraryTheme(controller.preferences(), controller.fontInputs(), colorSchemes);
+    }
+
+    void returnToLibrary()
+    {
+        controller.prepareReaderControls(pixels());
+        setReadingMode(false);
+        if (!failedOpening)
+            start->showLibrary();
+        libraryPreparedSize = {};
+        libraryWait.start();
+        libraryHandoff.start();
+    }
+
+    void abandonCopy()
+    {
+        if (readingInsets)
+            returnToLibrary();
+        else
+            start->showLibrary();
+    }
+
+    bool event(QEvent *event) override
+    {
+        const bool handled = QWidget::event(event);
+        // Android can change Display size without changing the surface pixels.
+        // Convert the last activity bounds again once Qt has the new scale.
+        if (event->type() == QEvent::DevicePixelRatioChange)
+            fitInsets();
+        return handled;
     }
 
     void fitInsets()
     {
         const int side = qMax(surfaceInsets.left(), surfaceInsets.right());
-        standalone::fitWindowToSurface(*this, surfacePixels,
-                                       readingInsets ? QMargins(side, 0, side, 0) : surfaceInsets);
+        shell::fitWindowToSurface(*this, surfacePixels,
+                                  readingInsets ? QMargins(side, 0, side, 0) : surfaceInsets);
     }
 
     static bool submitRefresh(const android::RefreshFrame &frame)
@@ -441,92 +548,126 @@ private:
         return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     }
 
-    // The activity copies picked and shared files to getFilesDir()/books,
-    // which is Qt's application data folder on Android.
-    static QString importedBooks() { return QFileInfo(appData() + "/books").canonicalFilePath(); }
-
-    QString cachePath(const QString &uri) const
-    {
-        return appData() + "/library-cache/"
-                + QString::fromLatin1(
-                        QCryptographicHash::hash(uri.toUtf8(), QCryptographicHash::Sha1).toHex())
-                + ".epub";
-    }
-
-    void openLibraryBook(const QString &key, const QString &position = {})
+    void openLibraryBook(const QString &key, const QString &position = {},
+                         const QString &fingerprint = {})
     {
         const auto book = store.index().books.value(key);
         if (book.key.isEmpty() || closing)
             return;
+        using Origin = shell::StartScreen::Origin;
+        const auto origin = surfaceHandoff.active() ? Origin::HeldFrame : Origin::Library;
         if (book.folder.isEmpty()) {
             android::supersedeBookRequest();
             libraryOpen.cancel();
-            openBook(key, { {}, position });
+            openBook(key, { {}, position, fingerprint }, origin);
             return;
         }
         // Library books are read in place; the reader opens a cached copy.
-        const auto request = libraryOpen.begin(key, position);
-        showOpening(key);
-        android::openLibraryBook(key, cachePath(key), book.size, book.modified, request);
+        const auto request = libraryOpen.begin(key, position, fingerprint);
+        showOpening(key, origin);
+        android::openLibraryBook(key, android::libraryCachePath(appData(), book), book.size,
+                                 book.modified, request);
     }
 
     android::LibraryOpen libraryOpen;
 
-    void showOpening(const QString &key)
+    void showOpening(const QString &key, shell::StartScreen::Origin origin)
     {
         // A direct switch skips the return to the Library that refreshes its settings.
         if (!controller.idle())
             start->library()->setReaderPreferences(controller.preferences());
-        start->showOpening(key);
+        start->showOpening(key, origin);
         new android::CanvasRefresh(start->openingCanvas(), android::refreshAvailable,
                                    submitRefresh);
     }
 
-    void openBook(const QString &path, const android::LibraryOpen::Selection &selection = {})
+    void openBook(const QString &path, const android::LibraryOpen::Selection &selection = {},
+                  shell::StartScreen::Origin origin = shell::StartScreen::Origin::Direct,
+                  android::FinishImport finish = {})
     {
-        if (closing)
+        if (closing) {
+            if (finish)
+                finish(false);
             return;
-        standalone::recordLibraryProgress(controller, store, openedKey, openedPath);
+        }
         if (path.isEmpty()) {
             // The activity could not copy a library book; it said why.
-            start->showLibrary();
+            abandonCopy();
             return;
         }
-        const bool openingPrepared = !selection.key.isEmpty();
-        if (openingPrepared) {
-            openedKey = selection.key;
-        } else {
+        if (controller.reading() && controller.path() == path) {
+            if (finish)
+                finish(true);
+            cancelReplacement();
+            return;
+        }
+        // Open With can arrive again after the old window retires. Let closed()
+        // start only the latest request once the old engine has drained.
+        if (!replacementPath.isEmpty()) {
+            discardReplacement();
+            replacementImport = std::move(finish);
+            replacementPath = path;
+            return;
+        }
+        if (controller.reading() && !start->openingCanvas() && selection.key.isEmpty()) {
+            android::setPageButtonsAvailable(false);
+            discardReplacement();
+            replacementImport = std::move(finish);
+            replacementPath = path;
+            // A text size change can be closing the reader already.
+            controller.cancelReload();
+            controller.window()->close();
+            return;
+        }
+        if (finish && !finish(true))
+            return;
+        QString key = selection.key;
+        const bool openingPrepared = !key.isEmpty();
+        if (!openingPrepared) {
             // Document picking and Android Open With use the same library path.
-            const auto key = QFileInfo(path).absoluteFilePath();
+            key = QFileInfo(path).absoluteFilePath();
             if (!store.index().books.contains(key))
-                store.addBook(path);
-            openedKey = store.index().books.contains(key) ? key : QString();
+                store.addBook(path, android::syncFilename(path));
+            if (!store.index().books.contains(key))
+                key.clear();
         }
-        openedPath = path;
-        const bool restart =
-                store.index().books.value(openedKey).status() == library::Status::Finished;
-        if (controller.window() && controller.path() == path)
-            return;
+        openingPath = path;
+        const bool restart = store.index().books.value(key).status() == library::Status::Finished;
         failedOpening = false;
         android::setPageButtonsAvailable(false);
         openingHandoff.stop();
         libraryHandoff.stop();
         // Reuse the loading screen shown while the Library prepared its copy.
         if (!openingPrepared)
-            showOpening(openedKey);
-        layout->setCurrentWidget(start);
+            showOpening(key, origin);
+        auto *reader = controller.window();
+        if (surfaceHandoff.active() && !openingPrepared
+            && origin != shell::StartScreen::Origin::HeldFrame) {
+            layout->setCurrentWidget(start);
+            surfaceHandoff.present(true);
+        }
+        if (!surfaceHandoff.active() && (!reader || !reader->switchSavePrompt)) {
+            layout->setCurrentWidget(start);
+            if (reader)
+                reader->switchSavePrompt = [this](bool visible) {
+                    if (visible)
+                        layout->setCurrentWidget(canvas);
+                    else
+                        layout->setCurrentWidget(start);
+                };
+        }
         // Keep the canvas laid out behind the opaque loader as insets change.
         layout->setStackingMode(QStackedLayout::StackAll);
         setReadingMode(true);
         layout->activate();
-        auto open = [this, path, key = openedKey, restart, selection] {
-            if (!closing && openedPath == path)
+        auto open = [this, path, key, restart, selection] {
+            if (!closing && openingPath == path)
                 controller.open(path, pixels(), key, restart, selection.position,
-                                start->openingThumbnail());
+                                start->openingThumbnail(), selection.fingerprint);
         };
         // Replace an active request before its completion can dismiss this loader.
         if (controller.idle())
-            start->afterOpeningPaint(std::move(open));
+            start->whenOpeningReady(std::move(open));
         else
             open();
     }
@@ -558,7 +699,7 @@ private:
         if (reader && (event->type() == QEvent::Resize || event->type() == QEvent::Show)) {
             auto *widget = qobject_cast<QWidget *>(object);
             if (widget && (widget == reader || reader->isAncestorOf(widget))) {
-                standalone::deferChildUpdateRepair(this, layoutRepairPending, [this] {
+                shell::deferChildUpdateRepair(this, layoutRepairPending, [this] {
                     auto *reader = controller.window();
                     // Qt can deliver a logical screen resize to the embedded
                     // reader after the canvas has fitted its physical pixels.
@@ -573,6 +714,30 @@ private:
         return QWidget::eventFilter(object, event);
     }
 
+    void discardReplacement()
+    {
+        replacementPath.clear();
+        if (auto finish = std::exchange(replacementImport, {}))
+            finish(false);
+    }
+
+    bool cancelReplacement()
+    {
+        if (replacementPath.isEmpty())
+            return false;
+        discardReplacement();
+        if (controller.reading())
+            controller.window()->cancelSwitchExit();
+        return true;
+    }
+
+    void cancelSupersededCopy()
+    {
+        if (libraryOpen.back(controller.idle(), start->openingCanvas() != nullptr)
+            == android::LibraryOpen::Back::CancelCopy)
+            abandonCopy();
+    }
+
     void closeEvent(QCloseEvent *event) override
     {
         // Qt closes top-level windows while quitting. Accept that request
@@ -584,18 +749,34 @@ private:
         event->ignore();
         if (closing)
             return;
-        if (start->dismissModal())
-            return;
-        if (auto *reader = controller.window()) {
-            android::setPageButtonsAvailable(false);
-            reader->close();
-            return;
-        }
-        if (!controller.idle()) {
-            controller.close();
-            return;
-        }
+#ifdef KOBALT_DEVICE_EVAL
+        // The player closes the host window after saving its report. Back normally
+        // closes only the open book and leaves the Library running.
         closing = true;
+        controller.closeForShutdown();
+        return;
+#endif
+        if (android::cancelPendingImport()) {
+            cancelReplacement();
+            // An Open With request may have superseded a folder copy.
+            cancelSupersededCopy();
+            return;
+        }
+        if (cancelReplacement() || start->dismissModal())
+            return;
+        if (controller.reading() && !start->openingCanvas()) {
+            android::setPageButtonsAvailable(false);
+            controller.window()->close();
+            return;
+        }
+        const auto action = libraryOpen.back(controller.idle(), start->openingCanvas() != nullptr);
+        openingPath.clear();
+        if (action == android::LibraryOpen::Back::CancelCopy) {
+            android::supersedeBookRequest();
+            abandonCopy();
+            return;
+        }
+        closing = action == android::LibraryOpen::Back::Exit;
         controller.close();
     }
 };
@@ -618,6 +799,9 @@ int main(int argc, char **argv)
     app.setApplicationName("Kobalt");
     app.setOrganizationName("Kobalt");
     app.setQuitOnLastWindowClosed(false);
+    // Text fields draw a steady cursor. Without this, Qt would still repaint
+    // it twice a second, also on an e-ink device.
+    QGuiApplication::styleHints()->setCursorFlashTime(0);
     const auto assets = android::installAssets(
             QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
     if (!assets || !ui::initializeInterfaceFonts(*assets)) {
@@ -629,13 +813,22 @@ int main(int argc, char **argv)
     ui::setDensity(physicalPpi);
     QApplication::setFont(ui::interfaceFont());
     setDiagnosticSystem(platform::processDiagnosticSystem());
-    initializeDiagnostics(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                          + "/diagnostics");
+#ifdef KOBALT_DEVICE_EVAL
+    scenario::DeviceRun benchmark;
+    if (!benchmark.prepare(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))) {
+        qCritical() << "Cannot prepare the Android benchmark";
+        return 2;
+    }
+#endif
+    initializeDiagnostics(profileDirectory() + "/diagnostics");
     Window window(engineFontInputs(*assets, "/system/fonts",
                                    QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
                                            + "/user-folders/fonts"),
                   placeholderFontFamily(*assets, copies));
     window.show();
+#ifdef KOBALT_DEVICE_EVAL
+    window.startBenchmark(benchmark);
+#endif
     qInfo() << "Kobalt Android ready; density" << physicalPpi;
     return app.exec();
 }

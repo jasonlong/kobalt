@@ -18,7 +18,7 @@ public:
     bool fetch(QIODevice &destination, QString &error, const Progress &progress = {});
 
 #ifdef KOBALT_OTA_FIXTURE
-    void useFixture(quint16 port);
+    void useFixture(quint16 port, bool trial = false);
     void useDeviceFixture();
 #endif
 
@@ -26,8 +26,8 @@ public:
 
 private:
     bool networkFailure = false;
-    bool get(QUrl url, QIODevice &sink, qint64 limit, QString &error,
-             const Progress &progress = {});
+    bool get(QUrl url, QIODevice &sink, qint64 limit, QString &error, const Progress &progress = {},
+             bool emergencyCapable = false);
     QUrl assetUrl(const QString &tag, const QString &filename) const;
     const std::function<bool()> available;
     Package verified;
@@ -35,5 +35,6 @@ private:
     const int qtMajor;
     QUrl releases, assets;
     QUrl channelApi, selectedAsset;
+    int silenceLimit = 180000;
 };
 } // namespace kobalt::update

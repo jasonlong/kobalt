@@ -105,6 +105,7 @@ struct Calls
     ReadingActivity writtenActivity, observedActivity, stoppedActivity;
     bool providesEstimates = false;
     std::function<NativeSyncPolicy()> syncPolicy;
+    std::function<void(const ReadingProgress &)> bookmarkReply;
     NativeActivityResult openingResult = NativeActivityResult::NotRequired;
 };
 
@@ -132,6 +133,11 @@ public:
     NativeSyncPolicy nativeSyncPolicy() const override
     {
         return calls.syncPolicy ? calls.syncPolicy() : nickel::nativeSyncPolicy(calls.current.book);
+    }
+
+    void requestBookmark(std::function<void(const ReadingProgress &)> receive) override
+    {
+        calls.bookmarkReply = std::move(receive);
     }
 
     ReadingProgress read(QString *) const override
@@ -459,8 +465,9 @@ int main(int argc, char **argv)
                         "Updating an image changed another image or removed optional fields");
                 require(!book.rememberImageView(a, book.imageView(a)),
                         "An unchanged image view caused another save");
-                QJsonObject snapshot;
-                require(book.checkpoint(&snapshot, true), "Cannot queue image-view checkpoint");
+                const auto snapshot = book.queueCheckpoint();
+                require(snapshot.value("image_views").toArray().size() == 2,
+                        "Snapshot lost image views");
                 waitUntil([&] { return !book.savesPending(); });
                 require(storage::readBookState(finishPaths, identity)
                                         .object.value("image_views")
@@ -491,7 +498,7 @@ int main(int argc, char **argv)
             // B reaches storage in between. Fail the second A and retry it unchanged.
             const auto queuePreset = [&](const QString &name) {
                 reopened.setTextPreset(name);
-                require(reopened.checkpoint(&snapshot, true), "Could not queue preset");
+                require(!reopened.queueCheckpoint().isEmpty(), "Could not queue preset");
                 storage::drainWriterThread();
             };
             const auto presetSql = [&](const QString &statement) {
@@ -524,7 +531,8 @@ int main(int argc, char **argv)
                 ++closes;
             });
             reopened.setHideBookOnSleepScreen(true);
-            require(reopened.checkpoint(&snapshot, true), "Lost explicit choice during close save");
+            require(!reopened.queueCheckpoint().isEmpty(),
+                    "Lost explicit choice during close save");
             waitUntil([&] { return closes == 1 && !reopened.savesPending(); });
             require(storage::readBookState(finishPaths, identity)
                             .object.value("hide_book_on_sleep_screen")
@@ -563,10 +571,10 @@ int main(int argc, char **argv)
                     {});
             entered.acquire();
             require(reopened.rememberImageView(a, { { "zoom", 2 }, { "x", .5 }, { "y", .5 } })
-                            && reopened.checkpoint(&snapshot, true),
+                            && !reopened.queueCheckpoint().isEmpty(),
                     "Queue zoom while the profile writer is busy");
             require(reopened.rememberImageView(a, { { "zoom", 1 }, { "x", .5 }, { "y", .5 } })
-                            && reopened.checkpoint(&snapshot, true),
+                            && !reopened.queueCheckpoint().isEmpty(),
                     "Queue Fit while the zoom checkpoint is pending");
             release.release();
             waitUntil([&] { return !reopened.savesPending(); });
@@ -927,6 +935,11 @@ int main(int argc, char **argv)
                                    position.toString());
             require(hostReread->page() == continued->page(),
                     "A newer host passage must win over the old local finish");
+            auto unmapped = open(QSize(758, 900), reading, identity, direct, false, {}, nullptr,
+                                 "unresolvable-passage");
+            require(unmapped->nativePositionFallback() && unmapped->page() == continued->page(),
+                    "A failed host import must protect the passage and keep the local page");
+            unmapped.reset();
             auto hostFinished = open(QSize(758, 900), reading, identity, direct, true, {}, nullptr,
                                      position.toString());
             require(hostFinished->page() == 0, "Host-finished book did not restart");
@@ -1013,6 +1026,20 @@ int main(int argc, char **argv)
         require(book.usesNativeCloudSync() == enabled
                         && book.nativeSyncPolicy().descriptionKey == "host.sync.description",
                 "Shared book replaced the host's sync policy with an identity guess");
+        book.requestBookmark();
+        require(bool(calls.bookmarkReply) == enabled, "Bookmark request ignored the host policy");
+        if (enabled) {
+            const ReadingProgress reply{ identity, "chapter.xhtml#remote", 2, 1, true };
+            calls.bookmarkReply(reply);
+            require(book.candidate() == reply
+                            && book.writeNative("position", {}).status()
+                                    == NativeSaveResult::Status::Conflict
+                            && calls.writes == 0,
+                    "A save overwrote a bookmark before the user chose a position");
+            book.acknowledge(reply, false);
+            require(book.writeNative("position", {}).saved() && calls.writes == 1,
+                    "Keeping the local position did not allow a verified save");
+        }
         book.releaseNative(false);
         require(book.usesNativeCloudSync() == enabled
                         && book.nativeSyncPolicy().descriptionKey == "host.sync.description",
@@ -1202,7 +1229,7 @@ int main(int argc, char **argv)
                                            .arg(QLatin1String(key))));
             require(book.session()->turn(1), "Cannot turn before background checkpoint");
             waitUntil([&] { return !book.session()->busy(); });
-            require(book.checkpoint(&snapshot, true), "Cannot queue preserved checkpoint fields");
+            snapshot = book.queueCheckpoint();
             waitUntil([&] { return !book.savesPending(); });
             saved = storage::readBookState(paths, identity).object;
             require(saved.value("future_optional") == optional
@@ -1219,7 +1246,8 @@ int main(int argc, char **argv)
                     "Cannot obstruct preserved checkpoint");
             require(book.session()->turn(1), "Cannot turn before failed checkpoint");
             waitUntil([&] { return !book.session()->busy(); });
-            require(book.checkpoint(&snapshot, true), "Cannot queue obstructed checkpoint");
+            const auto failedSnapshot = book.queueCheckpoint();
+            require(!failedSnapshot.isEmpty(), "Cannot queue obstructed checkpoint");
             waitUntil([&] { return failures == 1; });
             require(storage::readBookState(paths, identity).object == saved,
                     "Failed checkpoint changed saved fields");
@@ -1230,9 +1258,11 @@ int main(int argc, char **argv)
                                                 })
                             && book.checkpoint(&snapshot),
                     "Cannot retry preserved checkpoint");
-            require(storage::readBookState(paths, identity).object.value("future_optional")
-                            == optional,
-                    "Retried checkpoint lost optional fields");
+            const auto retried = storage::readBookState(paths, identity).object;
+            require(retried.value("future_optional") == optional
+                            && retried.value("position") == failedSnapshot.value("position")
+                            && retried.value("position") == snapshot.value("position"),
+                    "Retried checkpoint lost optional fields or reading position");
         }
         require(storage::writeBookState(paths, identity, qt::object({ { "book", identity } })),
                 "Cannot reset book state");
@@ -1358,8 +1388,8 @@ int main(int argc, char **argv)
         // The choice is saved before the call returns, so the next
         // checkpoint already carries it.
         require(dictionarySaved, "The dictionary choice did not save synchronously");
-        QJsonObject dictionarySnapshot;
-        require(local.checkpoint(&dictionarySnapshot, true),
+        const auto dictionarySnapshot = local.queueCheckpoint();
+        require(!dictionarySnapshot.isEmpty(),
                 "Cannot queue a checkpoint after the dictionary write");
         require(dictionarySnapshot.value("dictionary_id") == "test-dictionary",
                 "A checkpoint after the dictionary choice left it out");
@@ -1390,15 +1420,14 @@ int main(int argc, char **argv)
                                 .toInt()
                         == 36,
                 "A margins-only change was skipped by checkpoint caching");
-        require(!local.usesNativeCloudSync(),
-                "Standalone opaque identities remain eligible for KOsync");
+        require(!local.usesNativeCloudSync(), "Local opaque identities remain eligible for KOsync");
         require(!local.canWriteNative() && !local.deviceTransition(),
                 "Local book acquired platform services");
         waitUntil([&] {
             return local.session()->bookPages() > 0 && local.session()->totalWords() > 0;
         });
         require(local.estimates().learningPace && local.estimates().bookMilliseconds > 0,
-                "Standalone book did not provide a rough estimate after counting pages and words");
+                "Local book did not provide a rough estimate after counting pages and words");
         local.pollProgress();
         local.observeProgress();
         require(!local.readProgress().valid && !local.pendingProgress(),
@@ -1440,8 +1469,7 @@ int main(int argc, char **argv)
                 "Lifecycle checkpoint must save time even without a position change");
         require(local.session()->turn(1), "Cannot turn before routine checkpoint");
         waitUntil([&] { return !local.session()->busy(); });
-        require(local.checkpoint(&unchangedCheckpoint, true),
-                "Cannot queue routine position checkpoint");
+        require(!local.queueCheckpoint().isEmpty(), "Cannot queue routine position checkpoint");
         storage::drainWriterThread();
         require(historyValue("SELECT COUNT(*) FROM history_write_audit").toInt() == 1,
                 "Routine position checkpoint added a synced history write");
@@ -1583,6 +1611,62 @@ int main(int argc, char **argv)
                 "Legacy diagnostic backend wrote session history");
         qputenv("KOBALT_ANNOTATIONS_SQLITE", "1");
     }
+    enum class Save { Position, Close, Activity, Appearance };
+    for (const auto save : { Save::Position, Save::Close, Save::Activity, Save::Appearance }) {
+        auto session = open();
+        const auto hash = session->sourceHash();
+        ReadingBook book(std::move(session), paths.bookState("usb-discard"), paths, "usb-discard",
+                         hash, nullptr, {}, {});
+        QSemaphore release;
+        storage::RecordWriter blocker;
+        require(blocker.tryPost([&] { return release.tryAcquire(1, 5000); }),
+                "Cannot hold the profile worker");
+        switch (save) {
+        case Save::Position:
+            book.queueCheckpoint();
+            break;
+        case Save::Close:
+            book.checkpointForClose([](bool) { require(false, "Discarded close completed"); });
+            break;
+        case Save::Activity:
+            book.saveReadingActivity();
+            break;
+        case Save::Appearance:
+            book.rememberAppearance();
+            break;
+        }
+        require(book.savesPending(), "Expected a queued book save");
+        const bool released = book.discardQueuedWrites();
+        release.release();
+        require(released && !book.savesPending(), "USB left a discarded book save pending");
+    }
+    {
+        auto session = open();
+        const auto hash = session->sourceHash();
+        qint64 utc = QDateTime(QDate(2026, 3, 10), QTime(12, 0)).toMSecsSinceEpoch();
+        ReadingHistory prior(paths.directory, "prior", hash, {}, "Prior", {}, [&] { return utc; });
+        prior.start(0, "start");
+        utc += 60000;
+        prior.stop(60000, "end");
+        require(prior.save(), "Cannot save prior reading");
+        ReadingBook book(std::move(session), paths.bookState("today"), paths, "today", hash,
+                         nullptr, {}, {}, {}, [&] { return utc; });
+        storage::RecordWriter blocker;
+        QSemaphore release;
+        require(blocker.tryPost([&] { return release.tryAcquire(1, 5000); }),
+                "Cannot hold the profile worker");
+        book.loadTodayReading();
+        require(book.readingDayMilliseconds() == 0, "Today waited for the profile worker");
+        utc += 86400000;
+        book.loadTodayReading();
+        release.release();
+        storage::drainWriterThread();
+        require(book.readingDayMilliseconds() == 0, "Yesterday's queued total leaked into today");
+        utc -= 86400000;
+        book.reloadTodayReading();
+        storage::drainWriterThread();
+        require(book.readingDayMilliseconds() == 60000, "Profile queue did not load prior reading");
+    }
     for (const auto minutes : sessionTimeout::choices) {
         auto session = open(QSize(400, 600));
         const auto hash = session->sourceHash();
@@ -1681,6 +1765,34 @@ int main(int argc, char **argv)
                         == 1,
                 "Closing while sleeping did not finish the retained session");
     }
+    {
+        // Leaving the book ends the reading session while the checkpoint for
+        // the finish question is still being written. That save is complete.
+        auto session = open();
+        const auto hash = session->sourceHash();
+        ReadingBook book(std::move(session), paths.bookState("finish-history"), paths,
+                         "finish-history", hash, nullptr, ReadingProgress(), ReadingProgress());
+        const auto close = [&](bool stop) {
+            bool closed = false, saved = false;
+            book.checkpointForClose([&](bool ok) {
+                saved = ok;
+                closed = true;
+            });
+            if (stop)
+                book.stopReading(true);
+            waitUntil([&] { return closed; });
+            return saved;
+        };
+        book.observeReading();
+        tick();
+        require(close(true), "Ending the session during a close save reported a failed save");
+        require(close(false), "The save after the ended session failed");
+        require(historyValue(
+                        "SELECT COUNT(*) FROM reading_sessions WHERE identity='finish-history' AND status='completed'")
+                                .toInt()
+                        == 1,
+                "The session that ended during a close save was not stored");
+    }
     for (const bool closing : { false, true }) {
         for (const auto *outcome :
              { "success", "failure", "cancel", "destroy", "close-destroys" }) {
@@ -1748,7 +1860,7 @@ int main(int argc, char **argv)
                     saved = ok;
                 });
             } else {
-                require(book->checkpoint(&snapshot, true), "Queue checkpoint behind activity");
+                require(!book->queueCheckpoint().isEmpty(), "Queue checkpoint behind activity");
             }
             tick(30);
             require(completed == 0 && book->savesPending(),
@@ -1918,9 +2030,9 @@ int main(int argc, char **argv)
             closed = true;
             saved = ok;
         });
-        waitUntil([&] { return closed; });
-        require(!saved && !book.savesPending(),
-                "Failed appearance retry stranded close or hid its failure");
+        // The close callback can run before the writer clears its running flag.
+        waitUntil([&] { return closed && !book.savesPending(); });
+        require(!saved, "Failed appearance retry hid its failure on close");
         require(QDir().rmdir(preferences) && QFile::rename(backup, preferences),
                 "Restore appearance after close");
     }
@@ -1948,7 +2060,7 @@ int main(int argc, char **argv)
             require(book.session()->turn(1), "Native history page turn");
             waitUntil([&] { return !book.session()->busy(); });
             book.observeReading();
-            require(book.checkpoint(&snapshot, true), "Native history routine checkpoint");
+            require(!book.queueCheckpoint().isEmpty(), "Native history routine checkpoint");
             // The writer posts its checkpoint completion to this thread.
             waitUntil([&] { return !book.savesPending(); });
         }
@@ -2080,15 +2192,17 @@ int main(int argc, char **argv)
                 },
                 {});
         waitUntil([&] { return entered.load(); });
-        QJsonObject snapshot;
-        require(book.checkpoint(&snapshot, true), "Queue an older explicit checkpoint");
+        const auto older = book.queueCheckpoint();
         require(book.session()->turn(1), "First save-order turn");
         waitUntil([&] { return !book.session()->busy(); });
         book.saveReadingActivity();
         require(book.session()->turn(1), "Second save-order turn");
         waitUntil([&] { return !book.session()->busy(); });
         const auto newest = book.session()->state().value("position").toString();
-        require(book.checkpoint(&snapshot, true), "Queue a newer explicit choice behind activity");
+        const auto queued = book.queueCheckpoint();
+        require(queued.value("position").toString() == newest
+                        && older.value("position") != queued.value("position"),
+                "Deferred request did not return the current position");
         released = true;
         waitUntil([&] { return !book.savesPending(); });
         require(storage::readBookState(paths, "save-order").object.value("position").toString()

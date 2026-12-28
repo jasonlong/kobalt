@@ -1,6 +1,7 @@
 #pragma once
-#include "ui/controls/panels.h"
+#include "ui/controls/panel.h"
 #include <QPointer>
+#include <functional>
 
 namespace kobalt {
 namespace ui {
@@ -18,7 +19,7 @@ public:
     static QFont bodyFont(const QString &family, int percent);
     static int bodyLineHeight(int percent, bool customFont = false);
     static void setBodyFont(ui::PagedText &text, const QString &bookFamily,
-                            const QString &customFamily, int percent);
+                            const QString &customFamily, int percent, int weight);
     void setCardMode(bool available, bool preferExpanded);
     std::function<void(bool)> cardSizeChanged;
 
@@ -38,6 +39,9 @@ protected:
     int resizeTextPosition = -1;
     int retainedTextPosition = -1;
     bool expanded = true;
+
+    virtual int fittedCardHeight(QSize limit) { return limit.height(); }
+
     virtual void relayoutCard() = 0;
 
     void changeEvent(QEvent *event) override;

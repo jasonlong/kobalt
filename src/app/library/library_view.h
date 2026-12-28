@@ -1,10 +1,11 @@
 #pragma once
-#include "ui/controls/panels.h"
+#include "ui/controls/panel.h"
 #include "library/library_index.h"
 #include "platform/api/keyboard_controller.h"
 #include "platform/api/reader_update.h"
 #include <functional>
 
+class QLabel;
 class QLineEdit;
 class QPushButton;
 
@@ -25,7 +26,9 @@ class LoadingIndicator;
 } // namespace kobalt::ui
 
 namespace kobalt::library {
-class AboutScreen;
+void applyLibraryPalette(QWidget *root, bool dark);
+
+class LibrarySettings;
 class BookPages;
 class FolderPage;
 class SortSheet;
@@ -41,16 +44,34 @@ public:
     ~LibraryView() override;
     // Call after the index changes. While scanning, the view redraws at most
     // once a second, which keeps e-paper refreshes down.
-    void refresh();
+    void refresh(bool scanning, int found, bool immediate);
+
+    void refresh() { refresh(scanning, found, false); }
+
+    // Update the caption without invalidating the displayed book snapshot.
     void setScanning(bool scanning, int found);
     void cacheCover(const Book &book, const QImage &image);
     QImage cachedCover(const QString &key, bool readFile = false) const;
 
     bool isScanning() const { return scanning; }
 
+    bool settingsOpen() const { return general != nullptr; }
+
+    bool canCaptureForSleep() const { return !settingsOpen(); }
+
+    void prepareForSleep();
+    void finishSettingsForOpen(QObject *host, std::function<void(bool)> ready);
+
     void setDark(bool dark);
     void setKeyboardFactory(KeyboardFactory factory);
-    void showNotice(const QString &title, const QString &message);
+    // `acknowledged` runs once the user has closed the notice.
+    void showNotice(const QString &title, const QString &message,
+                    std::function<void()> acknowledged = {});
+    // Closes a notice that waits for an acknowledgement without giving one.
+    void withdrawNotice();
+    // Offers one action, or leaving things as they are.
+    void showChoice(const QString &title, const QString &message, const QString &action,
+                    std::function<void()> chosen);
     // The system back action: closes the topmost layer. False when only the
     // library itself is left.
     bool dismiss();
@@ -58,7 +79,7 @@ public:
 
     std::function<void(const QString &key)> openBook, removeFolder, removeBook;
     // Opens a book at a saved word's position.
-    std::function<void(const QString &key, const QString &position)> openPassage;
+    std::function<void(const QString &key, const SavedWord &word)> openPassage;
     // Adds My Words to the menu. Words live in the profile database there.
     void setWordsDirectory(const QString &directory);
 
@@ -70,14 +91,16 @@ public:
     }
 
     const QJsonObject &readerPreferences();
-    // The Library book a saved word came from, found by its path first and
-    // then by the content fingerprint of books with the same title. Empty when
-    // the book is not in the Library.
+    // Native books match by catalogue identity. The host checks the fingerprint
+    // after authorization. Local EPUBs also match by content after a move.
     QString bookFor(const SavedWord &word) const;
     std::function<void(const QString &key, Book::Mark mark)> markBook;
+    QStringList providerIds;
     CheckForUpdate checkForUpdate;
     UpdateChannelPreference updatePreference;
     std::function<void()> addFolder, openFile, rescan, exitApp, openPocketBookIntegration;
+    std::function<LibrarySettings *()> createSettings;
+    bool exitToHome = false;
     std::function<void(const Settings &settings)> settingsChanged;
     // On Android a book opened on its own is Kobalt's copy, which removal
     // deletes. The confirmation says so.
@@ -87,6 +110,7 @@ public:
     std::function<void(int kind, bool clear)> chooseResourceFolder;
 
 protected:
+    bool eventFilter(QObject *, QEvent *) override;
     void resizeEvent(QResizeEvent *) override;
     void hideEvent(QHideEvent *) override;
     void paintEvent(QPaintEvent *) override;
@@ -94,10 +118,13 @@ protected:
 private:
     const Index &index;
     const QString fixedBookFolder;
+    QString displayedFolder;
     std::function<QString(const QString &)> coverPath;
     ui::CellButton *search, *more, *closeSearch;
     QVector<ui::CellButton *> modes;
     QLineEdit *query;
+    QLabel *matches;
+    QPushButton *browse;
     std::unique_ptr<KeyboardController> keyboard;
     ui::CaptionDropdown *sort;
     ui::LoadingIndicator *progress;
@@ -107,7 +134,8 @@ private:
     SortSheet *sortSheet = nullptr;
     ui::ActionMenu *moreSheet = nullptr;
     FolderPage *folderPage = nullptr;
-    AboutScreen *about = nullptr;
+    LibrarySettings *general = nullptr;
+    void showSettings();
     std::unique_ptr<SavedWords> savedWords;
     QString savedWordsDirectory;
     // Firmware 4's GCC 4.9 has no std::optional.
@@ -119,20 +147,28 @@ private:
     void showWords();
     void openWord(const SavedWord &word);
     ui::ModalOverlay *overlay = nullptr;
+    std::function<void()> noticeAcknowledged;
     QTimer *throttle;
+    bool refreshPending = false;
     bool scanning = false, searching = false, dark = false;
     int found = 0;
-    void arrange(bool showPager);
+    void arrange();
+    void layoutBooks();
     void rebuild(bool keepPage = true);
     void applySettings(const Settings &settings);
+    bool inScope(const QString &key) const;
+    const Book *visibleBook(const QString &key) const;
+    void openListedBook(const QString &key);
     void showBookMenu(const QString &key);
     void showMoreSheet();
     void showMenu(ui::ActionMenu *menu, const char *name);
     void confirmRemove(const QString &key);
     void showFolders();
     void showResourceFolders();
-    void showAbout();
     void closeOverlay();
+    // The user closed the topmost sheet or dialog.
+    void dismissOverlay();
+    void showOverlay(ui::ModalOverlay *modal);
     QWidget *buildEmpty();
     void setSearching(bool value);
     void hideSearchKeyboard();

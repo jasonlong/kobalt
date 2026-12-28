@@ -1,18 +1,22 @@
 #include "input_checks.h"
+#include "tests/support/dictionary_fixture.h"
 #include "platform/api/reader_refresh.h"
 #include "hosts/kindle/qpa/touch_state.h"
 #include "hosts/kindle/services.h"
 #include "hosts/kindle/window.h"
-#include "hosts/standalone/canvas.h"
-#include "hosts/standalone/start_screen.h"
+#include "hosts/shared/canvas.h"
+#include "hosts/shared/start_screen.h"
 #include "app/library/library_view.h"
 #include "app/reader_window.h"
 #include "support/percentage_text.h"
 #include "support/strings.h"
+#include "ui/dialogs/choice_modal.h"
 #include "app/reader/views/reading_page.h"
 #include <QAbstractButton>
 #include <QApplication>
 #include <QDebug>
+#include <QFile>
+#include <QFileInfo>
 #include <QMouseEvent>
 #include <QScopedValueRollback>
 #include <QThread>
@@ -26,11 +30,29 @@
 #include <QElapsedTimer>
 
 namespace kobalt::kindle {
+// The opening worker must prepare the profile folder before the Kindle provider reads it.
+void checkFolderDictionary(Window &window, const QString &profile,
+                           const ReaderIntegrations &integrations)
+{
+    using namespace test::dictionary;
+    singleEntry(profile + "/dictionaries/Polish", "test", "ściana", "wall");
+    QObject::connect(
+            &window, &Window::bookOpened, &window,
+            [factory = integrations.dictionary] {
+                auto service = factory();
+                QString error;
+                require(service->select("book", "folder:Polish/test", &error), qPrintable(error));
+                require(service->lookup("book", "Ściana").html == "wall",
+                        "Kindle did not load the profile StarDict dictionary");
+            },
+            Qt::SingleShotConnection);
+}
+
 namespace {
 class Pointer
 {
 public:
-    Pointer(Window &window, standalone::WidgetCanvas &canvas, QWidget &target, QPoint point)
+    Pointer(Window &window, shell::WidgetCanvas &canvas, QWidget &target, QPoint point)
         : window(window), canvas(canvas)
     {
         const auto contentPoint = target.mapTo(canvas.content, point);
@@ -58,7 +80,7 @@ public:
 
 private:
     Window &window;
-    standalone::WidgetCanvas &canvas;
+    shell::WidgetCanvas &canvas;
     QPoint local;
 };
 
@@ -73,7 +95,7 @@ bool waitFor(const std::function<bool()> &ready)
     return ready();
 }
 
-bool checkSearchResults(ReadingPage &page, standalone::WidgetCanvas &canvas)
+bool checkSearchResults(ReadingPage &page, shell::WidgetCanvas &canvas)
 {
     auto *reader = page.window();
     const auto click = [reader](const char *name) {
@@ -188,7 +210,7 @@ bool checkKeyboard(QLineEdit &query)
 
 bool checkLibraryInput(Window &window)
 {
-    auto *start = window.findChild<standalone::StartScreen *>();
+    auto *start = window.findChild<shell::StartScreen *>();
     if (!start || !start->libraryShown())
         return false;
     auto *view = start->library();
@@ -261,7 +283,7 @@ bool checkLibraryInput(Window &window)
 
 bool checkLibrarySleep(Window &window, const QString &book)
 {
-    auto *start = window.findChild<standalone::StartScreen *>();
+    auto *start = window.findChild<shell::StartScreen *>();
     auto *overlay = window.findChild<QLabel *>("kindleSleepView");
     if (!start || !start->libraryShown() || !overlay || window.readerWindow())
         return false;
@@ -292,18 +314,23 @@ bool checkLibrarySleep(Window &window, const QString &book)
     return true;
 }
 
-bool requestLibraryExit(Window &window)
+bool checkLibraryRescan(Window &window, const QString &book)
 {
-    auto *start = window.findChild<standalone::StartScreen *>();
+    auto *start = window.findChild<shell::StartScreen *>();
     if (!start || !start->libraryShown())
         return false;
     auto *view = start->library();
     auto *more = view->findChild<QAbstractButton *>("libraryMore");
     if (!more)
         return false;
-    int rescans = 0;
-    QScopedValueRollback<std::function<void()>> restoreRescan(view->rescan);
-    view->rescan = [&] { ++rescans; };
+    if (!waitFor([&] { return !view->isScanning(); }))
+        return false;
+    const auto source = qEnvironmentVariable("KOBALT_KINDLE_RESCAN_BOOK");
+    const auto added = QFileInfo(book).absolutePath() + "/new.kepub.epub";
+    if (!source.isEmpty() && (window.libraryContains(added) || !QFile::copy(source, added))) {
+        qCritical() << "Cannot add the rescan fixture to the temporary Library";
+        return false;
+    }
     more->click();
     auto *rescan = view->findChild<QAbstractButton *>("libraryMoreRescan");
     if (!rescan || !rescan->isVisible() || view->findChild<QWidget *>("libraryMoreFolders")
@@ -312,8 +339,71 @@ bool requestLibraryExit(Window &window)
         qCritical() << "Kindle Library must offer a rescan without folder or file pickers";
         return false;
     }
-    rescan->click();
-    if (rescans != 1)
+    int rescans = 0;
+    {
+        const auto scan = view->rescan;
+        if (!scan)
+            return false;
+        QScopedValueRollback<std::function<void()>> restoreRescan(view->rescan);
+        view->rescan = [&] {
+            ++rescans;
+            scan();
+        };
+        rescan->click();
+    }
+    if (rescans != 1) {
+        qCritical() << "One Rescan tap requested" << rescans << "scans";
+        return false;
+    }
+    if (!waitFor([&] {
+            return !view->isScanning() && window.libraryContains(book)
+                    && (source.isEmpty() || window.libraryContains(added));
+        })) {
+        qCritical() << "Rescan did not index both books";
+        return false;
+    }
+    // A manual smoke test can use an existing library. Only CTest supplies
+    // a second fixture and an isolated writable folder.
+    if (source.isEmpty())
+        return true;
+    view->openBook(added);
+    const auto ready = [&] {
+        auto *reader = window.readerWindow();
+        return reader && reader->readyForPresentation() && !reader->automation().busy();
+    };
+    if (!waitFor(ready)) {
+        qCritical() << "The newly indexed book did not open";
+        return false;
+    }
+    const auto position = [&] {
+        return window.readerWindow()->automation().inspect().value("position").toString();
+    };
+    const auto initial = position();
+    window.readerWindow()->automation().scriptedPageButton(1);
+    if (!waitFor([&] { return ready() && !position().isEmpty() && position() != initial; })) {
+        qCritical() << "The newly indexed book did not advance";
+        return false;
+    }
+    const auto turned = position();
+    window.closeBook();
+    if (!waitFor([&] { return window.idle() && start->libraryShown(); })
+        || window.savedState(added).value("position").toString() != turned) {
+        qCritical() << "The newly indexed book did not save its position";
+        return false;
+    }
+    // The sleep check needs the original book to be the only read book.
+    emit start->markUnreadRequested(added);
+    return true;
+}
+
+bool requestLibraryExit(Window &window)
+{
+    auto *start = window.findChild<shell::StartScreen *>();
+    if (!start || !start->libraryShown())
+        return false;
+    auto *view = start->library();
+    auto *more = view->findChild<QAbstractButton *>("libraryMore");
+    if (!more)
         return false;
     more->click();
     auto *exit = view->findChild<QAbstractButton *>("libraryMoreExit");
@@ -551,7 +641,7 @@ bool checkReaderInput(Window &window)
         if (!page.slotContents[2].text.contains("44"))
             return false;
     }
-    auto *start = window.findChild<standalone::StartScreen *>();
+    auto *start = window.findChild<shell::StartScreen *>();
     auto *libraryKeyboard =
             start ? start->library()->findChild<QWidget *>("widgetKeyboard") : nullptr;
     if (!libraryKeyboard || !libraryKeyboard->isHidden())
@@ -590,6 +680,19 @@ bool checkReaderInput(Window &window)
         qCritical() << "Reader did not hand off to its sleep view";
         return false;
     }
+    // Complete an update while the reader is asleep. The exit dialog belongs
+    // to the host, outside the rotated reader canvas.
+    ui::ChoiceModal ready(
+            &window,
+            { strings::get("about.reader_update_ready"), strings::get("about.update_title"), {} },
+            { strings::get("about.update_not_now"), "updateLater" },
+            { strings::get("reader.exit"), "exitAfterUpdate" });
+    ready.show();
+    ready.raise();
+    ready.fitCard();
+    const bool sleepCovered = window.childAt(window.rect().center()) != sleepView;
+    if (sleepCovered)
+        qCritical() << "Update dialog covered the Kindle sleep screen";
     pointer.send(QEvent::MouseButtonDblClick, 2000);
     pointer.send(QEvent::MouseButtonRelease, 2050);
     window.simulatePowerEvent("outOfScreenSaver");
@@ -625,6 +728,17 @@ bool checkReaderInput(Window &window)
         QApplication::sendEvent(target, &release);
         return waitFor([&] { return pageNumber() == expectedPage; });
     };
+    QElapsedTimer settle;
+    settle.start();
+    if (!ready.isVisible() || !turn(Qt::Key_PageDown, wakePage)
+        || !waitFor([&] { return pageNumber() != wakePage || settle.elapsed() >= 200; })
+        || pageNumber() != wakePage) {
+        qCritical() << "Page key reached the reader behind the update dialog";
+        return false;
+    }
+    ready.hide();
+    if (sleepCovered)
+        return false;
     if (!turn(Qt::Key_PageDown, wakePage + 1)) {
         qCritical() << "Page key did not advance the reader after wake";
         return false;

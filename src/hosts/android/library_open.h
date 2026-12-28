@@ -10,11 +10,12 @@ public:
     struct Selection
     {
         QString key, position;
+        QString fingerprint{};
     };
 
-    qint64 begin(QString key, QString position)
+    qint64 begin(QString key, QString position, QString fingerprint = {})
     {
-        requested = { std::move(key), std::move(position) };
+        requested = { std::move(key), std::move(position), std::move(fingerprint) };
         return ++generation;
     }
 
@@ -26,6 +27,19 @@ public:
     }
 
     void cancel() { requested = {}; }
+
+    enum class Back { CancelCopy, CloseReader, Exit };
+
+    Back back(bool readerIdle, bool opening)
+    {
+        // The provider can still be copying while the reader is idle.
+        if (!requested.key.isEmpty()) {
+            cancel();
+            return Back::CancelCopy;
+        }
+        // A direct launch can still be waiting for its first paint.
+        return readerIdle && !opening ? Back::Exit : Back::CloseReader;
+    }
 
 private:
     Selection requested;

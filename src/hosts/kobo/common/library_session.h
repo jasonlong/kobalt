@@ -1,31 +1,57 @@
 #pragma once
-#include "hosts/standalone/reader.h"
+#include "book_menu.h"
+#include "reading_cpus.h"
+#include "hosts/shared/reader_lifecycle_controller.h"
 #include "library/library_store.h"
 #include <QWidget>
 #include <functional>
 #include <memory>
+#include <utility>
 
 class QStackedWidget;
 
 namespace kobalt {
-namespace standalone {
+namespace shell {
 class StartScreen;
 }
 
 namespace nickel {
-// Standalone Mode's Library, shown as a page of Nickel's view stack. It opens
-// book files directly, like the standalone apps: no Nickel volume, no Nickel
-// progress and no reading sessions in Nickel's database. It shares Kobalt's
-// profile, so settings, positions and annotations stay the same in both
-// modes. A book's reader replaces the Library inside the session, as it does
-// in the standalone apps' windows.
+// A local book can be the first book after startup or USB. The opening
+// worker prepares the same dictionaries as a book opened through Nickel.
+struct LibraryDictionaries
+{
+    QString directory;
+    std::function<void()> prepared;
+
+    void bind(ReaderLifecycleController &controller) const
+    {
+        if (directory.isEmpty())
+            return;
+        controller.setUserDictionaryDirectory(directory);
+        // A cancelled or failed opening must leave the next one eligible.
+        QObject::connect(&controller, &ReaderLifecycleController::opened, &controller,
+                         [&controller, done = prepared]() mutable {
+                             controller.setUserDictionaryDirectory({});
+                             if (done)
+                                 std::exchange(done, {})();
+                         });
+    }
+};
+
+// The Library is a page in Nickel's view stack. Local documents open inside
+// the page. A book from My Books must go through Nickel's own opening action.
 class LibrarySession final : public QWidget
 {
     Q_OBJECT
 public:
     LibrarySession(storage::Paths paths, EngineFontInputs fonts, QString placeholder,
-                   std::function<ReaderHostServices()> services, QString root);
+                   std::function<ReaderHostServices()> services, QString root,
+                   library::Scanner::Catalogue catalogue = {},
+                   LibraryDictionaries dictionaries = {});
     ~LibrarySession() override;
+
+    std::function<bool(const QString &identity)> canOpenLockedBook;
+    std::function<bool(const QString &identity, LibraryOpening opening)> openNativeBook;
 
     ReaderWindow *reader() const { return controller.window(); }
 
@@ -34,6 +60,9 @@ public:
     bool reading() const { return controller.reading(); }
 
     bool idle() const { return controller.idle(); }
+
+    // A Nickel book reset saved data but no reader could show it.
+    void showRecoveryNotice(ReaderNotice notice);
 
     // Between Nickel's sleep and wake.
     bool sleeping() const { return asleep; }
@@ -56,7 +85,8 @@ public:
     void wake();
     // Closes an open book and saves the library, then runs `done`. Used for
     // Exit Kobalt, USB and shutdown.
-    void finish(std::function<void()> done);
+    using CloseReason = ReaderLifecycleController::CloseReason;
+    void finish(std::function<void()> done, CloseReason reason = CloseReason::Interactive);
 
 signals:
     // The session finished and can be deleted.
@@ -67,16 +97,20 @@ protected:
     void showEvent(QShowEvent *event) override;
 
 private:
-    standalone::ReaderController controller;
+    ReadingCpus cpus;
+    ReaderLifecycleController controller;
     library::Store store;
     QString root, openedKey;
     QStackedWidget *stack = nullptr;
-    standalone::StartScreen *start = nullptr;
+    shell::StartScreen *start = nullptr;
+    QWidget *switchFrame = nullptr;
     std::function<void()> afterClose;
+    std::function<bool()> libraryEnabled;
     bool failed = false, asleep = false;
     // The Library returned when the book hid, before its engine drained.
     bool returnedEarly = false;
-    void openBook(const QString &path, const QString &position = {});
+    bool openBook(const QString &path, const QString &position = {},
+                  const QString &fingerprint = {});
     void closed();
     // Shows the Library in the session's stack, in the book's theme.
     void showLibrary();

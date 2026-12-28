@@ -1,4 +1,5 @@
 #include "home_sleep_screen.h"
+#include "native_cover_cache.h"
 #include "native_symbol.h"
 #include "kobalt_logo.h"
 #include <QPainter>
@@ -7,15 +8,13 @@
 #include "reader_environment.h"
 #include "native_ui.h"
 #include "window_presentation.h"
-#include "app/reader/views/sleep_screen.h"
+#include "app/reader/sleep/sleep_screen.h"
 #include "reading/sleep_status.h"
 #include "render/sleep_paint.h"
 #include "storage/sleep_snapshot.h"
 #include "support/diagnostics.h"
 #include "support/main_thread.h"
 #include "support/percentage_text.h"
-#include <QFile>
-#include <QImageReader>
 #include <QApplication>
 #include <QWidget>
 #include <QEvent>
@@ -24,24 +23,6 @@
 
 namespace kobalt::nickel {
 namespace {
-// Nickel's cache of full-screen covers, found by the book's image id. Nickel
-// names the two folders after Qt 4's string hash of the id.
-QString nativeCoverPath(const QString &imageId)
-{
-    if (imageId.isEmpty())
-        return {};
-    uint hash = 0;
-    for (const char byte : imageId.toUtf8()) {
-        hash = (hash << 4) + static_cast<unsigned char>(byte);
-        hash ^= (hash & 0xf0000000) >> 23;
-        hash &= 0x0fffffff;
-    }
-    return QStringLiteral("/mnt/onboard/.kobo-images/%1/%2/%3 - N3_FULL.parsed")
-            .arg(hash & 0xff)
-            .arg((hash & 0xff00) >> 8)
-            .arg(imageId);
-}
-
 struct NativeBook
 {
     QString title, author, imageId;
@@ -72,21 +53,6 @@ QImage nativeScreen()
             return widget->grab().toImage().convertToFormat(QImage::Format_RGB32);
         }
     return {};
-}
-
-// Decodes no larger than the screen needs.
-QImage readCover(const QString &path, QSize screen)
-{
-    QFile file(path);
-    if (path.isEmpty() || !file.open(QIODevice::ReadOnly) || file.size() > 20 * 1024 * 1024)
-        return {};
-    QImageReader reader(&file);
-    const QSize size = reader.size();
-    if (size.isEmpty() || size.width() > 8192 || size.height() > 8192)
-        return {};
-    if (size.width() > screen.width() || size.height() > screen.height())
-        reader.setScaledSize(size.scaled(screen, Qt::KeepAspectRatio));
-    return reader.read();
 }
 
 } // namespace
@@ -376,7 +342,7 @@ void HomeSleepScreen::privateFrame(bool powerOff, bool libraryLogo, const QJsonO
         snapshot.statusOnly = true;
         auto &image = snapshot.image;
         const QPoint middle(image.width() / 2, image.height() / 2);
-        const auto logo = standalone::logo(qRound(qMin(image.width(), image.height()) * 0.15),
+        const auto logo = libraryTab::logo(qRound(qMin(image.width(), image.height()) * 0.15),
                                            powerOff ? Qt::white : Qt::black);
         QPainter painter(&image);
         painter.drawImage(middle - QPoint(logo.width() / 2, logo.height() / 2), logo);
@@ -470,7 +436,8 @@ bool HomeSleepScreen::prepareHomeScreen(bool powerOff, const QString &requestedI
         book.author = bookVolume.value("Attribution").toString();
         book.imageId = bookVolume.value("ImageId", bookVolume.value("ImageID")).toString();
         if (identity == nativeIdentity)
-            book.percent = nativeSleepPercent(volume.value("ReadStatus"), volume.value("___PercentRead"));
+            book.percent =
+                    nativeSleepPercent(volume.value("ReadStatus"), volume.value("___PercentRead"));
     }
     if (fromLibrary && library.book) {
         const auto details = library.book(identity);
@@ -479,7 +446,6 @@ bool HomeSleepScreen::prepareHomeScreen(bool powerOff, const QString &requestedI
         book.percent = details.percent;
     }
     sleep::Snapshot shot;
-    shot.orientation = Qt::PortraitOrientation;
     shot.dark = preferences.object.value("dark_mode").toBool(false);
     shot.design = look.design;
     shot.tile = look.tile;
@@ -519,8 +485,10 @@ bool HomeSleepScreen::prepareHomeScreen(bool powerOff, const QString &requestedI
             }
         }
     } else if (look.mode == sleep::Mode::Cover) {
-        const auto cover = fromLibrary ? (library.cover ? library.cover(identity, size) : QImage())
-                                       : readCover(nativeCoverPath(book.imageId), size);
+        const auto cover = fromLibrary
+                ? (library.cover ? library.cover(identity, size) : QImage())
+                : readNativeSleepCover(nativeCoverPath(book.imageId, QStringLiteral("N3_FULL")),
+                                       size);
         if (!cover.isNull()) {
             shot.image = sleep::coverBackground(cover, size);
             shot.coverArea = sleep::coverArea(cover.size(), size);
@@ -604,8 +572,59 @@ void HomeSleepScreen::persistPowerOff(const QString &identity)
     shutdownBackdrop = {};
 }
 
+BatteryTracker::State HomeSleepScreen::activity() const
+{
+    using State = BatteryTracker::State;
+    if (readerView)
+        return State::BuiltIn;
+    if (storeView)
+        return State::Store;
+    return homeView ? State::Home : State::Other;
+}
+
+void HomeSleepScreen::trackView(QWidget *widget, bool visible)
+{
+    const auto previous = activity();
+    if (!visible) {
+        if (readerView == widget)
+            readerView.clear();
+        if (homeView == widget)
+            homeView.clear();
+        if (storeView == widget)
+            storeView.clear();
+    } else {
+        const auto object = widget->objectName();
+        const auto matches = [&](const char *name) {
+            return widget->inherits(name) || object == QLatin1String(name);
+        };
+        if (matches("ReadingView"))
+            readerView = widget;
+        else if (matches("HomePageView"))
+            homeView = widget;
+        else if (matches("WebStoreView") || matches("StoreView") || matches("DiscoverView"))
+            storeView = widget;
+    }
+    if (activityChanged && previous != activity())
+        activityChanged();
+}
+
+void HomeSleepScreen::observeActivity(std::function<void()> changed)
+{
+    // Seed once if Nickel already has a page open. Follow its own view events
+    // thereafter, without querying a controller or polling the widget tree.
+    for (auto *window : QApplication::topLevelWidgets())
+        if (window->isVisible() && window->inherits("MainWindowView"))
+            for (auto *view : window->findChildren<QWidget *>())
+                if (view->isVisible())
+                    trackView(view, true);
+    activityChanged = std::move(changed);
+}
+
 bool HomeSleepScreen::eventFilter(QObject *object, QEvent *event)
 {
+    if (activityChanged && (event->type() == QEvent::Show || event->type() == QEvent::Hide)
+        && object->isWidgetType())
+        trackView(static_cast<QWidget *>(object), event->type() == QEvent::Show);
     if (poweredOff && event->type() == QEvent::Show && object->inherits("AbstractPowerView"))
         present();
     return false;
@@ -627,6 +646,13 @@ void HomeSleepScreen::setFontSource(ReaderEnvironment &environment, std::functio
 
 void HomeSleepScreen::composeHome()
 {
+    // Nickel can turn its power view upright. Keep the original direction
+    // through a cancelled wake or a later power-off.
+    if (homeOrientation == Qt::PrimaryOrientation) {
+        const auto *screen = QGuiApplication::primaryScreen();
+        homeOrientation = screen ? screen->orientation() : Qt::PortraitOrientation;
+    }
+    snapshot.orientation = homeOrientation;
     reader::portraitSleepSnapshot(snapshot);
     if (prepareFonts && prepareFonts())
         fontBackdrop = snapshot;
@@ -670,6 +696,7 @@ void HomeSleepScreen::present()
 void HomeSleepScreen::clear()
 {
     statusChosen = false;
+    homeOrientation = Qt::PrimaryOrientation;
     clearFrame();
 }
 
@@ -686,9 +713,13 @@ void HomeSleepScreen::clearFrame()
 
 void HomeSleepScreen::updateBattery()
 {
-    if (snapshot.image.isNull() || poweredOff)
+    if (poweredOff || (snapshot.image.isNull() && !batteryChanged))
         return;
     const auto battery = nativeReaderBattery();
+    if (batteryChanged)
+        batteryChanged(battery);
+    if (snapshot.image.isNull())
+        return;
     // The sleep screen only shows the percentage while charging or fully charged.
     if (battery.charging == paintedBattery.charging
         && battery.fullyCharged == paintedBattery.fullyCharged

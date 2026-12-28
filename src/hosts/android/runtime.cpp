@@ -3,8 +3,7 @@
 #include "reading/open_request.h"
 #include "support/main_thread.h"
 #include "ui/style/private_text.h"
-#include <QGuiApplication>
-#include <QInputMethod>
+#include <QCoreApplication>
 #include <QJniObject>
 #include <QJniEnvironment>
 #include <QPointer>
@@ -15,7 +14,7 @@
 
 namespace {
 QPointer<QObject> owner;
-std::function<void(QString, qint64)> bookOpened;
+kobalt::android::BookOpened bookOpened;
 std::function<void(int, int)> volumeButton;
 std::function<void(QString, QString)> chosenFolder;
 std::function<void(QSize, QMargins, int)> resizedSurface;
@@ -23,8 +22,7 @@ std::atomic<bool> pageButtonsAvailable{ false };
 } // namespace
 
 namespace kobalt::android {
-void setCallbacks(QObject *receiver, std::function<void(QString, qint64)> openBook,
-                  std::function<void(int, int)> turnPage,
+void setCallbacks(QObject *receiver, BookOpened openBook, std::function<void(int, int)> turnPage,
                   std::function<void(QString, QString)> folderChosen,
                   std::function<void(QSize, QMargins, int)> surfaceResized)
 {
@@ -67,6 +65,15 @@ void chooseResourceFolder(int kind, bool clear)
     });
 }
 
+QString syncFilename(const QString &path)
+{
+    const QJniObject context = QNativeInterface::QAndroidApplication::context();
+    return context
+            .callObjectMethod("syncFilename", "(Ljava/lang/String;)Ljava/lang/String;",
+                              QJniObject::fromString(path).object<jstring>())
+            .toString();
+}
+
 void configureOpeningResources(OpenRequest &request)
 {
     // Materialize the selected document trees before the engine discovers
@@ -89,11 +96,7 @@ void configureOpeningResources(OpenRequest &request)
         }
         return resources(sizes, font, std::move(rejected));
     };
-    const QJniObject context = QNativeInterface::QAndroidApplication::context();
-    request.syncFilename =
-            context.callObjectMethod("syncFilename", "(Ljava/lang/String;)Ljava/lang/String;",
-                                     QJniObject::fromString(request.path).object<jstring>())
-                    .toString();
+    request.syncFilename = syncFilename(request.path);
     // An absent legacy name must not silently identify the internal hashed filename.
     if (request.syncFilename.isNull())
         request.syncFilename = QStringLiteral("");
@@ -113,6 +116,12 @@ void openLibraryBook(const QString &uri, const QString &destination, qint64 size
 void supersedeBookRequest()
 {
     QNativeInterface::QAndroidApplication::context().callMethod<void>("supersedeBookRequest");
+}
+
+bool cancelPendingImport()
+{
+    return QNativeInterface::QAndroidApplication::context().callMethod<jboolean>(
+            "cancelPendingImport");
 }
 
 void setPageButtonsAvailable(bool available)
@@ -217,16 +226,6 @@ Battery battery()
             QNativeInterface::QAndroidApplication::context().callMethod<jint>("readerBattery");
     return { value < 0 ? -1 : value % 256, value >= 256 };
 }
-
-void showKeyboard()
-{
-    QGuiApplication::inputMethod()->show();
-}
-
-void hideKeyboard()
-{
-    QGuiApplication::inputMethod()->hide();
-}
 } // namespace kobalt::android
 
 extern "C" JNIEXPORT void JNICALL Java_org_kobalt_android_KobaltActivity_openBook(
@@ -236,8 +235,17 @@ extern "C" JNIEXPORT void JNICALL Java_org_kobalt_android_KobaltActivity_openBoo
         return;
     const auto path = QJniObject(value).toString();
     QMetaObject::invokeMethod(qApp, [path, request, generation, activity = QJniObject(activity)] {
-        if (owner && bookOpened && activity.callMethod<jboolean>("currentBookRequest", generation))
-            bookOpened(path, request);
+        if (!owner || !bookOpened
+            || !activity.callMethod<jboolean>("currentBookRequest", generation))
+            return;
+        auto finish = [activity, generation](bool accept) {
+            return bool(activity.callMethod<jboolean>("finishBookRequest", generation,
+                                                      jboolean(accept)));
+        };
+        if (!request && !path.isEmpty())
+            bookOpened(path, request, finish);
+        else if (finish(true))
+            bookOpened(path, request, {});
     });
 }
 

@@ -6,8 +6,30 @@
 
 namespace kobalt::update {
 bool hasUpdateApi();
-enum class Operation { Check, Update, Prepare, Start, Accept, Recover, FinishMigration };
-enum class State { Failed, Current, Available, Restart, Trial, Recovered, Done };
+bool hasTrialApi();
+enum class Operation {
+    Check,
+    Update,
+    Prepare,
+    VerifyRestart,
+    Start,
+    Accept,
+    Recover,
+    Uninstall,
+    FinishMigration
+};
+enum class State {
+    Failed,
+    StorageFailed,
+    NoSpace,
+    RecoveryRequired,
+    Current,
+    Available,
+    Restart,
+    Trial,
+    Recovered,
+    Done
+};
 
 struct Result
 {
@@ -15,6 +37,7 @@ struct Result
     QString detail;
     QString releaseId;
     bool retryDownload = false;
+    QString returnTicket{}; // Only a successful Accept may return the trial's ticket.
 };
 
 // Called off the GUI thread with exclusive access to the reader profile.

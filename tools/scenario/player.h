@@ -41,6 +41,9 @@ struct Host
     // Whether the reader's rotation choices turn the screen. Optional;
     // scenarios that need it are skipped without it.
     std::function<bool()> rotation;
+    // Whether Kobalt draws the sleep screen of this device. Optional;
+    // scenarios that need it are skipped when it does not.
+    std::function<bool()> sleepScreens;
     // The window that receives input for `point` in `widget`, and the point in
     // that window. Input goes through the window system, as real input does.
     std::function<QPair<QWindow *, QPointF>(QWidget *widget, const QPoint &point)> locate;
@@ -86,13 +89,36 @@ struct Options
     double repeatScale = 1;
     // The key of the book that is already open, if any.
     QString openBook;
-    // Called as each scenario starts, for a run that someone watches.
-    std::function<void(const QString &id)> started;
+    // Whether the host reads and writes the scratch profile. A run that needs
+    // it plays nothing without it.
+    bool scratchProfile = false;
+    // Without a filter, also runs the device checks. They come after every
+    // timed scenario, so they cannot change a timing.
+    bool checks = false;
+    // Called before each scenario, and with its result after it. Neither
+    // counts towards the scenario's own time. False stops the run before
+    // any action when the host cannot record the start.
+    std::function<bool(const QString &id)> started;
+    std::function<void(const QJsonObject &result)> finished;
+    // Whether the host is closing. The run then ends without a result for the
+    // scenario that was interrupted. Optional.
+    std::function<bool()> closing;
 };
+
+// The filter, repetitions and device checks that a scenario file asks for. The
+// host fills in the rest.
+Options fileOptions(const QJsonObject &file);
+
+// The default run, paired runs, device checks and timings that save settings
+// need a scratch profile. A filter that could name a check counts too.
+bool needsScratchProfile(const QJsonObject &file, const Options &options);
+
+// The scenarios of `file` that a run with these options plays, in order.
+QVector<QJsonObject> selected(const QJsonObject &file, const Options &options);
 
 // Runs the scenarios in `file`, a parsed scenario file, and returns one result
 // per scenario: its id, kind, paths, unit, fixture, status (`completed`,
-// `skipped` or `failed`), reason, samples and stages. Diagnostics must be
+// `skipped` or `failed`), duration_ms, reason, samples and stages. Diagnostics must be
 // active, because samples come from diagnostics events.
 QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Options &options = {});
 } // namespace kobalt::scenario

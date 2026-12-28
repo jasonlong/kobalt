@@ -9,7 +9,17 @@ namespace kobalt {
 // The controller owns publication access and loading. Each UI owns the widgets
 // used to show that work, and the viewport it reserves for the book.
 // Storage is a failure caused by saved data that cannot be read or moved aside.
-enum class OpeningFallback { Failure, Protected, Remembered, Storage };
+enum class OpeningFallback {
+    Failure,
+    Protected,
+    Remembered,
+    Storage,
+    Resources,
+    Backup,
+    FreshDatabase,
+    DatabaseWrite
+};
+enum class OpeningControls { Standard, Waiting, Slow };
 
 class ReaderOpeningView
 {
@@ -25,7 +35,8 @@ public:
     // Run after the first visible frame, before expensive opening work starts.
     virtual void afterFirstPaint(std::function<void()> callback) = 0;
     // Build the loading screen before showing it, or after a slow reopen.
-    virtual void prepareControls(const QJsonObject &preferences) = 0;
+    virtual void prepareControls(const QJsonObject &preferences,
+                                 OpeningControls controls = OpeningControls::Standard) = 0;
     // Replace temporary system faces after the bundled interface fonts load.
     virtual void refreshFonts() = 0;
     // The controller owns authorization and the native continuation.

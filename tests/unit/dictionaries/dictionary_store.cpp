@@ -1,3 +1,4 @@
+#include "dictionary_fixture.h"
 #include "dictionaries/manager.h"
 #include "dictionaries/stardict.h"
 #include "support/main_thread.h"
@@ -8,6 +9,8 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QThread>
 #include <atomic>
 #include <cstring>
@@ -22,79 +25,7 @@
 using namespace kobalt;
 
 namespace {
-void require(bool ok, const char *message)
-{
-    if (!ok)
-        qFatal("%s", message);
-}
-
-void le16(QByteArray &b, quint16 v)
-{
-    v = qToLittleEndian(v);
-    b.append(reinterpret_cast<char *>(&v), 2);
-}
-
-void le32(QByteArray &b, quint32 v)
-{
-    v = qToLittleEndian(v);
-    b.append(reinterpret_cast<char *>(&v), 4);
-}
-
-void be32(QByteArray &b, quint32 v)
-{
-    v = qToBigEndian(v);
-    b.append(reinterpret_cast<char *>(&v), 4);
-}
-
-void save(const QString &path, const QByteArray &bytes)
-{
-    QFile f(path);
-    require(f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size(), "write fixture");
-}
-
-QByteArray dictzip(const QByteArray &body)
-{
-    constexpr int chunk = 24;
-    QVector<QByteArray> blocks;
-    z_stream stream{};
-    require(deflateInit2(&stream, 6, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK,
-            "deflate init");
-    for (int at = 0; at < body.size(); at += chunk) {
-        QByteArray out(1024, '\0');
-        stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(body.constData() + at));
-        stream.avail_in = qMin(chunk, int(body.size()) - at);
-        stream.next_out = reinterpret_cast<Bytef *>(out.data());
-        stream.avail_out = out.size();
-        require(deflate(&stream, Z_FULL_FLUSH) == Z_OK, "deflate chunk");
-        out.resize(out.size() - stream.avail_out);
-        blocks.append(out);
-    }
-    QByteArray tail(64, '\0');
-    stream.next_in = nullptr;
-    stream.avail_in = 0;
-    stream.next_out = reinterpret_cast<Bytef *>(tail.data());
-    stream.avail_out = tail.size();
-    require(deflate(&stream, Z_FINISH) == Z_STREAM_END, "deflate finish");
-    tail.resize(tail.size() - stream.avail_out);
-    deflateEnd(&stream);
-    QByteArray extra("RA");
-    le16(extra, 6 + blocks.size() * 2);
-    le16(extra, 1);
-    le16(extra, chunk);
-    le16(extra, blocks.size());
-    for (const auto &block : blocks)
-        le16(extra, block.size());
-    QByteArray result = QByteArray::fromHex("1f8b0804000000000003");
-    le16(result, extra.size());
-    result += extra;
-    for (const auto &block : blocks) {
-        result += block;
-    }
-    result += tail;
-    le32(result, crc32(0, reinterpret_cast<const Bytef *>(body.constData()), body.size()));
-    le32(result, body.size());
-    return result;
-}
+using namespace test::dictionary;
 
 void replace16(QByteArray &bytes, int at, quint16 value)
 {
@@ -104,6 +35,171 @@ void replace16(QByteArray &bytes, int at, quint16 value)
 void replace32(QByteArray &bytes, int at, quint32 value)
 {
     qToLittleEndian(value, reinterpret_cast<uchar *>(bytes.data() + at));
+}
+
+// A Polish dictionary with a plain body, no language tag and a separate inflection index.
+void checkStarDict3(const QString &directory)
+{
+    require(QDir().mkpath(directory), "make StarDict 3 folder");
+    const auto prefix = directory + "/pl";
+    const QByteArray wall("<p>wall</p>"), city("<p>city</p>"), boat("<p>boat</p>");
+    const auto body = city + boat + wall;
+    QByteArray index;
+    const auto add = [&](const char *word, int offset, int size) {
+        index += word;
+        index += '\0';
+        be32(index, offset);
+        be32(index, size);
+    };
+    add("Łódź", 0, city.size());
+    add("łódź", city.size(), boat.size());
+    add("ściana", city.size() + boat.size(), wall.size());
+    QByteArray synonym("ścianą");
+    synonym += '\0';
+    be32(synonym, 2);
+    const auto metadata =
+            "StarDict's dict ifo file\nversion=3.0.0\nbookname=Polish\nwordcount=3\nsynwordcount=1\nidxfilesize="
+            + QByteArray::number(index.size()) + "\nsametypesequence=h\n";
+    save(prefix + ".idx", index);
+    save(prefix + ".syn", synonym);
+    save(prefix + ".dict", body);
+    save(prefix + ".ifo", metadata);
+    FolderDictionaries::prepare(directory);
+    {
+        FolderDictionaries folders(directory);
+        require(folders.choices().size() == 1, "StarDict 3 defaults to 32-bit offsets");
+        const auto definition = [&](const QString &word) {
+            return folders.lookup("book", word).html.toUtf8();
+        };
+        require(definition("Łódź") == city && definition("łódź") == boat,
+                "Exact Unicode spellings remain distinct");
+        require(definition("Ściana") == wall && definition("ŚCIANA") == wall,
+                "Capitalized headwords resolve lowercase Unicode entries");
+        require(definition("Ścianą") == wall && definition("ŚCIANĄ") == wall,
+                "Capitalized inflections resolve through the synonym index");
+        require(definition("sciana").isEmpty(), "Lookup must preserve accents");
+    }
+    save(prefix + ".dict", body.chopped(1));
+    FolderDictionaries::prepare(directory);
+    require(FolderDictionaries(directory).choices().isEmpty(),
+            "A truncated plain body invalidates the ready marker");
+    save(prefix + ".dict", body);
+    QString error;
+    for (const auto *bits : { "64", "16", "", "invalid" }) {
+        save(prefix + ".ifo", metadata + "idxoffsetbits=" + bits + '\n');
+        require(!StarDict::prepare(directory, "pl", &error), "Unsupported offset width accepted");
+    }
+    save(prefix + ".ifo", metadata + "idxoffsetbits=32\n");
+    save(prefix + ".dict.dz", dictzip(city + boat + "<p>WALL</p>"));
+    require(StarDict::prepare(directory, "pl", &error), qPrintable(error));
+    StarDict dictionary;
+    require(dictionary.open(directory, "pl", &error), qPrintable(error));
+    require(dictionary.lookup("Ściana").html == "<p>WALL</p>",
+            "Prefer the compressed body when both forms exist");
+}
+
+// Books and dictionaries can spell one word with different characters.
+void checkBookSpellings(const QString &directory)
+{
+    const QByteArray definition("<p>definition</p>");
+    const auto check = [&](const QString &id, const QString &headword,
+                           const QStringList &spellings) {
+        const auto folder = directory + '/' + id;
+        test::dictionary::singleEntry(folder, id, headword.toUtf8(), definition);
+        QString error;
+        require(StarDict::prepare(folder, id, &error), qPrintable(error));
+        StarDict dictionary;
+        require(dictionary.open(folder, id, &error), qPrintable(error));
+        for (const auto &spelling : spellings)
+            require(dictionary.lookup(spelling).html.toUtf8() == definition,
+                    qPrintable("No definition for " + spelling));
+    };
+    check("contraction", "don't",
+          { "don't", QString("don") + QChar(0x2019) + "t", QString("Don") + QChar(0x2019) + "t",
+            QString("don") + QChar(0x2018) + "t" });
+    check("accent", QString("caf") + QChar(0xe9),
+          { QString("cafe") + QChar(0x301), QString("Cafe") + QChar(0x301) });
+    check("ligature", "finding", { QString(QChar(0xfb01)) + "nding" });
+    check("joiner", "ordinary", { QString("ordi") + QChar(0x2060) + "nary" });
+    // The dictionary's own spelling still comes first.
+    check("curly", QString("don") + QChar(0x2019) + "t", { QString("don") + QChar(0x2019) + "t" });
+}
+
+// Dictionaries can list one word several times, for example once per part of speech.
+void checkRepeatedHeadwords(const QString &directory)
+{
+    require(QDir().mkpath(directory), "make repeated headword folder");
+    const auto prefix = directory + "/repeated";
+    const QByteArray animal("<p>animal</p>"), command("<p>command</p>"), other("<p>other</p>");
+    QByteArray index, synonyms;
+    const auto add = [&](const char *word, int offset, int size) {
+        index += word;
+        index += '\0';
+        be32(index, offset);
+        be32(index, size);
+    };
+    add("cat", 0, animal.size());
+    add("cat", animal.size(), command.size());
+    add("cats", animal.size() + command.size(), other.size());
+    for (const int entry : { 0, 1 }) {
+        synonyms += "kitty";
+        synonyms += '\0';
+        be32(synonyms, entry);
+    }
+    save(prefix + ".idx", index);
+    save(prefix + ".syn", synonyms);
+    save(prefix + ".dict", animal + command + other);
+    save(prefix + ".ifo",
+         "StarDict's dict ifo file\nversion=2.4.2\nwordcount=3\nsynwordcount=2\nidxfilesize="
+                 + QByteArray::number(index.size()) + "\nsametypesequence=h\n");
+    QString error;
+    require(StarDict::prepare(directory, "repeated", &error), qPrintable(error));
+    StarDict dictionary;
+    require(dictionary.open(directory, "repeated", &error), qPrintable(error));
+    const auto both = QString::fromUtf8(animal + "<hr/>" + command);
+    require(dictionary.lookup("cat").html == both && dictionary.lookup("Cat").html == both,
+            "Only one of the entries for a repeated headword was shown");
+    require(dictionary.lookup("kitty").html == both,
+            "Only one of the entries for an inflection was shown");
+    require(dictionary.lookup("cats").html.toUtf8() == other,
+            "A longer headword joined the entries before it");
+    require(QFile::resize(prefix + ".dict", animal.size()), "truncate repeated definitions");
+    require(dictionary.lookup("cat").html.toUtf8() == animal,
+            "A damaged later entry hid the first entry");
+    require(!dictionary.lookup("cats").error.isEmpty(), "A damaged definition gave no error");
+}
+
+// An inflection with the spelling in the book comes before a headword in another case.
+void checkInflectionBeforeCase(const QString &directory)
+{
+    require(QDir().mkpath(directory), "make inflection order folder");
+    const auto prefix = directory + "/order";
+    const QByteArray help("<p>help</p>"), illness("<p>illness</p>");
+    QByteArray index("aid\0", 4), synonym("aids\0", 5);
+    be32(index, 0);
+    be32(index, help.size());
+    index += QByteArray("AIDS\0", 5);
+    be32(index, help.size());
+    be32(index, illness.size());
+    be32(synonym, 0);
+    save(prefix + ".idx", index);
+    save(prefix + ".syn", synonym);
+    save(prefix + ".dict", help + illness);
+    save(prefix + ".ifo",
+         "StarDict's dict ifo file\nversion=2.4.2\nwordcount=2\nsynwordcount=1\nidxfilesize="
+                 + QByteArray::number(index.size()) + "\nsametypesequence=h\n");
+    QString error;
+    require(StarDict::prepare(directory, "order", &error), qPrintable(error));
+    StarDict dictionary;
+    require(dictionary.open(directory, "order", &error), qPrintable(error));
+    const auto finds = [&](const char *word, const QByteArray &html) {
+        return dictionary.lookup(word).html.toUtf8() == html;
+    };
+    require(finds("aids", help), "A headword in another case hid the exact inflection");
+    require(finds("AIDS", illness), "The exact headword did not come first");
+    require(finds("Aid", help), "A headword in another case was not found");
+    require(finds("Aids", illness),
+            "A headword in another case did not come before an inflection in another case");
 }
 
 void checkDictzip(const QString &directory, const QByteArray &body)
@@ -333,6 +429,11 @@ public:
     QString language;
 
     void setLanguage(const QString &value) override { language = value; }
+
+    QString preferredDictionary(const QString &value) const override
+    {
+        return value == "pl" ? QStringLiteral("native") : QString();
+    }
 
     QVector<DictionaryChoice> choices() const override { return { { "native", "Native" } }; }
 
@@ -594,18 +695,14 @@ int main(int argc, char **argv)
             "<p>A domesticated animal with a definition crossing compressed chunks.</p>"),
             second("<p>\xd9\x83\xd8\xaa\xd8\xa7\xd8\xa8</p>");
     checkDictzip(temp.path() + "/dictzip-validation", first + second);
+    checkStarDict3(temp.path() + "/stardict3");
+    checkBookSpellings(temp.path() + "/spellings");
+    checkRepeatedHeadwords(temp.path() + "/repeated");
+    checkInflectionBeforeCase(temp.path() + "/inflection-order");
     {
         const auto folder = temp.path() + "/phrase";
-        require(QDir().mkpath(folder), "make phrase dictionary directory");
         const QByteArray definition("<p>A frozen dessert.</p>");
-        QByteArray index("ice cream\0", 10);
-        be32(index, 0);
-        be32(index, definition.size());
-        save(folder + "/phrase.idx", index);
-        save(folder + "/phrase.dict.dz", dictzip(definition));
-        save(folder + "/phrase.ifo",
-             "StarDict's dict ifo file\nversion=2.4.2\nwordcount=1\nidxfilesize="
-                     + QByteArray::number(index.size()) + "\nsametypesequence=h\n");
+        test::dictionary::singleEntry(folder, "phrase", "ice cream", definition);
         QString error;
         require(StarDict::prepare(folder, "phrase", &error), qPrintable(error));
         StarDict dictionary;
@@ -630,6 +727,9 @@ int main(int argc, char **argv)
         require(combined.lookup("another-book", "ice cream").dictionaryId == "folder:phrase",
                 "Folder dictionary not available beside downloads");
         FolderDictionaries mixed(folder, std::make_unique<NativeChoice>());
+        require(mixed.preferredDictionary("pl") == "native"
+                        && mixed.preferredDictionary("en").isEmpty(),
+                "Folder dictionaries preserve the Kindle default for the requested language");
         mixed.setLanguage("en-GB");
         require(mixed.lookup("native-book", "ice cream").language == "en-GB",
                 "Folder dictionaries forward the book language to Nickel");
@@ -681,6 +781,9 @@ int main(int argc, char **argv)
         require(QFile::remove(folder + "/phrase.ifo"), "Remove selected dictionary fixture");
         FolderDictionaries removed(folder);
         require(removed.choices().isEmpty(), "Removed dictionary remained selectable");
+        require(removed.lookup("book", "ice cream").error
+                        == strings::get("dictionaries.no_dictionary_installed"),
+                "A lookup without dictionaries does not say that none is installed");
     }
     QByteArray idx("CAT\0", 4);
     be32(idx, first.size());
@@ -700,7 +803,9 @@ int main(int argc, char **argv)
     files["en-en.idx"] = idx;
     files["en-en.syn"] = syn;
     files["en-en.dict.dz"] = dictzip(first + second);
-    files["LICENSE"] = "Fixture license";
+    files["README.txt"] = "Installation instructions";
+    files["notes.txt"] = "Extra notes";
+    files["LICENSE"] = QByteArray(20000, 'L');
     files["ATTRIBUTION"] =
             "This dictionary is distributed under CC-BY-SA-4.0.\nhttps://license.example\n\n"
             "It is built from the following sources:\n\n"
@@ -755,10 +860,17 @@ int main(int argc, char **argv)
             "Lookup source summary must name projects once and omit license and import details");
     require(dictionary.lookup("absent").source == dictionary.lookup("cat").source,
             "Missing definitions retain their dictionary source summary");
-    QFile attribution(root + "/en-en/ATTRIBUTION");
-    require(attribution.open(QIODevice::ReadOnly) && attribution.readAll() == files["ATTRIBUTION"],
-            "Compact source display must preserve the full attribution file");
-    attribution.close();
+    const QDir installed(root + "/en-en");
+    for (const auto *name : { "README.txt", "notes.txt", "LICENSE", "ATTRIBUTION" })
+        require(!installed.exists(name), "Dictionary notices must not appear as documents");
+    QFile notices(installed.filePath("notices.json"));
+    require(notices.open(QIODevice::ReadOnly), "Open dictionary notices");
+    const auto metadata = QJsonDocument::fromJson(notices.readAll()).object();
+    notices.close();
+    require(metadata.value("license").toString().toUtf8() == files["LICENSE"]
+                    && metadata.value("attribution").toString().toUtf8() == files["ATTRIBUTION"],
+            "Preserve the complete license and attribution in dictionary metadata");
+    require(notices.remove(), "Simulate an older installation with separate credits");
     save(root + "/en-en/ATTRIBUTION",
          "It is built from the following sources:\n  * custom: A <credit> & partner\n");
     StarDict escaped;
@@ -835,6 +947,62 @@ int main(int argc, char **argv)
         require(manager.choices().isEmpty() && !manager.installed("en-en"), "removed catalog");
         require(manager.installedSizes().isEmpty() && manager.selectedDictionary("book").isEmpty(),
                 "removed dictionary has no storage or default badge");
+    }
+    {
+        // A removal can stop halfway, here at a folder that cannot be changed.
+        // The files that are left must not block a new installation.
+        require(DictionaryManager::installArchive(root, entry, archive, &error), qPrintable(error));
+        const auto locked = [&](const QString &directory, QFile::Permissions extra) {
+            return QFile::setPermissions(root + '/' + directory + "/locked",
+                                         QFile::ReadOwner | QFile::ExeOwner | extra);
+        };
+        QFile left(root + "/en-en/locked/left");
+        require(QDir(root + "/en-en").mkdir("locked") && left.open(QIODevice::WriteOnly)
+                        && locked("en-en", {}),
+                "Create a folder that stops the removal");
+        left.close();
+        DictionaryManager manager(root, std::make_unique<Empty>());
+        require(manager.remove("en-en", &error), qPrintable(error));
+        QElapsedTimer timer;
+        timer.start();
+        while (manager.removingIds().contains(entry.id) && timer.elapsed() < 10000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        require(!manager.installed("en-en"), "A partly removed dictionary counted as installed");
+        if (!locked(".remove-en-en/kobalt-dictionary", QFile::WriteOwner))
+            locked("en-en", QFile::WriteOwner);
+        require(DictionaryManager::installArchive(root, entry, archive, &error)
+                        && manager.installed("en-en"),
+                "An interrupted removal blocked a new installation");
+        require(!QFileInfo::exists(root + "/.remove-en-en"),
+                "The installation kept the files of the interrupted removal");
+        require(QDir(root + "/en-en").removeRecursively(), "Remove the dictionary fixture");
+    }
+    {
+        QFile backup(root + "/.remove-en-en/kobalt-dictionary/own.ifo");
+        require(QDir(root).mkpath(".remove-en-en/kobalt-dictionary")
+                        && backup.open(QIODevice::WriteOnly),
+                "Create a hidden backup");
+        backup.close();
+        require(DictionaryManager::installArchive(root, entry, archive, &error) && backup.exists(),
+                "Installing a dictionary deleted a backup");
+        DictionaryManager manager(root, std::make_unique<Empty>());
+        require(manager.remove(entry.id, &error), qPrintable(error));
+        QElapsedTimer timer;
+        timer.start();
+        while (manager.removingIds().contains(entry.id) && timer.elapsed() < 10000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        require(!QFileInfo::exists(root + "/en-en") && backup.exists(),
+                "Removing a dictionary failed or deleted a backup");
+    }
+    {
+        // Readers can put their own dictionaries in the same folder, under any name.
+        QFile own(root + "/en-en/own.ifo");
+        require(QDir(root).mkdir("en-en") && own.open(QIODevice::WriteOnly),
+                "Create a custom dictionary");
+        own.close();
+        require(!DictionaryManager::installArchive(root, entry, archive, &error) && own.exists(),
+                "An installation replaced a custom dictionary");
+        require(QDir(root + "/en-en").removeRecursively(), "Remove the custom dictionary");
     }
     {
         const auto orderedRoot = temp.path() + "/ordered";
@@ -974,6 +1142,12 @@ int main(int argc, char **argv)
         require(index.open(QIODevice::ReadOnly), "Catalog index");
         const auto head = index.read(264).split('\0').first();
         require(!real.lookup(QString::fromUtf8(head)).html.isEmpty(), "Catalog lookup");
+        if (id == "pl-pl") {
+            const auto wall = real.lookup("ściana").html;
+            require(!wall.isEmpty() && real.lookup("Ściana").html == wall
+                            && real.lookup("Ścianą").html == wall,
+                    "Polish catalogue headword and inflection must match after capitalization");
+        }
     }
     qInfo("PASS: checksums, cancellation, atomic install, compressed lookup, inflections, Unicode, selection, removal, malformed indexes");
 }

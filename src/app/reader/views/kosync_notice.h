@@ -1,5 +1,5 @@
 #pragma once
-#include "ui/dialogs/modals.h"
+#include "ui/dialogs/notice_modal.h"
 #include <QTimer>
 
 namespace kobalt::reader {
@@ -7,7 +7,7 @@ class KosyncNotice final : public ui::NoticeModal
 {
 public:
     explicit KosyncNotice(QWidget *parent);
-    void complete();
+    void complete(const QString &message = {});
 
     bool completing() const { return successTimer.isActive(); }
 

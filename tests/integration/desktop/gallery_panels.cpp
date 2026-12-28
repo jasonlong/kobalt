@@ -1,3 +1,9 @@
+#include "ui/controls/text.h"
+#include "app/reader/window/save_error_view.h"
+#include "app/reader/window/opening.h"
+#include "app/messages/recovery_message.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -20,7 +26,7 @@ void ScreenshotTests::widgetKeyboard()
     Fixture fixture(dark, false, true);
     QVERIFY(fixture.prepared);
     selectPreview(fixture, preset);
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     auto *view = start->library();
     QTRY_VERIFY(view->isVisible() && view->width() > 600);
     view->findChild<QPushButton *>("librarySearch")->click();
@@ -431,6 +437,13 @@ void ScreenshotTests::loadingScreens()
     logo->window()->show();
     logo->window()->raise();
     QVERIFY(capture(fixture, name + "-loading-logo-splash", logo->window()));
+    logo->prepareControls({ { "dark_mode", dark } }, OpeningControls::Slow);
+    logo->setProgress(45);
+    for (const auto *name : { "openingLabel", "openingHint" }) {
+        auto *text = logo->window()->findChild<QLabel *>(name);
+        QVERIFY(ui::interfaceTextWidth(text->text(), text->font()) <= text->width());
+    }
+    QVERIFY(capture(fixture, name + "-loading-slow", logo->window()));
     logo.reset();
     auto splash = createEmbeddedOpening(reader, desktop::readerHostServices().display.presentation);
     splash->window()->setGeometry(reader->rect());
@@ -448,6 +461,85 @@ void ScreenshotTests::loadingScreens()
     QVERIFY(revealNitpick(fixture, "settingsHideOpeningCover"));
     QVERIFY(fixture.press("settingsHideOpeningCover"));
     QVERIFY(capture(fixture, name + "-settings-opening-cover-logo"));
+}
+
+void ScreenshotTests::savedDataProblems_data()
+{
+    screenshotVariants();
+}
+
+// Damaged saved data, in the Library, while a book opens and in the reader,
+// and a book whose file is gone.
+void ScreenshotTests::savedDataProblems()
+{
+    QFETCH(int, preset);
+    QFETCH(bool, dark);
+    const auto name = screenshotVariant(preset, dark);
+    using Problem = storage::ProfileRecovery::Problem;
+    {
+        // The Library is empty: its books are in the same database.
+        Fixture fixture(dark);
+        QVERIFY(fixture.prepared);
+        selectPreview(fixture, preset);
+        auto *start = fixture.window.findChild<shell::StartScreen *>();
+        auto *view = start->library();
+        auto *canvas = start->libraryCanvas();
+        QTRY_VERIFY(view->isVisible()
+                    && view->geometry().bottomRight() + QPoint(1, 1)
+                            == canvas->sceneRect().bottomRight().toPoint()
+                    && view->width() > 600);
+        QTRY_VERIFY_WITH_TIMEOUT(!view->isScanning(), 10000);
+        for (const auto problem : { Problem::Backup, Problem::Storage }) {
+            view->showNotice(profileProblemTitle(problem), profileProblemMessage(problem));
+            QTRY_VERIFY(view->findChild<QPushButton *>("libraryNoticeOk")->isVisible());
+            QVERIFY(capture(fixture,
+                            name
+                                    + (problem == Problem::Backup ? "-library-database-backup"
+                                                                  : "-library-storage-failed")));
+            QVERIFY(view->dismiss());
+        }
+    }
+    for (const bool imported : { false, true }) {
+        storage::ProfileRecovery recovery;
+        recovery.database = imported;
+        recovery.importFailed = !imported;
+        Fixture fixture(dark, false, true);
+        QVERIFY(fixture.prepared);
+        selectPreview(fixture, preset);
+        const auto copy = fixture.directory.filePath("Songbook.epub");
+        QVERIFY(QFile::copy(book, copy));
+        QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+        fixture.window.openBook(copy);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+        auto *reader = fixture.window.readerWindow();
+        QTRY_VERIFY(reader->readyForPresentation());
+        QVERIFY(reader->showNotice(profileRecoveryNotice(recovery)));
+        QTRY_VERIFY(fixture.visible("recoveryNotice"));
+        QVERIFY(capture(fixture, name + (imported ? "-saved-data-reset" : "-import-incomplete")));
+        if (!imported)
+            continue;
+        {
+            const auto opening = createEmbeddedOpening(
+                    reader, desktop::readerHostServices().display.presentation);
+            opening->window()->setGeometry(reader->rect());
+            opening->showFallback(OpeningFallback::Backup);
+            opening->window()->show();
+            opening->window()->raise();
+            QVERIFY(capture(fixture, name + "-loading-database-backup", opening->window()));
+        }
+        // The book was opened on its own. Without its file it stays, with a label.
+        QVERIFY(QFile::remove(copy));
+        QVERIFY(fixture.press("recoveryNoticeConfirm"));
+        QVERIFY(fixture.press("readingPage"));
+        QVERIFY(fixture.press("readingMenuReturn"));
+        auto *view = fixture.window.findChild<shell::StartScreen *>()->library();
+        QTRY_VERIFY(!fixture.window.readerWindow() && view->isVisible());
+        view->rescan();
+        QTRY_VERIFY_WITH_TIMEOUT(!view->isScanning(), 10000);
+        QVERIFY(capture(fixture, name + "-library-unavailable-grid"));
+        view->findChild<QAbstractButton *>("libraryViewList")->click();
+        QVERIFY(capture(fixture, name + "-library-unavailable-list"));
+    }
 }
 
 void ScreenshotTests::saving_data()
@@ -475,13 +567,19 @@ void ScreenshotTests::saving()
     QVERIFY(fixture.press("readingPage"));
     QVERIFY(fixture.press("readingMenuReturn"));
     QTRY_VERIFY(fixture.visible("exitWaitForSync"));
+    QVERIFY(!fixture.visible("bottomNavigation"));
+    QVERIFY(!fixture.visible("pageScrubber"));
     QVERIFY(capture(fixture, name + "-exit-during-sync"));
     QVERIFY(fixture.press("exitWaitForSync"));
     QVERIFY(fixture.visible("exitLocalOnly"));
     QTest::keyClick(QApplication::focusWidget(), Qt::Key_Escape);
     QTRY_VERIFY(!fixture.visible("exitLocalOnly"));
     for (bool retried : { false, true }) {
-        auto failure = std::make_unique<SaveErrorView>(reader, QString(), retried);
+        using Quit = SaveErrorOptions::Quit;
+        using Cause = SaveErrorOptions::Cause;
+        const SaveErrorOptions options{ retried ? Cause::RetryFailed : Cause::Failed,
+                                        retried ? Quit::Discard : Quit::Unavailable };
+        auto failure = std::make_unique<SaveErrorView>(reader, QString(), options);
         failure->setGeometry(reader->rect());
         failure->show();
         failure->raise();

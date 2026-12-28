@@ -15,7 +15,7 @@ This file holds the everyday commands, the guards, the test groups, the book fix
 | Integration checks | `cmake --build --preset mac-tests` | `ctest --preset mac-integration` |
 | Screenshot gallery | `cmake --build --preset mac-screenshots` | `build/screenshots/mac/index.html`, relative to the repository root |
 | Interactive app | `cmake --build --preset mac` | Open `build/desktop-mac/Kobalt.app` manually |
-| All native, Linux and Kobo checks | none | `bash tools/ci/validate.sh` from the repository root; see [Parallel validation](#parallel-validation) |
+| Native, paired Linux and Kobo checks on Mac | none | `bash tools/ci/validate.sh` from the repository root; see [Parallel validation](#parallel-validation) |
 
 - Use the light lane for routine UI changes.
   - It checks startup, opening and paging, saved reading position, error handling, storage diagnostics and gallery integrity.
@@ -109,13 +109,16 @@ See [PocketBook validation](validation/pocketbook.md) for per-model firmware res
 ## Kindle
 
 - Use the [Kindle build commands](building.md#kindle) for native headless testing and stock-runtime package verification.
-  - Native checks exercise the standalone reader with fresh and migrated profiles, touch handling, page buttons after wake, display refresh requests and launcher recovery with simulated services. The search check inspects the rendered excerpt on the Kindle canvas because a blank result can still accept taps.
+  - Native checks exercise the application reader with fresh and migrated profiles, touch handling, page buttons after wake, display refresh requests and launcher recovery with simulated services. The rescan check adds a second EPUB to a temporary Library, reads it and checks progress in both books. The search check inspects the rendered excerpt on the Kindle canvas because a blank result can still accept taps.
   - The fake display driver uses the production submission and completion path for MediaTek, Rex and Zelda. It checks busy submissions, failed waits, the firmware's silent timeout boundary and the positive completion results returned by Rex and Zelda. The Wario test checks the request fields, alignment and ioctl value.
   - The independent ABI fixture records facts from a checksum-pinned KOReader declaration: structure offsets, ioctl values, waveform numbers and swipe flags.
   - It is a static contract comparison, not a captured KOReader execution or a comparison of refresh policy.
   - Kobalt uses AUTO for ordinary grayscale partial updates. On Colorsoft the tests cover RGBX and BGRX byte order, inversion, stride padding, and the GCC16 and GLRC16 requests for painting or clearing color.
 
 - Kindle dictionary tests import an installed dictionary, check language selection and legacy ORDT2 headword lookup, and clean up obsolete indexes and unsupported-file markers. The launcher waits up to five seconds for indexing before proceeding. A slower import can finish while the reader is open. Exiting the reader stops any remaining importer before USB resumes. The launcher checks USB recovery after an interrupted import and rechecks stock Home before taking over the screen.
+- The Kindle OTA test accepts a local ZIP with one action and checks that the host gets one restart request. It also checks deferred exit on older launchers. It stages both ABIs and invokes the packaged selector code in the headless reader. It checks rollback after a failed trial, confirmation, profile preservation and rejection of missing helpers. The launcher test checks preflight and slot validation before any stock service changes. It also checks that only a compatible launcher and supervisor enable downloads. The scriptlet test checks a restart with USB held, a failed preflight, a crash before confirmation and refusal to downgrade or restart repeatedly after confirmation. The native reader tests show the host update dialog during sleep and check that it blocks page keys after wake. The Library success notice waits for a known awake state but does not wait for a slow battery query. Check USB export and Home recovery during an update on each supported ABI before rollout.
+- For a local [Kindle update trial](building.md#kindle), use two full packages and a disposable copy of a profile from the starting build or earlier. Run the server with `--fault truncate`. Choose **Update Now** while reading. Check that the download fails, the book stays open and the next launch uses the original build. Repeat with `--fault corrupt`.
+- Restart the server without a fault. Turn a page, then choose **Update Now** once. Watch the download progress and the verification and unpacking messages. After the restart, check that **Update successful** shows the installed version. Choose **Continue reading**. Repeat from the Library and check that the button says **Continue**. Check that the message does not appear on the next launch or after a rollback. Check the build in About, the passage on screen and the saved bookmarks and highlights. Close Kobalt and start it again. The new build must stay active without a second restart. Repeat with a fresh copy of the starting installation and its matching profile. A ZIP request in the server log only shows that the download started.
 - Archive checks exercise package generation without an SDK, including both runtime directories, matching build identities and shared assets, profile and build-cache exclusion, checksum regeneration, missing files, symlinks and failed generation preserving the previous ZIP. ZIP metadata can vary between runs; these checks do not establish byte-for-byte reproducible archives.
 - Model checks map the supported model codes to display family and density, and reject unlisted devices before stock services are stopped. The launcher test checks runtime selection when both loaders exist. Missing or incompatible loaders and failed device preflight leave stock services running. The tests cover recovery with Home in memory and with Home stopped. They check that Kobalt resumes the window manager only when it paused it, releases the launch lock after a failed repaint and keeps it while the reader runs or a service remains paused.
 - On Oasis 3 firmware 5.14.2, restarting the framework grants group access to directories under `/var/tmp`. Cool Reader rejects that change to `qtembedded-0-0`. To verify recovery, open and close Cool Reader first, then exit Kobalt after a framework stop. Wait for Home and open Cool Reader again without rebooting. The same directory should retain its original private mode.
@@ -127,7 +130,11 @@ Verify touch, panel refresh, sleep and wake, and return to the stock interface o
 
 ## Parallel validation
 
-`bash tools/ci/validate.sh` runs the functional checks in lanes: `mac` records the native suite (on a Mac only), `linux` runs the native suite in the pinned Linux image (`tools/ci/native-tests.sh`), and `kobo` runs the Kobo SDK checks for Qt 5 and Qt 6. Name lanes to run only those, for example `bash tools/ci/validate.sh linux kobo`. Each lane writes its log to `build/validate/<lane>.log`, and the run fails when a lane fails.
+On a Mac, `bash tools/ci/validate.sh` runs `mac`, `linux-extra` and `kobo`. The `mac` lane records the full native suite. The `linux-extra` lane builds the Linux tests in the pinned image and runs the host, storage, engine and timing checks selected in `tests/areas.cmake`. The `kobo` lane checks both Kobo SDKs. To skip the SDKs, use `bash tools/ci/validate.sh mac linux-extra`.
+
+The paired run enables all data variants on both systems. It compares the full CTest inventories in `build/validate/` after both lanes pass. Test names, commands, arguments and properties must match after accounting for the build and tool paths. Linux must also run `platform.screensaver-loader`, `platform.pocketbook-instance-lock` and `lifecycle.usbStorageLifetime`. These tests use Linux system calls. If a registration differs, check both inventories. A shared registration can still exercise different code on each system. Include tests of platform-specific paths in the Linux selection.
+
+Use `bash tools/ci/validate.sh mac linux` for both full suites, or `bash tools/ci/validate.sh linux` for Linux alone. Linux hosts default to `linux` and `kobo`. CI keeps its full Linux suite and sharding. Each lane writes its log to `build/validate/<lane>.log`. The run fails if a lane or the comparison fails.
 
 - With 10 or more cores, the lanes run at the same time. Each container lane gets about a quarter of the cores, at least two and no more than the container engine has. The `kobo` lane passes its share as `JOBS` and `KOBALT_DOCKER_CPUS`. The `linux` lane passes it as `JOBS` only, which limits its compile and test jobs but not its container. The `mac` lane keeps the settings of its presets.
 - With fewer cores, the lanes run one after another with their usual settings.
@@ -169,6 +176,8 @@ Each test has one area label in addition to its group and lane labels. An area r
 
 `build` is a group label and also the area label for the build tooling checks. [Building](building.md) describes them.
 
+Run `cmake -P tests/build/validation-areas.cmake` to compare this table, the labels and their CTest filters under each area heading with `tests/areas.cmake`. CI runs this check even when only documentation changes. Device guides without a CTest area do not need a label.
+
 - Register and document a new test.
   - Configuration fails when a test has no area. `kobalt_test_areas` in `tests/areas.cmake` maps test names to areas; the first matching pattern gives the area.
   - Add a new test to that list.
@@ -177,7 +186,7 @@ Each test has one area label in addition to its group and lane labels. An area r
 
 ## Validation guard
 
-The full native suite, the full gallery and Kobo packages take minutes. A pass stays valid until a build-relevant file changes. `cmake/validation-record.cmake` records passes and reports them.
+The full native suite, the full gallery and Kobo packages take minutes. `cmake/validation-record.cmake` checks for compatible evidence before running native tests and tracks completed galleries and Kobo packages.
 
 To run the full native suite and record a pass, run this from the repository root:
 
@@ -185,7 +194,7 @@ To run the full native suite and record a pass, run this from the repository roo
 cmake -DPRESET=mac -P cmake/validation-record.cmake
 ```
 
-- The command builds `mac-tests`, runs `ctest --preset mac` and records the result if it passes. It exits with the status of the step that failed.
+- On a new tree the command builds `mac-tests`, runs `ctest --preset mac` and records the outcome. It exits with the status of the step that failed.
   - Use `-DPRESET=linux` on Linux.
   - Add `-DARGS="-L;model"` to run and record that selection instead.
   - `-DJUNIT=<file>` also writes a JUnit report.
@@ -193,21 +202,27 @@ cmake -DPRESET=mac -P cmake/validation-record.cmake
   - The launcher's full-suite action and the release profile of [Release evaluation](release-evaluation.md) run the full suite through this command, so their passes count.
 - The full `screenshots` target records itself when a complete capture finishes.
   - Captures filtered with `KOBALT_GALLERY_SCENE` or `KOBALT_GALLERY_CASE` are not recorded.
-- `cmake/kobo/build.sh` records each package with its target, logging choice, source identity, resolved version, OTA URL hash and ZIP checksum. The launcher holds the target's output lock through recording. The guard checks the current ZIP before it reuses a record.
+- `cmake/kobo/build.sh` records each package with its target, native or container build, logging choice, source identity, resolved version, OTA URL hash and ZIP checksum. The launcher holds the target's output lock through recording. The guard checks the current ZIP before it reuses a record.
   - `--check` builds are not recorded.
 
 - A record contains the run, its options, a tree hash and the time.
 - Native passes are specific to their variant mode.
   - Native records distinguish `variants=representative` (the default) from `variants=all` (`KOBALT_TEST_ALL_VARIANTS=1`). Both records can exist for the same tree.
   - A representative pass does not satisfy an all-variant check or block its run.
-  - Old native records without a variant mode prove neither mode.
+  - Native runs live under `build/validation/native/`. The first row of `run.tsv` identifies the revision, source tree, selection, variant coverage, default chapter mode, build cache, CTest configuration and runtime settings. The next row records time, enforcement, CTest exit status, the number of selected tests and the JUnit checksum.
+  - Each test row records its name, functional result, effective chapter mode, observed check, violation count and report checksum. The per-test files list the operations. `functional` covers checks outside the native wrapper. `unlinked` identifies executables without the main-thread guard. A missing report or skipped test leaves coverage unverified.
+  - `KOBALT_STRICT_MAIN_THREAD=1` is the default. A live violation aborts the process. Both `trace` and `0` continue and record violations. The wrapper reports these even when CTest succeeds.
+  - With the same inputs, a strict request evaluates the recorded violations without rerunning clean tests. A recorded violation fails strict evaluation. A functional failure remains a failure under every policy. Only incomplete checks need to run again. A relaxed request reruns tests interrupted by a strict guard abort with the original execution options. Set `KOBALT_REVALIDATE=1` for a deliberate fresh run, for example after fixing an external failure.
+  - The JUnit report includes reused tests after a partial retry. The per-test files retain the enforcement used for each original check.
+  - The guard distinguishes runtime options such as `KOBALT_ANNOTATIONS_SQLITE` and `KOBALT_PAGE_SPLITTER_EXPECT`, including inline assignments. Mutable test lists, repeated runs and external book overrides require fresh evidence. An exported revision uses its own files and source information.
+  - A legacy native pass line does not establish coverage.
 - The tree hash covers tracked files and untracked files that Git does not ignore.
   - It leaves out `doc/`, all other Markdown files, `.claude/` and `build/`.
   - The same content gives the same hash whether it is committed, staged or only in the working tree.
   - If a file changes while the run is in progress, the run is not recorded.
 - Records stay in `build/validation/` of the worktree that ran.
 
-- Check whether the current tree passed with `cmake -DMODE=check -DRUN=ctest:mac -P cmake/validation-record.cmake`.
+- Check whether the current tree passed with `cmake -DMODE=check -DRUN=ctest:mac -P cmake/validation-record.cmake`. To check a selection, pass the same `-DARGS` as the original run.
   - Prefix that command with `KOBALT_TEST_ALL_VARIANTS=1` to check release coverage.
   - Other run names are `gallery:mac`, `kobo:qt5` and the other Kobo targets.
   - `-DMODE=hash` prints the tree hash.
@@ -225,9 +240,10 @@ cmake -DPRESET=mac -P cmake/validation-record.cmake
 
 - Guarded operations report themselves. They include profile database calls, synchronous record writes and flushes, JSON, bookmark, highlight, sleep-snapshot, dictionary and annotation-export files, and Nickel progress and reading-time writes on Kobo.
 - Diagnostic timing and durability follow the event type.
-  - Normal diagnostics retain events in worker-written batches without a sync for an activity-only batch. A warning, an error or a lifecycle flush requests a sync. JSON serialization runs on the logging thread.
+  - The logging worker serializes events and writes them in batches. Warnings, errors and lifecycle flushes request a storage sync.
+  - During a foreground book opening, the worker syncs each pending batch within one second of its first event, even with input. First page paint, cancellation or failure requests an immediate sync of the remaining events. The caller never waits for this sync. Background preloads do not start this policy.
   - Only detailed mode writes memory samples and expensive timing fields to the log. Normal mode still takes one resource sample per written batch on the logging thread. The sample refreshes the crash report's resource snapshot and raises a `memory-pressure` warning when less than 16 MiB is available, at most once a minute.
-  - In normal mode, a batch of routine activity is written 30 seconds after the last event, and at most 60 seconds after the first.
+  - Outside opening, the worker writes routine activity in normal mode without a sync. It waits 30 seconds from the first event or the most recent input, whichever is later, up to 60 seconds from the first event.
   - Warnings, errors and detailed mode keep a one-second quiet time and a five-second maximum.
   - Sleep, close, USB and power-off flush at once.
   - These targets hold while the writer is available; worker stalls, failed writes and power-loss durability have no such bound.
@@ -235,20 +251,21 @@ cmake -DPRESET=mac -P cmake/validation-record.cmake
 
 - Known waits and reads marked with `AllowBlocking`.
   - The Android and desktop Library still reads book progress and prepares an opening on the main thread, also while a book is open. Adding a book also writes its Library thumbnail on the main thread. Its save timer queues the index on the profile writer. An explicit save or closing the Library waits for the write to finish.
-  - On Android and desktop, the host checkpoint after a book opens waits on the main thread.
+  - The reader queues the opening checkpoint after first paint. The host must not repeat it synchronously.
   - On Kobo, opening attempts only a native status update under the loading view, before input is enabled. It does not save or read back position, percentage or estimates, and it does not retry. Firmware 4.46.23836 and 6.0.279225 status-update disassembly leaves `DateLastRead` untouched. Full native progress writes remain at lifecycle boundaries.
   - KOSync sign-in and account settings wait for their write, so the caller can undo the change when the write fails.
-  - Settings queues a changed draft on the profile writer. The reader applies it after the GUI receives confirmation. A failed save keeps the draft open for retry.
-  - Individual reader choices, dictionary choices and bookmark and annotation sort changes still wait under `settings write`. A failed write undoes the change. A failed sort puts back the order on disk.
+  - Settings queues a changed draft on the profile writer. The reader applies it after the GUI receives confirmation. A failed save keeps the draft open for retry, or drops it with Discard changes. Discard writes nothing.
+  - Individual preferences, including list sort order, take effect in memory. Settings includes confirmed edits in its draft. Outside Settings the profile writer saves changes in the background. A failure keeps the latest changes for retry.
+  - The per-book dictionary choice still waits under `settings write`. A failed write undoes that choice.
   - Annotation lists, the annotation editor and annotation export read saved rows on the main thread when the user opens them. Export destination writes run on a separate thread. Lifecycle handoffs wait for their completion.
-  - The settings and annotation exceptions run when the user changes a setting or opens a panel, not on a page turn. The desktop and Android opening checkpoint can run while the user reads; it remains open work.
+  - The settings and annotation exceptions run when the user changes a setting or opens a panel.
 
 - Kobo reports a `wifi-off` violation when a KOSync sync that turned Wi-Fi on ends while the reader takes input. On firmware 4.46.23836, Nickel's `WirelessManager::off()` runs `killall dhcpcd` and waits for it on the main thread.
   - This happens at the end of a sync while reading or of a wake sync, at Skip, and at the end of an opening sync that outlasts the loading screen.
   - The event log records `main-thread-blocked` once and a `main-thread-wait` with the duration of each call. A Clara BW measured about 87 ms, and the wait stays reported.
   - When such a sync ends at sleep, at wake before the reader is shown or at close, the wait runs under the `wifi-off at sleep` or `wifi-off while closing` scope below.
-  - The Wi-Fi power saver also turns Wi-Fi off through Nickel, under the `wifi-off before reader input` or `wifi-off at sleep` scope, so its wait is an exception and not a violation.
-  - Both calls still record a `main-thread-wait` with their duration.
+- Smart Wi-Fi power saving can request shutdown only while the device sleeps. A page turn after opening must never trigger the saver.
+- On supported firmware 4 builds the guard also reports `nickel-wifi-idle` when Kobalt retries Nickel's watchdog while reading. The retry requires one second without touch. Its `main-thread-wait` measures the whole callback, including permission checks. A veto can produce a wait without a shutdown. Normal logs include waits of at least 50 ms. Enable detailed diagnostics to measure shorter waits.
 - The test executables check only work that runs inside event delivery, so a test can inspect saved data between events.
 
 The reader also names these lifecycle scopes explicitly:
@@ -256,8 +273,7 @@ The reader also names these lifecycle scopes explicitly:
 - `closing reader`: the reader is being destroyed and cannot accept input. Its destructor persists the informational KOSync timestamp and requests a diagnostic flush bounded to one second.
 - `opening status before reader input`: the loading view still owns presentation. Nickel's interface-thread API attempts the status-only update once before the reader accepts input.
 - `remembered layout before reader input`: the reader window is still being built. When the opened book's layout, margins or screen density differ from the last layout remembered in the shared settings, Kobalt saves the [reader settings](storage/settings.md) before it accepts input.
-- `wifi-off before reader input`: the opened book is not presented yet. With the Wi-Fi power saver on, Nickel's `WirelessWorkflowManager::turnWifiOff()` waits for `killall dhcpcd` on firmware 4.46.23836, and for four child processes on firmware 6.0.279225, before the reader accepts input. Nickel offers no call that hands the whole shutdown to a worker.
-- `wifi-off at sleep`: the reader is hidden for sleep, or wake has not shown it yet. The Wi-Fi power saver's `turnWifiOff()`, or `WirelessManager::off()` for Wi-Fi that a cancelled or finished KOSync sync turned on, waits for the same child processes.
+- `wifi-off at sleep`: the reader is hidden for sleep, or wake has not shown it yet. The Wi-Fi power saver's `turnWifiOff()`, or `WirelessManager::off()` for Wi-Fi that a cancelled or finished KOSync sync turned on, waits for `killall dhcpcd` on firmware 4.46.23836 or four child processes on firmware 6.0.279225.
 - `wifi-off while closing`: the reader is closing and takes no input. `WirelessManager::off()` turns off Wi-Fi that a cancelled or finished KOSync sync turned on.
 - `radio switch`: the user turned Wi-Fi or Bluetooth on or off in the Connections sheet, which covers the reader. Nickel's switches wait for child processes on the main thread, as `turnWifiOff()` does above. The wait is recorded as a `wifi-switch` or `bluetooth-switch` `main-thread-wait`.
 - `application quits`: Qt has ended the event loop, so no input can arrive. The engine interrupts idle layout at its next checkpoint and joins the worker. The shared profile waits for queued writes and closes. Mac and Android leave this way, and so does Nickel when it quits rather than powers off. `model.main-thread` quits an application while a screen still counts as taking input and checks that the close is not reported and the record survives.
@@ -292,6 +308,10 @@ After building `kobalt-desktop-tests`, run `ctest --test-dir build/desktop-mac -
 | Forwarded blocking reasons | `blocking-forwarders.allow` | An `AllowBlocking` scope that takes its reason from a caller, outside a listed function |
 | Reader names | `reader-properties.allow` | A `"reader_*"` string in `src/`, `cmake/`, `platforms/`, `tools/` or `tests/` that is not listed with its meaning. Only `src/ui/style/widget_theme.h` may name the dark and native color properties directly. Use `WidgetTheme` elsewhere. |
 | Short timers | `short-timers.allow` | A literal timer from 1 to 99 ms in `src/app/` or `src/ui/`, outside a listed function. 0 ms is allowed. |
+| Storage reports | `storage-reports.allow` | `QSaveFile`, `rename` or `fsync` in a function in `src/storage/` that does not report the wait with `mainthread::BlockingOperation` or `mainthread::blocking`, outside a listed function. The list only gets shorter. |
+| Fixed waits in tests | `test-waits.allow` | `qWait`, `msleep`, `QThread::sleep`, `sleep_for`, `drainEvents` or `runFor` with an integer wait of 100 ms or more (plain numbers, `ms`, `s` and millisecond or second constructors) in `tests/`, outside a listed function. Wait for the state instead, for example with `QTRY_VERIFY`. The list only gets shorter. |
+| Separate Kobo adapters | None | A file in `src/hosts/kobo/nickel-qt5/` that names the Qt 6 adapter, or the other way round |
+| Shared Kobo code | `adapter-switches.allow` | A preprocessor condition on `QT_VERSION`, a direct comparison with it on either side, an adapter include or an adapter namespace, in `src/hosts/kobo/common/` or `src/hosts/kobo/display/`, outside a listed function. Put code that differs in both adapters. The list only gets shorter. |
 | Module dependencies | None | A source under `src/` or `tests/integration/kindle/` includes a Kobalt module outside the direct dependencies in `tools/checks/modules.cmake`. List dependencies before their consumers. The Kindle tests follow the host dependencies. The host sources in `src/platform/host_sources.cmake` follow the dependencies of `kobalt_platform`. Quoted includes resolve against the source directory first, including sibling headers. The check covers the Blaze adapter and leaves the upstream library to its own build. |
 | Model dependencies | None | An include in `src/model/` that uses `..` or a directory other than `model/` or `QtCore/`. The Qt Core rule below also applies. |
 | Support dependencies | None | An include in `src/support/` that uses `..` or a directory other than `support/`, `QtCore/` or `sys/`. The Qt Core rule below also applies. |
@@ -358,6 +378,13 @@ The book is checked in, so testing needs no download or another checkout. Screen
   - The desktop test copies it into its isolated profile, selects it through the real picker, changes optical size without changing text size and reopens the book to check persistence.
   - The engine test checks real weight-axis rendering, independent thickness, optical size, saved settings and invalid values with the same font.
 
+- CTest registers each XHTML page under `tests/fixtures/mixed-writing/` as `engine.mixed-writing.<folder>.<page>`. Each process checks the page as a whole book and in chapter mode. Use `ctest --preset mac -R '^engine\.mixed-writing\.'` to run them all.
+  - The test taps over each page. Every letter must be found, inside the paper and on the page that its position opens, and words must not cover each other.
+  - `book/` has a vertical and a horizontal chapter written for Kobalt. The `mixed-writing-vertical` and `mixed-writing-horizontal` screenshots show them.
+  - `cases/` has small pages that lost, covered or misplaced text before a fix. Name a new page after what it holds.
+  - `web-platform-tests/` has unmodified pages from [web-platform-tests](https://github.com/web-platform-tests/wpt/tree/master/css/css-writing-modes). Their 3-clause BSD license is beside them in `LICENSE.md`.
+  - To try other pages, pass their files or folders to `kobalt-mixed-writing-tests`.
+
 The full screenshot gallery also uses the international chapters, the Gutenberg editions and the performance books documented in [Screenshots and gallery](validation/gallery.md).
 
 ## Profile fixtures
@@ -389,11 +416,11 @@ Timing method and measurements are in [Performance and evaluation](validation/ev
 
 | App feature | Current evidence | Remaining limits |
 | --- | --- | --- |
-| Startup, opening and closing | Desktop startup, reading and errors; reader-session invalid archive, unavailable resources, source replacement and shutdown cases | Native file dialogs, Finder handoff and drag/drop are not automated |
-| Rendering and typography | Engine layout, alignment, indentation, line breaking, whitespace, fallback styles, vertical text and MathML; publisher fonts and generic families, IDPF/Adobe font obfuscation, Kobo style removal, Bionic rendering and selection, image scaling, transparent colour and dark mode with near-neutral text and preserved inline and block background contrast, real variable axes and saved typography; desktop font/size interaction | Finite synthetic inputs do not cover every publication, script or font; the broader multilingual corpus is not restored |
+| Startup, opening and closing | Desktop startup, reading, errors and synthetic Qt drag and drop events. Reader sessions cover invalid archives, unavailable resources, source replacement and shutdown. | Native file dialogs, Finder handoff and delivery of drag and drop events by the operating system still need manual checks |
+| Rendering and typography | Engine layout, alignment, indentation, line breaking, whitespace, fallback styles, vertical text and MathML; publisher fonts and generic families, IDPF/Adobe font obfuscation, Kobo style removal, Bionic rendering and selection, pages that mix vertical and horizontal text, image scaling, transparent colour and dark mode with near-neutral text and preserved inline and block background contrast, real variable axes and saved typography; desktop font/size interaction | Finite synthetic inputs do not cover every publication, script or font; the broader multilingual corpus is not restored |
 | Navigation and reading state | Desktop page turns, chapter selection, search selection and reopen; reader-session turns, rotation, source anchors and non-linear sections | Physical buttons and device rotation sensors need platform validation |
 | Search | Original Unicode, combining text, inline markup, soft hyphen, page/chapter boundary, context spacing and duplicate-result assertions; real-widget search/selection; session cancellation and reflow | Broader real-publication and language corpora remain finite |
-| Links, footnotes and word selection | Original link classification, decoration, note boundaries/limits, hidden notes and exact-return assertions; Unicode/punctuation/word geometry and cross-page selection; real-canvas footnote opening, passage navigation/return and website cancellation | No external browser is launched by the native suite |
+| Links, footnotes and word selection | Link classification, decoration, note boundaries and limits, hidden notes and exact return. Unicode, punctuation, word geometry and cross-page selection. Reader tests open footnotes, visit passages and return. They cancel, confirm and retry website links with a controlled browser callback. | The native suite does not launch an external browser |
 | Bookmarks | Store/session corruption, failed writes, merging, reflow and immediate first add; desktop add/list, removal cancel/confirm/reopen, and automatic merge after an actual typography change | Broader combinations of imported annotations and publication changes remain finite |
 | Highlights and annotations | Store/session persistence, ranges, overlap rejection and failure cases, saved-highlight editing in annotation mode and word lookup on saved text outside it and draft/edit handle moves blocked across saved passages; real-canvas word highlighting, draggable draft endpoints, long-press selection with immediate single-word lookup, word selection within links with a direct two-row action popover instead of automatic lookup, and direct link dispatch from Follow link in the regular selection popover without the retired action menu and its absence from the marking popover, word and phrase lookup with adjustment handles and no annotation menu actions, selection clearing on dictionary dismissal, explicit annotation-mode entry before selection expansion, handle expansion, ordinary page taps and swipes, word-edge resistance and Native line-end handle expansion, paper-colored Color, Style and Actions sections, color-first choices with vertically centered swatches and labels, connected fine-grid heading borders, checked style cells without solid selection fills, no Dismiss action, and style/action groups on grayscale displays, independent color/style choices with explicit save/apply, color-preserving underlines, remembered styles, outside-tap dismissal without page actions, clearing normal word selections while preserving annotation-mode drafts, repeated selection taps without clipped cards, grayscale shaded/solid/dotted style selection, the checked menu toggle with no instruction banner, immediate menu dismissal on both mode changes and a nonblocking indicator that dismisses itself, long press on exposed text to close the menu and select or drag without lifting, mode-toggle exit without reflow, and connected style/action cells with padded actions and full labels beneath their icons at Native and 300 DPI, blocked-write error/retry and removal cancel/confirm; two-finger sequence consumption and right-click chord rejection | Physical touch hardware and every overlapping input sequence require separate validation |
 | Settings, appearance and chrome | Appearance/header-footer models, session previews, real font/size/thickness/spacing/alignment/hyphenation/margin/preset application, settings draft/apply, persistence, restore cancellation, failed preview/apply recovery, drafts through sleep and shutdown, and write-error retry | Some individual controls and font-axis combinations are covered through state/component logic rather than every UI permutation |

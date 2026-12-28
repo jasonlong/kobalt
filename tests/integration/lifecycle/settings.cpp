@@ -1,15 +1,29 @@
+#include "app/reader/settings/dialogs/settings_font_sheet.h"
+#include "ui/controls/rows/list_header.h"
+#include "ui/dialogs/modal_overlay.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/options/described_option.h"
 #include "suite.h"
 #include "app/reader/settings/settings_panel.h"
 #include "app/reader/settings/settings_check.h"
 #include "fixture.h"
-#include "app/reader/settings/settings_check.h"
 #include "support/percentage_text.h"
+#include "support/strings.h"
 
 using namespace lifecycle;
+
+void ReaderLifecycleTests::teardownRemovesApplicationFilter_data()
+{
+    QTest::addColumn<bool>("pendingRebuild");
+    QTest::newRow("hidden") << false;
+    QTest::newRow("visible-pending-rebuild") << true;
+}
 
 // Checks that an event delivered during reader destruction no longer reaches the reader's application filter.
 void ReaderLifecycleTests::teardownRemovesApplicationFilter()
 {
+    QFETCH(bool, pendingRebuild);
+
     class Probe : public QWidget
     {
     public:
@@ -27,7 +41,8 @@ void ReaderLifecycleTests::teardownRemovesApplicationFilter()
     };
 
     bool delivered = false;
-    ReaderFixture host(testPaths(), testFonts, testPlaceholder);
+    const auto paths = testPaths();
+    ReaderFixture host(paths, testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     host.configureServices = [&](ReaderHostServices &services) {
         services.display.presentation = [&](QWidget *reader) {
@@ -44,6 +59,28 @@ void ReaderLifecycleTests::teardownRemovesApplicationFilter()
     QSignalSpy opened(&host, &ReaderFixture::opened);
     host.open(fixture(), nativeSize);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    if (pendingRebuild) {
+        // Keep the new size pending while the visible reader destroys its child timers.
+        host.window()->show();
+        QVERIFY(QTest::qWaitForWindowExposed(host.window()));
+        QTRY_VERIFY(!host.session()->busy());
+        QVERIFY(openSettings(host, "settingsDisplay"));
+        auto *size = host.window()->findChild<QPushButton *>("settingsTextSize");
+        QVERIFY(size);
+        size->click();
+        auto *slider = host.window()->findChild<QSlider *>("uiTextSizeSlider");
+        auto *apply = host.window()->findChild<QPushButton *>("uiTextSizeApply");
+        QVERIFY(slider && apply);
+        auto *blocker = new ui::ModalOverlay(host.window());
+        blocker->show();
+        slider->setValue(115);
+        apply->click();
+        QTRY_COMPARE(storage::readJson(paths.preferences()).value("interface_text_size").toInt(),
+                     115);
+        QTRY_VERIFY(!host.window()->pendingStorageSave() && !host.session()->busy());
+        QVERIFY(host.window()->isVisible() && blocker->isVisible());
+        QVERIFY(ui::textScale() != 1.15);
+    }
     host.shutdown();
     QTRY_VERIFY(host.idle());
     QVERIFY2(delivered, "The reader's application filter still consumed events during teardown");
@@ -54,6 +91,7 @@ void ReaderLifecycleTests::settingsTeardownReleasesConfirmation()
     QWidget window;
     reader::SettingsPanelInputs inputs;
     inputs.automaticBookOpeningSupported = true;
+    inputs.systemGrayscale = true;
     auto settings = std::make_unique<reader::SettingsPanel>(&window, inputs);
     settings->settingsTabButtons[int(reader::SettingsPage::System)]->click();
     auto *automatic = settings->findChild<QCheckBox *>("settingsAutomaticBookOpening");
@@ -63,74 +101,129 @@ void ReaderLifecycleTests::settingsTeardownReleasesConfirmation()
     const QPointer<QWidget> dialog =
             window.findChild<QWidget *>("settingsAutomaticBookOpeningConfirmation");
     QVERIFY(dialog && dialog->parentWidget() == &window);
+    settings->dismissConfirmations();
+    auto *gray = settings->findChild<QCheckBox *>("settingsSystemGrayscale");
+    QVERIFY(gray);
+    gray->click();
+    const QPointer<QWidget> prompt = window.findChild<QWidget *>("settingsGrayscaleConfirmation");
+    QVERIFY(prompt && !prompt->isHidden());
+    settings->dismissConfirmations();
+    QVERIFY(prompt->isHidden() && !settings->systemPage.draft().grayscale);
+    QVERIFY(!settings->systemPage.draft().grayscaleConfirmed);
     settings.reset();
+    QVERIFY(!prompt);
     QVERIFY2(!dialog, "The detached confirmation still refers to the deleted Settings panel");
 }
 
-void ReaderLifecycleTests::settingsStandaloneModeAsksBeforeRestart()
+// Changing Library visibility leaves the default reader alone.
+void ReaderLifecycleTests::settingsKobaltLibraryVisibility()
 {
     {
         QWidget window;
         reader::SettingsPanel settings(&window, {});
         settings.settingsTabButtons[int(reader::SettingsPage::System)]->click();
-        QVERIFY2(!settings.findChild<QCheckBox *>("settingsStandaloneMode"),
-                 "A host without Standalone Mode still showed its row");
+        QVERIFY2(!settings.findChild<QCheckBox *>("settingsShowKobaltLibrary"),
+                 "A host without a Library switch still showed its row");
+        QVERIFY(!settings.findChild<QCheckBox *>("settingsSystemGrayscale"));
     }
     QWidget window;
     reader::SettingsPanelInputs inputs;
     inputs.automaticBookOpeningSupported = true;
-    inputs.standaloneModeSupported = true;
-    window.resize(720, 1440);
-    auto settings = std::make_unique<reader::SettingsPanel>(&window, inputs);
-    window.show();
-    settings->settingsTabButtons[int(reader::SettingsPage::System)]->click();
-    QList<bool> chosen;
-    settings->standaloneModeChosen = [&](bool on) { chosen.append(on); };
-    auto *mode = settings->findChild<QCheckBox *>("settingsStandaloneMode");
-    QVERIFY(mode && mode->isEnabled() && !mode->isChecked());
-    // It has its own Experimental section, right above Developer.
-    auto *rows = mode->parentWidget()->layout();
-    auto *experimental = settings->findChild<QWidget *>("settingsSystemExperimentalHeading");
-    auto *developer = settings->findChild<QWidget *>("settingsSystemDeveloperHeading");
-    QVERIFY(experimental && developer);
-    QCOMPARE(rows->indexOf(mode), rows->indexOf(experimental) + 1);
-    QCOMPARE(rows->indexOf(developer), rows->indexOf(mode) + 1);
-    auto *automatic = settings->findChild<QCheckBox *>("settingsAutomaticBookOpening");
-    QVERIFY(automatic && automatic->isEnabled());
+    inputs.showKobaltLibrarySupported = true;
+    for (auto brand : { ReaderBrand::Tolino, ReaderBrand::PocketBook }) {
+        inputs.brand = brand;
+        reader::SettingsPanel settings(&window, inputs);
+        settings.settingsTabButtons[int(reader::SettingsPage::System)]->click();
+        auto *library = settings.findChild<QCheckBox *>("settingsShowKobaltLibrary");
+        auto *defaultReader = settings.findChild<QCheckBox *>("settingsAutomaticBookOpening");
+        auto *visibility = settings.findChild<QWidget *>("settingsSystemVisibilityHeading");
+        QVERIFY(library && library->isEnabled() && !library->isChecked());
+        QVERIFY(defaultReader && defaultReader->isEnabled() && visibility);
+        auto *rows = library->parentWidget()->layout();
+        QCOMPARE(rows->indexOf(library), rows->indexOf(defaultReader) + 1);
+        QCOMPARE(rows->indexOf(visibility), rows->indexOf(library) + 1);
 
-    // Turning it on asks first, because saving it restarts the device.
-    mode->click();
-    QVERIFY2(!mode->isChecked(), "The row changed before the confirmation");
-    QPointer<QWidget> on = window.findChild<QWidget *>("settingsStandaloneModeOnConfirmation");
-    QVERIFY(on && on->isVisible());
-    on->findChild<QPushButton *>("settingsKeepStandaloneMode")->click();
-    QVERIFY(!on->isVisible() && !mode->isChecked() && chosen.isEmpty());
-    mode->click();
-    on->findChild<QPushButton *>("settingsConfirmStandaloneMode")->click();
-    QCOMPARE(chosen, QList<bool>{ true });
+        QList<bool> changes;
+        settings.showKobaltLibraryChosen = [&](bool visible) { changes.append(visible); };
+        for (bool enabled : { false, true }) {
+            settings.systemPage.setAutomaticOpening(enabled);
+            library->click();
+            QVERIFY(library->isChecked() && defaultReader->isEnabled());
+            QCOMPARE(defaultReader->isChecked(), enabled);
+            library->click();
+            QVERIFY(!library->isChecked() && defaultReader->isEnabled());
+            QCOMPARE(defaultReader->isChecked(), enabled);
+        }
+        QCOMPARE(changes, (QList<bool>{ true, false, true, false }));
+    }
 
-    // Turning it off asks too.
-    mode->setChecked(true);
-    mode->click();
-    QVERIFY2(mode->isChecked(), "The row changed before the confirmation");
-    QPointer<QWidget> off = window.findChild<QWidget *>("settingsStandaloneModeOffConfirmation");
-    QVERIFY(off && off->isVisible());
-    off->findChild<QPushButton *>("settingsConfirmStandaloneMode")->click();
-    QCOMPARE(chosen, (QList<bool>{ true, false }));
+    // Existing Kobo profiles keep the tab without exposing Debug.
+    bool useKobalt = false, showLibrary = true;
+    std::function<void(bool)> finishSave;
+    ReaderFixture host(testPaths(), testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    host.configureServices = [&](ReaderHostServices &services) {
+        services.hardware.brand = ReaderBrand::Kobo;
+        services.integrations.showNativeReaderOptions = true;
+        services.integrations.automaticBookOpening = [&] { return useKobalt; };
+        services.integrations.setAutomaticBookOpening = [&](bool on,
+                                                            std::function<void(bool)> done) {
+            useKobalt = on;
+            done(true);
+        };
+        services.integrations.showKobaltLibrary = [&] { return showLibrary; };
+        services.integrations.setShowKobaltLibrary = [&](bool on, std::function<void(bool)> done) {
+            finishSave = [&, on, done](bool saved) {
+                if (saved)
+                    showLibrary = on;
+                done(saved);
+            };
+        };
+    };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(fixture(), nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    QTRY_VERIFY(!host.session()->busy());
+    auto *upgrade = dynamic_cast<reader::SettingsPanel *>(openSettings(host));
+    QVERIFY(upgrade);
+    auto *upgradeDebug = upgrade->settingsTabButtons[int(reader::SettingsPage::Debug)];
+    QVERIFY(upgradeDebug->isHidden() && !upgradeDebug->isEnabled());
+    QVERIFY(!upgrade->systemPage.debugMode());
+    upgrade->settingsTabButtons[int(reader::SettingsPage::System)]->click();
+    auto *existing = upgrade->findChild<QCheckBox *>("settingsShowKobaltLibrary");
+    auto *opening = upgrade->findChild<QCheckBox *>("settingsAutomaticBookOpening");
+    auto *back = host.window()->findChild<QPushButton *>("readingMenuReturn");
+    QVERIFY(back);
+    QCOMPARE(back->accessibleName(), strings::get("library.exit_to_library"));
+    QVERIFY(existing && existing->isChecked());
+    QVERIFY(opening && opening->isEnabled() && !opening->isChecked());
+    opening->click();
+    QVERIFY(useKobalt && opening->isChecked() && existing->isChecked());
+    existing->click();
+    QVERIFY(finishSave && !existing->isEnabled() && !existing->isChecked());
+    QVERIFY(opening->isEnabled() && opening->isChecked());
+    finishSave(false);
+    QVERIFY(existing->isEnabled() && existing->isChecked() && showLibrary);
+    QCOMPARE(back->accessibleName(), strings::get("library.exit_to_library"));
 
-    // A settings rebuild keeps the window that parents both confirmations.
-    settings.reset();
-    QVERIFY(!on);
-    QVERIFY(!off);
-
-    // In Standalone Mode, Nickel always opens its own books.
-    QWidget activeWindow;
-    inputs.standaloneModeActive = true;
-    reader::SettingsPanel active(&activeWindow, inputs);
-    active.settingsTabButtons[int(reader::SettingsPage::System)]->click();
-    auto *disabled = active.findChild<QCheckBox *>("settingsAutomaticBookOpening");
-    QVERIFY2(disabled && !disabled->isEnabled(),
-             "Open books automatically stayed available in Standalone Mode");
+    // Retry and switch back without leaving the page.
+    for (bool visible : { false, true }) {
+        finishSave = {};
+        existing->click();
+        QVERIFY(finishSave && !existing->isEnabled());
+        QCOMPARE(existing->isChecked(), visible);
+        finishSave(true);
+        QVERIFY(existing->isEnabled());
+        QCOMPARE(existing->isChecked(), visible);
+        QCOMPARE(showLibrary, visible);
+        QCOMPARE(back->accessibleName(),
+                 strings::get(visible ? "library.exit_to_library" : "common.back"));
+        QCOMPARE(opened.count(), 1);
+    }
+    upgrade->settingsTabButtons[int(reader::SettingsPage::System)]->click();
+    QCOMPARE(upgrade->findChildren<QCheckBox *>("settingsShowKobaltLibrary").size(), 1);
+    QVERIFY(opening->isEnabled() && opening->isChecked() && useKobalt);
+    QVERIFY(upgradeDebug->isHidden() && !upgradeDebug->isEnabled());
 }
 
 void ReaderLifecycleTests::settingsChoiceSheetReusesRows()
@@ -419,6 +512,8 @@ static void checkAboutAndSyncBindings(bool prepared, bool debug)
     inputs.window = &host;
     inputs.debugProgressAvailable = debug;
     reader::SettingsPanel panel(&host, inputs);
+    auto *settingsStack = panel.findChild<QStackedWidget *>("settingsPages");
+    QVERIFY(settingsStack);
     if (prepared) {
         panel.ensurePage(SettingsPage::About);
         panel.ensurePage(SettingsPage::Kosync);
@@ -429,11 +524,10 @@ static void checkAboutAndSyncBindings(bool prepared, bool debug)
     inputs.bindKosync = [&](reader::KosyncPage &page) {
         ++bindings;
         QVERIFY(panel.pageIsBuilt(SettingsPage::Kosync));
-        QCOMPARE(panel.settingsPages->widget(int(SettingsPage::Kosync)),
-                 static_cast<QWidget *>(&page));
+        QCOMPARE(settingsStack->widget(int(SettingsPage::Kosync)), static_cast<QWidget *>(&page));
         page.loginRequested = [&] { ++logins; };
         page.tabOpened = [&] {
-            QCOMPARE(panel.settingsPages->currentIndex(), int(SettingsPage::Kosync));
+            QCOMPARE(int(panel.currentPage()), int(SettingsPage::Kosync));
             ++visits;
         };
     };
@@ -587,18 +681,14 @@ static void checkSettingsCaptions(reader::SettingsPanel &panel,
     QCOMPARE(choiceChanges, 1);
     QCOMPARE(systemPage.draft().rendering, QString("hybrid"));
     QCOMPARE(caption("settingsRendering"), strings::get("settings.rendering_hybrid").toUpper());
-    const QJsonObject controlsDraft{
-        { "page_navigation", "buttons_only" }, { "tap_zones", "reversed" },
-        { "long_press_duration_ms", 750 },     { "tappable_links", "all" },
-        { "annotation_interaction", "quick" }, { "navigation_bar_buttons", "pages" },
-        { "chapter_groups", "off" },           { "pin_stats", true }
-    };
-    int barUpdates = 0;
-    panel.controlsPage.showCaptions(controlsDraft, false, [&] {
-        ++barUpdates;
-        panel.controlsPage.showNavigationBar(pageNavigation::barButtons(controlsDraft));
-    });
-    QCOMPARE(barUpdates, 1);
+    const QJsonObject controlsDraft{ { "page_navigation", "buttons_only" },
+                                     { "tap_zones", "reversed" },
+                                     { "long_press_duration_ms", 750 },
+                                     { "tappable_links", "all" },
+                                     { "annotation_interaction", "quick" },
+                                     { "chapter_groups", "off" },
+                                     { "pin_stats", true } };
+    panel.controlsPage.showCaptions(controlsDraft, false);
     QCOMPARE(caption("settingsPageNavigation"),
              strings::get("settings.navigation_taps_and_swipes").toUpper());
     QCOMPARE(caption("settingsTapZones"), strings::get("settings.tap_reversed").toUpper());
@@ -608,8 +698,6 @@ static void checkSettingsCaptions(reader::SettingsPanel &panel,
              strings::get("settings.tappable_links_all").toUpper());
     QCOMPARE(caption("settingsAnnotationInteraction"),
              strings::get("settings.annotation_interaction_quick").toUpper());
-    QCOMPARE(caption("settingsNavigationBarButtons"),
-             strings::get("settings.navigation_bar_pages").toUpper());
     QCOMPARE(caption("settingsChapterGroups"),
              strings::get("settings.chapter_groups_off").toUpper());
     QCOMPARE(caption("settingsDefaultMenuView"),
@@ -637,6 +725,8 @@ void ReaderLifecycleTests::settingsPageBindings()
     preparedInputs.colorDisplay = true;
     preparedInputs.colorSchemes = true;
     reader::SettingsPanel panel(&parent, preparedInputs);
+    auto *settingsStack = panel.findChild<QStackedWidget *>("settingsPages");
+    QVERIFY(settingsStack);
     bool sawZenConstruction = false;
     panel.widgetCreated = [&](QWidget *widget) {
         if (sawZenConstruction || !widget->findChild<QWidget *>("settingsZenMark"))
@@ -646,7 +736,7 @@ void ReaderLifecycleTests::settingsPageBindings()
         QVERIFY(!panel.pageIsBuilt(SettingsPage::Zen));
     };
     QList<SettingsPage> prepared;
-    for (int index = 0; index < panel.settingsPages->count(); ++index) {
+    for (int index = 0; index < settingsStack->count(); ++index) {
         const auto page = SettingsPage(index);
         if (page == SettingsPage::Zen ? zenPrepared : otherPagesPrepared) {
             panel.ensurePage(page);
@@ -670,12 +760,14 @@ void ReaderLifecycleTests::settingsPageBindings()
     systemDraft.wifiPowerSaver = true;
     systemDraft.debug = true;
     systemDraft.rendering = "fast";
+    systemDraft.pagination = "quick";
     systemDraft.webSearchProvider = "google";
     systemPage.setDraft(systemDraft);
     systemPage.restoreDefaults(true);
     QCOMPARE(systemPage.draft().rendering, QString("hybrid"));
+    QCOMPARE(systemPage.draft().pagination, QString("default"));
     QCOMPARE(systemPage.draft().webSearchProvider, QString("google"));
-    QVERIFY(systemPage.draft().saveWords && !systemPage.draft().wifiPowerSaver);
+    QVERIFY(systemPage.draft().saveWords && systemPage.draft().wifiPowerSaver);
     QVERIFY(systemPage.draft().disableStandby && systemPage.draft().hideBookOnSleep);
     systemPage.setDraft(systemDraft);
     // Unsupported power options must leave stored values alone. Host and book
@@ -685,14 +777,15 @@ void ReaderLifecycleTests::settingsPageBindings()
     const QJsonObject expectedSystem{
         { "turn_off_wifi_on_open", true }, { "disable_reader_standby", true },
         { "save_looked_up_words", false }, { "debug_mode", true },
-        { "rendering_mode", "fast" },      { "web_search_provider", "google" }
+        { "rendering_mode", "fast" },      { "web_search_provider", "google" },
+        { "hybrid_pagination", "quick" }
     };
     QCOMPARE(globals, expectedSystem);
     reader::SystemPage::Draft unsupported;
-    unsupported.automaticOpening = unsupported.standaloneMode = true;
+    unsupported.automaticOpening = unsupported.showKobaltLibrary = true;
     unsupported.loadPreferences(globals, { false, false });
     QVERIFY(!unsupported.wifiPowerSaver && !unsupported.disableStandby);
-    QVERIFY(unsupported.automaticOpening && unsupported.standaloneMode);
+    QVERIFY(unsupported.automaticOpening && unsupported.showKobaltLibrary);
     unsupported.applyToPreferences(globals, { false, false });
     QCOMPARE(globals, expectedSystem);
     QCOMPARE(panel.pageIsBuilt(SettingsPage::System), otherPagesPrepared);
@@ -765,7 +858,7 @@ void ReaderLifecycleTests::settingsPageBindings()
     QList<SettingsPage> bound;
     panel.bindReader(inputs, [&](SettingsPage page) {
         QVERIFY(panel.pageIsBuilt(page));
-        const auto *content = panel.settingsPages->widget(int(page));
+        const auto *content = settingsStack->widget(int(page));
         QVERIFY(content && content->layout() && content->layout()->count() > 0);
         if (page == SettingsPage::Zen) {
             auto *light = dynamic_cast<ui::CaptionButton *>(
@@ -778,7 +871,7 @@ void ReaderLifecycleTests::settingsPageBindings()
         bound.append(page);
     });
     QCOMPARE(bound.size(), prepared.size());
-    for (int index = 0; index < panel.settingsPages->count(); ++index) {
+    for (int index = 0; index < settingsStack->count(); ++index) {
         const auto page = SettingsPage(index);
         QCOMPARE(bound.count(page), int(prepared.contains(page)));
         QCOMPARE(panel.pageIsBuilt(page), prepared.contains(page));
@@ -792,7 +885,23 @@ void ReaderLifecycleTests::settingsPageBindings()
     auto *timeout = panel.findChild<QPushButton *>("settingsSessionTimeout");
     auto *rendering = panel.findChild<QPushButton *>("settingsRendering");
     auto *debug = panel.findChild<QCheckBox *>("settingsDebugMode");
-    auto *wifi = panel.findChild<QCheckBox *>("settingsWifiPowerSaver");
+    auto *wifi = dynamic_cast<ui::DescribedOption *>(
+            panel.findChild<QCheckBox *>("settingsWifiPowerSaver"));
+    auto *standby = dynamic_cast<ui::DescribedOption *>(
+            panel.findChild<QCheckBox *>("settingsDisableReaderStandby"));
+    QVERIFY(wifi && standby);
+    QCOMPARE(wifi->font(), standby->font());
+    QVERIFY(wifi->presentation() == standby->presentation());
+    auto *rows = standby->parentWidget()->layout();
+    QVERIFY(rows && rows->indexOf(wifi) >= 0);
+    auto *pagination =
+            dynamic_cast<ui::CaptionButton *>(panel.findChild<QPushButton *>("settingsPagination"));
+    QVERIFY(pagination);
+    QCOMPARE(pagination->caption(), strings::get("settings.pagination_quick").toUpper());
+    QCOMPARE(rows->indexOf(wifi) + 1, rows->indexOf(pagination));
+    QCOMPARE(rows->indexOf(pagination) + 1,
+             rows->indexOf(panel.findChild<QWidget *>("settingsPowerStandbyHeading")));
+    QCOMPARE(rows->indexOf(pagination) + 2, rows->indexOf(standby));
     auto *saveWords = panel.findChild<QCheckBox *>("settingsSaveWords");
     auto *automatic = panel.findChild<QCheckBox *>("settingsAutomaticBookOpening");
     QVERIFY(timeout && rendering && debug && wifi && saveWords && automatic);
@@ -808,8 +917,10 @@ void ReaderLifecycleTests::settingsPageBindings()
     systemPage.setAutomaticOpening(true);
     systemPage.enableAutomaticOpening(false);
     QVERIFY(automatic->isChecked() && !automatic->isEnabled());
+    wifi->click();
+    QVERIFY(!systemPage.draft().wifiPowerSaver);
     systemPage.restoreDefaults(true);
-    QVERIFY(!wifi->isChecked() && saveWords->isChecked() && automatic->isChecked());
+    QVERIFY(wifi->isChecked() && saveWords->isChecked() && automatic->isChecked());
     panel.detachSystemPage();
     rendering->click();
     QCOMPARE(renderers, 1);
@@ -865,7 +976,7 @@ void ReaderLifecycleTests::settingsPageBindings()
         auto *request = panel.findChild<QPushButton *>(choice.request);
         QVERIFY(request && request->isEnabled());
         request->click();
-        QCOMPARE(panel.settingsPages->currentIndex(), int(SettingsPage::Defaults));
+        QCOMPARE(int(panel.currentPage()), int(SettingsPage::Defaults));
         auto *cancel = parent.findChild<QPushButton *>(choice.cancel);
         auto *confirm = parent.findChild<QPushButton *>(choice.confirm);
         QVERIFY(cancel && confirm);
@@ -972,7 +1083,8 @@ void ReaderLifecycleTests::settingsPageBindings()
     auto *paragraph = dynamic_cast<ui::CaptionButton *>(
             panel.findChild<QWidget *>("settingsParagraphSpacing"));
     QVERIFY(paragraph);
-    panel.stylingPage.setCaptions({ "recommended", 100, -1, 60, 5, true, "avoid", "center" });
+    panel.stylingPage.setCaptions(
+            { "recommended", 100, -1, 60, 5, true, "solid", "avoid", "center" });
     QCOMPARE(paragraph->caption(),
              strings::get("settings.paragraph_adjustments_value")
                      .arg(strings::get("reader.publisher_spacing"), strings::percentage(60))
@@ -991,9 +1103,9 @@ void ReaderLifecycleTests::settingsPageBindings()
     QCOMPARE(stylingRequests, expectedFeatures);
     auto *beautifier = panel.findChild<QPushButton *>("settingsBeautifierSettings");
     QVERIFY(beautifier);
-    panel.settingsPages->setCurrentIndex(int(SettingsPage::Styling));
+    panel.selectPage(SettingsPage::Styling);
     beautifier->click();
-    QCOMPARE(panel.settingsPages->currentIndex(), int(SettingsPage::Normalization));
+    QCOMPARE(int(panel.currentPage()), int(SettingsPage::Normalization));
     panel.detachStylingPage();
     const auto retired = panel.stylingPage.draft().normalization;
     auto *recommended = panel.findChild<QPushButton *>("settingsNormalizationRecommended");

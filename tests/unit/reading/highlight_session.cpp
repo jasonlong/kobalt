@@ -136,6 +136,47 @@ int main(int argc, char **argv)
         require(!first.start.isEmpty(), "No source text fixture for highlight");
         model.cancelSearch();
         if (sqlite) {
+            QTemporaryDir root;
+            const QString identity = "sqlite-highlight-import";
+            HighlightStore seed(root.path(), identity, model.sourceHash(), "Book");
+            require(seed.load(), "Cannot initialize highlight import fixture");
+            Highlight local{ "local",    first.start, first.end,
+                             first.text, "Chapter",   QDateTime::currentDateTimeUtc() };
+            const Highlight remote{ "remote",  last.start, last.end,
+                                    last.text, "Chapter",  local.created };
+            seed.setHighlights({ local });
+            require(seed.save(), "Cannot seed highlight import fixture");
+            HighlightSession marks(model, layout, root.path(), identity, model.sourceHash(),
+                                   "Book");
+            const AnnotationPairings changes{ { "crosspoint", QString(64, '1') },
+                                              { { "hremote",
+                                                  QJsonObject{ { "color", remote.color } } } } };
+            for (bool retry : { false, true }) {
+                {
+                    SqliteSessionWriteFailure blocked(root.path(), 1);
+                    require(marks.applySync(marks.generation(), { local, remote }, changes),
+                            "Cannot start highlight import");
+                    waitUntil([&] { return !marks.saving(); });
+                    require(marks.hasFailedSave() && !marks.find(remote.id),
+                            "Failed highlight import did not roll back");
+                }
+                if (retry)
+                    require(marks.retryFailedSave(), "Cannot retry highlight import");
+                else {
+                    local.color = "pink";
+                    require(marks.recolor(local.id, local.color),
+                            "Cannot edit after failed highlight import");
+                }
+                waitUntil([&] { return !marks.saving(); });
+                QJsonObject state;
+                require(!marks.hasFailedSave() && bool(marks.find(remote.id)) == retry
+                                && AnnotationDatabase::exchangeState(seed.syncBook(), changes.scope,
+                                                                     &state, false)
+                                && state == (retry ? changes.rows : QJsonObject{}),
+                        "Highlight pairing committed without its imported row or was lost on retry");
+            }
+        }
+        if (sqlite) {
             QTemporaryDir damagedRoot;
             const QString identity = "sqlite-damaged-highlight";
             HighlightStore seed(damagedRoot.path(), identity, model.sourceHash(), "Book");
@@ -314,8 +355,8 @@ int main(int argc, char **argv)
             HighlightSession futureSession(model, layout, annotations.path(), identity,
                                            model.sourceHash(), "Future");
             bool futureDone = false;
-            futureSession.save(first.start, last.end, future.id, [&](bool ok) {
-                require(ok, "Cannot edit future-color passage");
+            futureSession.save(first.start, last.end, future.id, [&](const QString &savedId) {
+                require(savedId == future.id, "Editing a future-color passage changed its ID");
                 futureDone = true;
             });
             waitUntil([&] { return futureDone && !futureSession.saving(); });
@@ -342,23 +383,38 @@ int main(int argc, char **argv)
                     "Changing annotation appearance lost its note");
         }
         bool completed = false, saved = false;
-        session.save(first.start, last.end, {}, [&](bool ok) {
-            saved = ok;
+        QString createdId;
+        session.save(first.start, last.end, {}, [&](const QString &savedId) {
+            createdId = savedId;
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
         require(saved && session.highlights().size() == 1, "Passage save failed");
+        require(createdId == session.highlights().first().id, "Save returned another passage's ID");
         completed = false;
-        session.save(
-                first.start, last.end, session.highlights().first().id,
-                [&](bool ok) {
-                    saved = ok;
-                    completed = true;
-                },
-                last.end, true, first.start, true);
+        TextRange prepared{ first.start, last.end, detail(session, createdId).text };
+        prepared.chosenStart = first.start;
+        prepared.chosenEnd = last.end;
+        prepared.sentenceStartPolicy = true;
+        prepared.text += QStringLiteral(" (prepared)");
+        const auto preparedGeneration = session.generation();
+        session.savePrepared(prepared, model.layoutRevision(), preparedGeneration, createdId,
+                             [&](const QString &savedId) {
+                                 saved = savedId == createdId;
+                                 completed = true;
+                             });
         waitUntil([&] { return completed; });
         require(saved, "Cannot save automatic endpoint provenance");
         const auto beforeColor = detail(session, session.highlights().first().id);
+        require(beforeColor.text == prepared.text && beforeColor.sentenceStartPolicy
+                        && beforeColor.chosenStart == first.start && !beforeColor.sentenceEndPolicy
+                        && beforeColor.chosenEnd.isEmpty(),
+                "Saving resolved the prepared range again or changed its punctuation");
+        bool obsolete = false;
+        session.savePrepared(prepared, model.layoutRevision(), preparedGeneration, createdId,
+                             [&](const QString &id) { obsolete = id.isEmpty(); });
+        require(obsolete, "A previous selection replaced a newer generation");
         require(beforeColor.color == "gray", "New omitted color was not gray");
         require(session.recolor(beforeColor.id, "blue")
                         && session.highlights().first().color == "blue"
@@ -377,30 +433,30 @@ int main(int argc, char **argv)
                 "Unsupported explicit style was accepted");
         const auto passage = session.highlights().first();
         completed = false;
-        session.save(first.start, last.end, {}, [&](bool ok) {
-            saved = ok;
+        session.save(first.start, last.end, {}, [&](const QString &savedId) {
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
         require(!saved && session.highlights().size() == 1 && session.error() == "overlap",
                 "Overlapping create changed saved highlights");
         completed = false;
-        session.save(first.start, first.end, passage.id, [&](bool ok) {
-            saved = ok;
+        session.save(first.start, first.end, passage.id, [&](const QString &savedId) {
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
         require(saved, "Cannot shorten first highlight");
         completed = false;
-        session.save(last.start, last.end, {}, [&](bool ok) {
-            saved = ok;
+        session.save(last.start, last.end, {}, [&](const QString &savedId) {
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
         require(saved && session.highlights().size() == 2, "Disjoint highlights were rejected");
         completed = false;
-        session.save(first.end, last.start, {}, [&](bool ok) {
-            saved = ok;
+        session.save(first.end, last.start, {}, [&](const QString &savedId) {
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
@@ -417,8 +473,8 @@ int main(int argc, char **argv)
                 QCoreApplication::processEvents();
             }
             completed = false;
-            session.save(first.start, last.end, passage.id, [&](bool ok) {
-                saved = ok;
+            session.save(first.start, last.end, passage.id, [&](const QString &savedId) {
+                saved = !savedId.isEmpty();
                 completed = true;
             });
             waitUntil([&] { return completed; });
@@ -439,6 +495,10 @@ int main(int argc, char **argv)
         require(model.style(model.fontSize() == 64 ? 63 : 64, 120),
                 "Cannot reflow highlight fixture");
         require(model.layoutRevision() != beforeReflow, "Reflow kept the prior layout generation");
+        bool stale = false;
+        session.savePrepared(prepared, beforeReflow, session.generation(), createdId,
+                             [&](const QString &id) { stale = id.isEmpty(); });
+        require(stale, "Accepted a selection from the previous layout");
         bool pendingLayoutDiscarded = false;
         model.bookmarkLocations({ first.start }, [&](BookmarkLocations result) {
             require(result.pages.isEmpty(),
@@ -546,8 +606,8 @@ int main(int argc, char **argv)
                     "Reopened session lost full passage");
         }
         completed = false;
-        session.save(first.start, first.end, passage.id, [&](bool ok) {
-            saved = ok;
+        session.save(first.start, first.end, passage.id, [&](const QString &savedId) {
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
@@ -559,8 +619,8 @@ int main(int argc, char **argv)
                 "Editing changed passage identity or kept old text");
         require(session.remove(passage.id) && session.highlights().size() == 1, "Delete failed");
         completed = false;
-        session.save("bad", first.end, {}, [&](bool ok) {
-            saved = ok;
+        session.save("bad", first.end, {}, [&](const QString &savedId) {
+            saved = !savedId.isEmpty();
             completed = true;
         });
         waitUntil([&] { return completed; });
@@ -613,15 +673,16 @@ int main(int argc, char **argv)
         require(session.highlights().first().style == previous.style
                         && samePassage(previous, detail(session, previous.id)),
                 "Failed restyle kept its change in memory");
+        prepared.sentenceEndPolicy = true;
+        prepared.end = prepared.chosenEnd = first.end;
+        prepared.text = first.text;
         engineActivity().pause(true);
         completed = false;
-        session.save(
-                first.start, first.end, previous.id,
-                [&](bool ok) {
-                    saved = ok;
-                    completed = true;
-                },
-                first.end, true, first.start, true);
+        session.savePrepared(prepared, model.layoutRevision(), session.generation(), previous.id,
+                             [&](const QString &savedId) {
+                                 saved = !savedId.isEmpty();
+                                 completed = true;
+                             });
         waitUntil([&] { return completed && saveFailures == 3; });
         waitUntil([&] { return engineActivity().quiescent(); });
         engineActivity().pause(false);
@@ -637,13 +698,11 @@ int main(int argc, char **argv)
                     "Cannot restore atomic highlight fixture");
         require(readSaved() == savedBytes, "Failed edit replaced prior saved bytes");
         completed = false;
-        session.save(
-                first.start, first.end, previous.id,
-                [&](bool ok) {
-                    saved = ok;
-                    completed = true;
-                },
-                first.end, true, first.start, true);
+        session.savePrepared(prepared, model.layoutRevision(), session.generation(), previous.id,
+                             [&](const QString &savedId) {
+                                 saved = !savedId.isEmpty();
+                                 completed = true;
+                             });
         waitUntil([&] { return completed; });
         require(saved && session.highlights().size() == 1
                         && session.highlights().first().id == previous.id
@@ -653,13 +712,14 @@ int main(int argc, char **argv)
                         && session.highlights().first().sentenceEndPolicy,
                 "Retry failed or changed identity, creation date or punctuation provenance");
         completed = false;
-        session.save(
-                last.start, last.end, {},
-                [&](bool ok) {
-                    saved = ok;
+        session.savePrepared(
+                { last.start, last.end, last.text }, model.layoutRevision(), session.generation(),
+                {},
+                [&](const QString &savedId) {
+                    saved = !savedId.isEmpty();
                     completed = true;
                 },
-                {}, false, {}, false, "yellow");
+                "yellow");
         waitUntil([&] { return completed; });
         require(saved && session.highlights().last().color == "yellow",
                 "Explicit create color was lost");
@@ -749,8 +809,8 @@ int main(int argc, char **argv)
             waitUntil([&] { return !compact.saving(); });
             isCompact();
             bool adjusted = false;
-            compact.save(first.start, first.end, a.id, [&](bool ok) {
-                require(ok, "Cannot adjust compact saved highlight");
+            compact.save(first.start, first.end, a.id, [&](const QString &savedId) {
+                require(savedId == a.id, "Adjusting a compact highlight changed its ID");
                 adjusted = true;
             });
             waitUntil([&] { return adjusted && !compact.saving(); });
@@ -758,7 +818,16 @@ int main(int argc, char **argv)
             isCompact();
             // Writing a note on a compact record keeps the rest of its payload.
             const QString note = QStringLiteral("Named on a whim.\nSee chapter 3.");
-            require(compact.setNote(b.id, note), "Cannot write a note on a compact highlight");
+            const auto original = detail(compact, b.id);
+            const auto generation = compact.generation();
+            require(compact.setEditorNote(original, generation, note),
+                    "Cannot write a note on a compact highlight");
+            require(compact.excerpts({ a.id }, &excerpts)
+                            && compact.excerpts({ a.id, b.id }, &excerpts)
+                            && excerpts.last().note == note,
+                    "Paging discarded the pending note");
+            require(!compact.setEditorNote(original, generation, "stale"),
+                    "Editor replaced a newer note");
             waitUntil([&] { return !compact.saving(); });
             isCompact();
             const auto noted = detail(compact, b.id);
@@ -776,7 +845,11 @@ int main(int argc, char **argv)
             require(!compact.setNote(b.id, QString(HighlightStore::maxNoteUnits + 1, QChar('x')))
                             && detail(compact, b.id).note.isEmpty(),
                     "An oversized note was accepted");
+            const auto removed = detail(compact, b.id);
+            const auto beforeRemoval = compact.generation();
             require(compact.remove(b.id) && compact.highlights().size() == 1
+                            && !compact.setEditorNote(removed, beforeRemoval, note)
+                            && compact.indexOf(a.id) == 0 && compact.indexOf(b.id) < 0
                             && detail(compact, a.id).note == a.note,
                     "Compact deletion changed the remaining note");
             waitUntil([&] { return !compact.saving(); });

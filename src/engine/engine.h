@@ -1,10 +1,10 @@
 #pragma once
 #include "assets/font_catalog.h"
-#include "engine/font_defaults.h"
-#include "engine/links.h"
-#include "engine/query.h"
-#include "engine/types.h"
-#include "engine/word_counts.h"
+#include "font_defaults.h"
+#include "links.h"
+#include "query.h"
+#include "types.h"
+#include "word_counts.h"
 #include "platform/api/position_codec.h"
 #include "publication/location.h"
 #include "publication/opening_result.h"
@@ -64,6 +64,10 @@ public:
     virtual const char *name() const = 0;
 
     virtual bool initializeFonts() = 0;
+
+    // Prime the book-independent font data needed to identify a layout.
+    virtual void prepareLayoutFonts() { fontCatalog(); }
+
     virtual QStringList fontFaces() = 0;
     virtual QVector<ReadingFont> fontCatalog() = 0;
     virtual const EngineFontInputs &fontInputs() const = 0;
@@ -74,7 +78,8 @@ public:
                                const QJsonObject &saved, QString *error,
                                OpeningProgress progress = {}, OpeningResult *result = nullptr,
                                std::function<void()> coverReady = {},
-                               std::function<void()> cacheReady = {}) = 0;
+                               std::function<void()> cacheReady = {},
+                               std::function<bool()> cancelled = {}) = 0;
     virtual bool rebindResources(const std::shared_ptr<ResourceCache> &resources,
                                  const QMap<QString, qint64> &sizes) = 0;
     // Set before opening. CREngine keeps parsed books and their pages in
@@ -211,7 +216,7 @@ public:
     // and the markup of its target already give the answer.
     virtual LinkDetails linkDetails(const QString &source, bool preview = true,
                                     const std::function<bool()> &current = {},
-                                    bool noteOnly = false) = 0;
+                                    LinkLookup lookup = {}) = 0;
     virtual SearchBatch searchPage(const QString &query, int page) = 0;
     // Worker-only, incremental preparation. The cache belongs to this layout.
     virtual bool prepareSearch() = 0;
@@ -259,9 +264,11 @@ public:
     // stayInChapter, it starts earlier near a chapter's end, so that a full screen stays in
     // the chapter. Without it, the text continues past the chapter to fill the screen.
     virtual QImage imageFromAnchor(bool stayInChapter = true) = 0;
-    virtual bool loadNextImage() = 0;
-    // The idle book keeps its active layout, not images or an alternate layout.
-    virtual void releaseImages() = 0;
+    virtual bool retryImage(int index) = 0;
+    virtual bool loadNextImage(const std::function<bool()> &current = {}) = 0;
+    // Drop decoded resources and alternate layouts. A retained book can keep
+    // the finished page in its normal page cache until the next opening.
+    virtual void releaseImages(bool keepCurrentPage = false) = 0;
 
     // The images on the pages of these positions, such as bookmarks, are the
     // last decoded images to be dropped when memory is short.
@@ -271,6 +278,9 @@ public:
     // replaced. Their teardown can write the parsed-book cache, so it waits
     // for idle time instead of holding up the turn.
     virtual void releaseRetired() { }
+
+    // Alternate layouts and neighbours still use the old publication lease.
+    virtual void dropSideDocuments() { }
 
     // Compares the cached images of two pages ahead of a turn between them.
     // Cache key of a page's cached image, or 0. Never draws.
@@ -311,6 +321,14 @@ public:
     };
 
     QJsonObject mainTextMarks;
+    // A window can show the current chapter before scanning the rest of the EPUB.
+    bool deferOpeningScans = false;
+
+    virtual bool prepareChapterImages(const std::function<bool()> &) { return true; }
+
+    virtual bool mainTextScanPending() const { return false; }
+
+    virtual bool prepareMainTextHints(const std::function<bool()> &) { return true; }
 
     // Set deferred when a source fragment is temporarily unavailable.
     virtual QString chapterBoundaryPosition(const QVector<ChapterLink> &links, int index,
@@ -335,6 +353,9 @@ public:
 
     // During frame capture, both saved marks can make the publication defaults unnecessary.
     virtual QPair<QString, QString> mainTextHints(bool /* forFrame */ = false) const { return {}; }
+
+    // Publisher boundaries are source positions, independent of manual marks and layout.
+    virtual QJsonObject mainTextHintRecord() const { return {}; }
 
     virtual RoughPages roughPages() const = 0;
 

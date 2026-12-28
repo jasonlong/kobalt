@@ -35,7 +35,8 @@ struct ReaderLocationProbe
 
 namespace {
 std::shared_ptr<ResourceCache> openPublication(EngineDocument &model, const test::BookFiles &files,
-                                               std::function<bool(const QString &)> allowRead = {})
+                                               std::function<bool(const QString &)> allowRead = {},
+                                               const QJsonObject &saved = {})
 {
     QMap<QString, qint64> sizes;
     for (auto it = files.cbegin(); it != files.cend(); ++it)
@@ -53,7 +54,7 @@ std::shared_ptr<ResourceCache> openPublication(EngineDocument &model, const test
                 return name.endsWith("label.png") ? QSize(128, 64) : QSize();
             });
     QString error;
-    require(model.openResources(source, sizes, { 600, 800 }, {}, &error), qPrintable(error));
+    require(model.openResources(source, sizes, { 600, 800 }, saved, &error), qPrintable(error));
     return source;
 }
 
@@ -156,6 +157,43 @@ void checkChapterImageReuse()
     }
 }
 
+void checkDeferredChapterImages()
+{
+    auto files = test::engineBook(true, 3, 1);
+    files["OEBPS/c2.xhtml"] = files["OEBPS/c3.xhtml"] =
+            test::publisherHtml("<img src='colors.png'/>");
+    int reads = 0;
+    EngineDocument model(test::readerFonts());
+    model.deferOpeningScans = true;
+    model.setChapterSlices(25);
+    auto resources = openPublication(model, files,
+                                     [&](const QString &name) {
+                                         if (name == "OEBPS/c2.xhtml" || name == "OEBPS/c3.xhtml")
+                                             ++reads;
+                                         return true;
+                                     },
+                                     { { "koblaze_first_spine_item", 0 } });
+    resources->releaseBytes();
+    reads = 0;
+    ReaderFrame first;
+    captureChapters(first, model);
+    require(model.partOfBook() && reads == 0 && first.chapters.size() == 3
+                    && !first.chapters[2].position.isEmpty()
+                    && first.chapters[2].labelImage.isEmpty(),
+            "The first frame should have destinations without opening image wrappers");
+    require(!model.prepareChapterImages([&] { return reads == 0; }) && reads == 1,
+            "An interruption should stop the next wrapper read");
+    resources->releaseBytes();
+    require(model.prepareChapterImages([] { return true; }) && reads == 2,
+            "A resumed probe should reuse completed files");
+    const auto chapters = model.chapters();
+    require(chapters[1].labelImage == "OEBPS/colors.png"
+                    && chapters[2].labelImage == "OEBPS/colors.png"
+                    && chapters[2].position == first.chapters[2].position
+                    && first.chapters[1].labelImage.isEmpty(),
+            "Deferred images changed the original frame or its destinations");
+}
+
 void checkChapterImageProbeLimit()
 {
     auto files = test::engineBook(true, 129, 0);
@@ -193,6 +231,62 @@ void checkChapterGlossary()
     openPublication(model, files);
     require(model.mainTextHints().second == "/body/DocFragment[3]/body[1]/section[1]",
             "A glossary inside a chapter hid later text and the publication glossary");
+}
+
+void checkRepeatedBodyMatter()
+{
+    const auto chapter = [](const QByteArray &body) {
+        auto bytes = test::publisherHtml(body);
+        bytes.replace("<body>", "<body epub:type='bodymatter z3998:fiction'>");
+        return bytes;
+    };
+    const auto story = chapter("<section epub:type='chapter'><p>Story</p></section>");
+    const auto notes = test::publisherHtml("<section epub:type='backmatter'>Notes</section>");
+    auto files = test::publisherPackage(
+            "en", "Repeated bodies",
+            { { "first.xhtml", story }, { "second.xhtml", story }, { "last.xhtml", notes } },
+            "<itemref idref='first.xhtml'/><itemref idref='second.xhtml'/><itemref idref='last.xhtml'/>");
+    const QString first = "/body/DocFragment[1]/body[1]";
+    const QString second = "/body/DocFragment[2]";
+    const QString end = "/body/DocFragment[3]/body[1]/section[1]";
+    {
+        EngineDocument model(test::readerFonts());
+        int reads = 0;
+        auto resources = openPublication(model, files, [&](const QString &) {
+            ++reads;
+            return true;
+        });
+        require(model.mainTextHints() == qMakePair(first, end),
+                "A repeated body changed the range");
+        QString error;
+        require(model.showSpineItems(0, 0, &error), qPrintable(error));
+        resources->releaseBytes();
+        reads = 0;
+        const auto body = second + "/body[1]";
+        require(model.validMainTextRange(second, body) && !model.validMainTextRange(body, second)
+                        && reads == 0,
+                "The unloaded chapter lost its body order or required another read");
+    }
+
+    // A type can appear anywhere after the opening tag, with a different
+    // prefix or an escaped value. The prefix read alone cannot rule it out.
+    for (const auto &type : { "backmatter", "back&#109;atter" }) {
+        files["second.xhtml"] =
+                chapter("<p>" + QByteArray(2048, 'x')
+                        + "</p><section xmlns:x='http://www.idpf.org/2007/ops' x:type = '" + type
+                        + "'>Notes</section>");
+        EngineDocument model(test::readerFonts());
+        openPublication(model, files);
+        require(model.mainTextHints() == qMakePair(first, second + "/body[1]/section[1]"),
+                "A later boundary inside a repeated body was skipped");
+    }
+
+    files["first.xhtml"] = chapter("<section epub:type='index'>Local index</section>");
+    files["second.xhtml"] = story;
+    EngineDocument model(test::readerFonts());
+    openPublication(model, files);
+    require(model.mainTextHints() == qMakePair(first, end),
+            "A later chapter failed to cancel a tentative end");
 }
 
 // A typed narrative passage must touch the main text in reading order.
@@ -415,6 +509,104 @@ void checkBoundaryScanAcrossChapterMode()
     }
 }
 
+// A new engine can restore both a detected range and a completed scan with no
+// range. A replacement EPUB or a failed scan must read the source again.
+void checkSavedMainTextHints()
+{
+    for (bool marked : { false, true }) {
+        const auto files = test::publisherPackage(
+                "en", "Stored boundaries",
+                { { "front.xhtml", test::publisherHtml("<p>Front</p>") },
+                  { "story.xhtml",
+                    test::publisherHtml(
+                            marked ? "<section epub:type='bodymatter'><p>Main</p></section>"
+                                     "<section epub:type='backmatter'><section epub:type='epilogue'>"
+                                     "Ending</section>Preview</section>"
+                                   : "<p>Body</p>") } },
+                "<itemref idref='front.xhtml'/><itemref idref='story.xhtml'/>");
+        int reads = 0;
+        bool fail = false;
+        const auto count = [&](const QString &name) {
+            if (name != "story.xhtml")
+                return true;
+            ++reads;
+            return !fail;
+        };
+        QJsonObject saved;
+        QPair<QString, QString> expected;
+        {
+            EngineDocument model(test::readerFonts());
+            model.setDocumentCache({}, "first", {}, 0);
+            auto resources = openPublication(model, files, count);
+            resources->releaseBytes();
+            reads = 0;
+            ReaderFrame frame;
+            captureChapters(frame, model);
+            expected = model.mainTextHints();
+            require(reads > 0 && marked == !expected.first.isEmpty(), "Missing first scan");
+            saved = frame.state;
+            require(!saved.value("main_text_hints").toObject().isEmpty(),
+                    "Missing boundary record");
+        }
+        {
+            EngineDocument model(test::readerFonts());
+            model.setDocumentCache({}, "first", {}, 0);
+            openPublication(model, files);
+            require(model.setChapterMode(true, {}, {}) && model.partOfBook(),
+                    "Cannot stage the boundary scan in chapter mode");
+            model.deferOpeningScans = true;
+            ReaderFrame frame;
+            captureChapters(frame, model);
+            require(model.mainTextScanPending() && !frame.state.contains("main_text_hints"),
+                    "An opening frame completed the boundary scan");
+            int checks = 0;
+            require(!model.prepareMainTextHints([&] { return ++checks == 1; })
+                            && model.mainTextScanPending() && model.mainTextHintRecord().isEmpty(),
+                    "An interrupted scan published incomplete boundaries");
+            require(model.prepareMainTextHints([] { return true; }) && !model.mainTextScanPending()
+                            && model.mainTextHints() == expected
+                            && model.mainTextHintRecord()
+                                    == saved.value("main_text_hints").toObject(),
+                    "A cancelled boundary scan failed to resume");
+        }
+        if (marked) {
+            auto old = saved.value("main_text_hints").toObject();
+            old["end_order"] = -1;
+            EngineDocument model(test::readerFonts());
+            model.setDocumentCache({}, "first", {}, 0);
+            openPublication(model, files, count, { { "main_text_hints", old } });
+            require(model.mainTextHints() == expected
+                            && model.mainTextHintRecord()
+                                    == saved.value("main_text_hints").toObject(),
+                    "Did not recover the missing text node order");
+        }
+        for (bool replaced : { false, true }) {
+            EngineDocument model(test::readerFonts());
+            model.setDocumentCache({}, replaced ? "second" : "first", {}, 0);
+            auto resources = openPublication(model, files, count, saved);
+            resources->releaseBytes();
+            reads = 0;
+            require(model.mainTextHints() == expected && (replaced ? reads > 0 : reads == 0),
+                    "The publication fingerprint did not control boundary reuse");
+            if (marked) {
+                require(expected.second.endsWith("/text()[1].0")
+                                && model.setChapterMode(true, {}, {}) && model.partOfBook(),
+                        "Could not leave the epilogue outside the chapter window");
+                require(model.validMainTextRange(expected.first, expected.second)
+                                && !model.validMainTextRange(expected.second, expected.first),
+                        "Lost source order inside one chapter");
+            }
+        }
+        EngineDocument model(test::readerFonts());
+        model.setDocumentCache({}, "first", {}, 0);
+        auto resources = openPublication(model, files, count);
+        resources->releaseBytes();
+        fail = true;
+        model.mainTextHints();
+        require(model.mainTextHintRecord().isEmpty(), "Saved an interrupted scan");
+    }
+}
+
 void checkBoxedMainTextBoundaries()
 {
     const auto body = test::publisherHtml(
@@ -575,6 +767,22 @@ void checkNavigation(bool epub3)
     if (epub3) {
         const auto chapter = model.chapters().value(0);
         require(chapter.title == "Map of the coast", "Image text was lost");
+        {
+            // This illustration appears only in Contents. The reader has no
+            // page placeholder to tap after a transient transfer failure.
+            int attempts = 0;
+            EngineDocument retry(test::readerFonts());
+            openPublication(retry, files, [&](const QString &name) {
+                return name != chapter.labelImage || ++attempts > 1;
+            });
+            require(retry.imageAt({}, chapter.labelImage).isNull() && attempts == 1
+                            && retry.resourceError().isEmpty(),
+                    "A failed Contents image interrupted reading");
+            const auto next = retry.imageAt({}, chapter.labelImage);
+            require(attempts == 2 && next.size() == QSize(128, 64)
+                            && qGreen(next.pixel(1, 1)) == 192,
+                    "Reopening a failed Contents image did not retry its transfer");
+        }
         const auto preview = model.imageAt({}, chapter.labelImage);
         require(preview.size() == QSize(128, 64) && qGreen(preview.pixel(1, 1)) == 192,
                 "Preview showed a placeholder instead of the artwork");
@@ -705,6 +913,29 @@ void checkUtf16ReadBoundaries(bool bigEndian)
     seekReader.Reset();
     require(seekReader.ReadTextBytes(2, 4, &scalar, 1, 0) == 1 && scalar == 0x20000,
             "A bounded seek must read both halves of the pair when the stream returns two bytes");
+}
+
+void checkPrefixedClosingTags()
+{
+    for (const auto &tag : { QByteArray("style"), QByteArray("script") }) {
+        for (const int remaining : { 10, 513, XML_CHAR_BUFFER_SIZE }) {
+            const QByteArray prefix(remaining - 5, 'x');
+            const QByteArray name = prefix + ":" + tag;
+            QByteArray xml = "<html xmlns='http://www.w3.org/1999/xhtml'><head xmlns:" + prefix
+                    + "='http://www.w3.org/1999/xhtml'><" + name + ">";
+            // Split the closing tag or make it larger than the entire buffer.
+            if (remaining < XML_CHAR_BUFFER_SIZE)
+                xml = xml.leftJustified(XML_CHAR_BUFFER_SIZE - remaining);
+            xml += "</" + name + "></head><body><p>Kingfisher</p></body></html>";
+            EngineDocument engine(test::readerFonts());
+            openPublication(engine,
+                            test::publisherPackage("en", "Prefixed tags",
+                                                   { { "chapter.xhtml", xml } },
+                                                   "<itemref idref='chapter.xhtml'/>"));
+            require(hasSingleSearchHit(engine, "Kingfisher"),
+                    "Text after the prefixed closing tag must remain readable");
+        }
+    }
 }
 
 // The chapter's encoding must not change which Unicode text the reader can find.
@@ -907,7 +1138,8 @@ public:
 
 void checkInterlacedGifRows()
 {
-    const auto check = [](const char *hex, int height, int left, int top, int width) {
+    const auto check = [](const char *hex, int height, int left, int top, int width,
+                          lUInt32 lastColor = 0x0000ff) {
         auto bytes = QByteArray::fromHex(hex);
         auto source =
                 LVCreateStreamImageSource(LVCreateMemoryStream(bytes.data(), bytes.size(), false));
@@ -916,7 +1148,7 @@ void checkInterlacedGifRows()
         InterlacedGifPixels actual;
         require(source->Decode(&actual) && actual.rows == (1 << height) - 1,
                 "Interlaced GIF did not emit every row");
-        const lUInt32 stripes[] = { 0xff0000, 0x00ff00, 0x0000ff };
+        const lUInt32 stripes[] = { 0xff0000, 0x00ff00, lastColor };
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < 4; ++x) {
                 const bool inFrame = y >= top && y < top + 3 && x >= left && x < left + width;
@@ -931,6 +1163,14 @@ void checkInterlacedGifRows()
           3, 0, 0, 4);
     check("47494638396104000500810000112233ff000000ff000000ff2c01000100020003004002050cc3711455003b",
           5, 1, 1, 2);
+    // The logical screen uses the global palette even when the frame has its own.
+    check("47494638396104000500810000112233ff000000ff000000ff2c0100010002000300c1"
+          "abcdefff000000ff000000ff02050cc3711455003b",
+          5, 1, 1, 2);
+    // Local index zero is red. Its global counterpart is the background color.
+    check("47494638396104000500810000112233ff000000ff000000ff2c0100010002000300c0"
+          "ff000000ff0002050441100c53003b",
+          5, 1, 1, 2, 0xff0000);
 }
 
 // Fills the stack below the caller with one byte value.
@@ -1413,8 +1653,41 @@ void checkNestingDepth()
     }
 }
 
+void checkSvgAlpha()
+{
+    struct Pixels : LVImageDecoderCallback
+    {
+        int rows = 0;
+
+        void OnStartDecode(LVImageSource *) override { }
+
+        bool OnLineDecoded(LVImageSource *source, int, lUInt32 *row) override
+        {
+            require(source->GetWidth() == 3 && row[0] == 0x00123456 && row[2] == 0xff000000,
+                    "SVG opaque color or transparent background changed");
+            require((row[1] & 0x00ffffff) == 0x00ff0000
+                            && ((row[1] >> 24) == 127 || (row[1] >> 24) == 128),
+                    "SVG translucent red needs straight RGB and inverted alpha");
+            ++rows;
+            return true;
+        }
+
+        void OnEndDecode(LVImageSource *, bool errors) override
+        {
+            require(!errors, "SVG decode failed");
+        }
+    } pixels;
+
+    QByteArray svg = "<svg xmlns='http://www.w3.org/2000/svg' width='3' height='1'>"
+                     "<rect width='1' height='1' fill='#123456'/>"
+                     "<rect x='1' width='1' height='1' fill='red' fill-opacity='0.5'/></svg>";
+    auto source = LVCreateStreamImageSource(LVCreateMemoryStream(svg.data(), svg.size(), false));
+    require(!source.isNull() && source->Decode(&pixels) && pixels.rows == 1, "Missing SVG pixels");
+}
+
 void checkCodecs()
 {
+    checkSvgAlpha();
     // A solid 20 x 20 red image and a two-glyph TrueType font with a triangular A.
     auto image = QByteArray::fromBase64("UklGRh4AAABXRUJQVlA4TBEAAAAvE8AEAAdQhnoXof+BiOh/AAA=");
     require(inspectImageHeader(image).size == QSize(20, 20), "Missing WebP layout dimensions");
@@ -1525,6 +1798,7 @@ int main(int argc, char **argv)
         checkNestingDepth();
         return 0;
     }
+    checkRepeatedBodyMatter();
     checkNarrativeBoundaries();
     require(!entitiesRefused(
                     "<!DOCTYPE html [<!ENTITY nbsp \"&#160;\"><!ENTITY mdash \"&#x2014;\">]>"),
@@ -1596,6 +1870,7 @@ int main(int argc, char **argv)
     require(optional.readOptional("missing", 8192).isEmpty()
                     && optional.readBounded("present", 8) == "ok",
             "Optional chapter probe blocked another member");
+    checkPrefixedClosingTags();
     checkInlinePrintedPages();
     checkDtbookChapterWindow();
     checkCodecs();
@@ -1612,10 +1887,12 @@ int main(int argc, char **argv)
     checkHeadStylesheets();
     checkChapterImageWrappers();
     checkChapterImageReuse();
+    checkDeferredChapterImages();
     checkChapterImageProbeLimit();
     checkChapterGlossary();
     checkUnloadedMainTextRange();
     checkBoundaryScanAcrossChapterMode();
+    checkSavedMainTextHints();
     checkSavedMainTextBoundaries();
     checkBoxedMainTextBoundaries();
     checkUnresolvedSpineFallbacks();

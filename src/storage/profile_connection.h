@@ -2,6 +2,7 @@
 #include "support/diagnostics.h"
 #include <QSqlDatabase>
 #include <QString>
+#include <QStringList>
 #include <functional>
 #include <memory>
 
@@ -40,4 +41,10 @@ private:
 // It keeps the caller's choice of routine writes. A Failure becomes `error`
 // and a false result.
 bool guarded(QString *error, const std::function<void()> &operation);
+
+// Do not open a partially moved set of SQLite files after a power loss.
+inline QString backupMarker(const QString &directory)
+{
+    return directory + QStringLiteral("/.kobalt-backup-pending");
+}
 } // namespace kobalt::storage::profile

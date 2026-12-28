@@ -42,6 +42,9 @@ public:
     QNetworkRequest last;
     QHash<QString, QPair<int, QByteArray>> pages;
     QList<QNetworkRequest> probes;
+    QList<QNetworkRequest> bookmarkProbes;
+    QByteArray bookmarkPage;
+    int bookmarkStatus = 404;
     QPointer<QNetworkReply> lastReply;
     Operation operation = GetOperation;
 
@@ -53,6 +56,10 @@ protected:
             probes.push_back(request);
             const auto page = pages.value(request.url().path(), qMakePair(404, QByteArray()));
             return new Reply(request, page.second, page.first, QNetworkReply::NoError, this);
+        }
+        if (request.url().path().endsWith("/api/v1/bookmarks/" + QString(32, '0'))) {
+            bookmarkProbes.push_back(request);
+            return new Reply(request, bookmarkPage, bookmarkStatus, QNetworkReply::NoError, this);
         }
         ++calls;
         last = request;
@@ -562,6 +569,11 @@ void grimmoryChecks(const QString &path)
     client.login("https://sync.example/api/koreader", "reader", "secret", done);
     wait(client);
     require(error.isEmpty() && client.signedIn(), "Grimmory authorizes the requested username");
+    error = "unchanged";
+    network.response = R"({"username":"reader","authorized":"OK"})";
+    client.login("https://sync.example/api/koreader", "reader", "secret", done);
+    wait(client);
+    require(error.isEmpty(), "An authorization can also echo the requested username");
     kosync::Progress parsed;
     auto progress =
             QJsonDocument::fromJson(
@@ -576,9 +588,11 @@ void grimmoryChecks(const QString &path)
     require(kosync::parseProgress(progress, &parsed) && parsed.found && parsed.timestamp == 0,
             "a null optional timestamp does not invalidate a usable position");
     for (const auto &body : { QByteArray(R"({"username":"another"})"),
+                              QByteArray(R"({"username":"another","authorized":"OK"})"),
                               QByteArray(R"({"username":"reader","authorized":"NO"})"),
                               QByteArray(R"({"username":123})") }) {
         network.response = body;
+        error.clear();
         client.login("https://sync.example/api/koreader", "reader", "secret", done);
         wait(client);
         require(!error.isEmpty(), "incorrect or contradictory authorization is rejected");
@@ -638,9 +652,13 @@ void detectSavedAccounts()
 
         if (setup.system == QByteArray("grimmory")) {
             http.pages[setup.page].first = 503;
+            QEventLoop failed;
             client.detectSavedServer(
-                    [](const QString &) { require(false, "failed probe labeled"); });
-            QCoreApplication::processEvents();
+                    [](const QString &) { require(false, "failed probe labeled"); },
+                    [&] { failed.quit(); });
+            QTimer::singleShot(1000, &failed, &QEventLoop::quit);
+            failed.exec();
+            require(http.bookmarkProbes.size() == 1, "unknown server checked for bookmarks");
             require(http.probes.size() == 1, "the initial discovery attempt ran");
             http.pages[setup.page].first = 200;
             http.probes.clear();
@@ -707,6 +725,11 @@ void savedServerWriteUsesCurrentAccount()
             started.acquire();
             require(client.recordSyncSuccess(), "record a new progress timestamp");
             client.queueSyncTime();
+            require(kosync::Client::accountWritesPending() && kosync::Client::releaseAccountWrites()
+                            && !kosync::Client::accountWritesPending(),
+                    "USB can drop a queued timestamp without waiting for a different writer");
+            // The account writer must still accept work after remount.
+            client.queueSyncTime();
         }
         QEventLoop pending;
         bool found = false;
@@ -758,6 +781,13 @@ void detectServerAndAuthenticate()
           "<title>Grimmory</title>", "kosync.system_grimmory", false, 1 },
         { "https://books.example/prefix", "/prefix/api/v1/koreader", "/prefix/",
           "<title>BookOrbit</title>", "kosync.system_bookorbit", false, 2 },
+        { "https://books.example/prefix",
+          "/prefix",
+          "/prefix/",
+          {},
+          "crosspoint.system",
+          false,
+          2 },
         { "https://books.example/custom", "/custom", "/custom/kosync", "Generic setup page",
           "kosync.system_compatible", false, 2 },
         { "https://books.example/kosync", "/kosync", "/kosync", "Docs mention cwasync.koplugin",
@@ -769,6 +799,12 @@ void detectServerAndAuthenticate()
         Network network;
         network.pages.insert("/prefix", qMakePair(301, QByteArray()));
         network.pages.insert(setup.htmlPath, qMakePair(200, setup.html));
+        if (QByteArray(setup.label) == "crosspoint.system") {
+            network.pages[setup.htmlPath].first = 302;
+            network.bookmarkPage =
+                    R"({"document":"00000000000000000000000000000000","sync_version":2,"cursor":0,"items":[],"more":false})";
+            network.bookmarkStatus = 200;
+        }
         network.response = R"({"authorized":"OK"})";
         const auto filepath = dir.filePath(QString::number(index++));
         if (setup.basic)
@@ -795,6 +831,22 @@ void detectServerAndAuthenticate()
                         && client.serverSystemLabel() == strings::get(setup.label)
                         && network.probes.size() == setup.probeCount,
                 "discovery connects directly to the right endpoint and identifies the sync system");
+        if (setup.basic || client.serverSystemLabel() == strings::get("kosync.system_koreader"))
+            require(network.bookmarkProbes.isEmpty(),
+                    "no API probe for Basic or the official server");
+        if (client.canSyncAnnotations()) {
+            require(network.bookmarkProbes.size() == 1, "one annotation check after login");
+            const auto request = network.bookmarkProbes.front();
+            require(request.url().toString()
+                                    == "https://books.example/prefix/api/v1/bookmarks/"
+                                            + QString(32, '0') + "?cursor=0&limit=1"
+                            && request.rawHeader("x-auth-key")
+                                    == network.last.rawHeader("x-auth-key")
+                            && request.rawHeader("x-auth-user") == "reader"
+                            && request.attribute(QNetworkRequest::RedirectPolicyAttribute)
+                                    == QNetworkRequest::ManualRedirectPolicy,
+                    "the capability check uses the signed-in endpoint and never redirects");
+        }
         if (setup.probeCount)
             require(network.probes.last().url().path() == setup.htmlPath || detected.isEmpty(),
                     "recognition came from the product page");
@@ -818,7 +870,7 @@ void detectServerAndAuthenticate()
                     "known Calibre-Web deployments use Basic alone");
             kosync::Client restored(filepath, nullptr, &network);
             require(restored.signedIn() && restored.serverSystemLabel() == strings::get(setup.label)
-                            && restored.setAutomatic(false),
+                            && restored.setMode(kosync::Mode::Manual),
                     "Basic sign-in and product survive reopening and preference saves");
             network.response = "{}";
             const QByteArray digest(32, '1');
@@ -861,6 +913,77 @@ void detectServerAndAuthenticate()
                     && generic.serverSystemLabel() == strings::get("kosync.system_compatible"),
             "a redirect body cannot select Basic or supply a new server URL");
 
+    // Neither a branded page nor a redirected API response proves v2 support.
+    network.pages.insert("/", qMakePair(200, QByteArray("<title>CrossPoint Sync</title>")));
+    network.bookmarkPage =
+            R"({"document":"00000000000000000000000000000000","sync_version":2,"cursor":0,"items":[],"more":false})";
+    network.bookmarkStatus = 302;
+    const auto loginAs = [&](kosync::ServerType type) {
+        generic.login(
+                "https://books.example", "reader", "fixture",
+                [&](const QString &result) { redirectError = result; }, [](const QString &) {},
+                type);
+        wait(generic);
+        require(redirectError.isEmpty(), "optional discovery does not block authentication");
+    };
+    loginAs(kosync::ServerType::Automatic);
+    require(!generic.canSyncAnnotations(), "a redirect cannot identify CrossPoint");
+    network.bookmarkStatus = 200;
+    network.bookmarkPage.replace("\"sync_version\":2", "\"sync_version\":1");
+    loginAs(kosync::ServerType::Automatic);
+    require(!generic.canSyncAnnotations(), "legacy annotation responses are not v2");
+    const auto beforeFailure = network.bookmarkProbes.size();
+    network.response = "{}";
+    generic.login(
+            "https://books.example", "reader", "bad",
+            [&](const QString &result) { redirectError = result; }, [](const QString &) {});
+    wait(generic);
+    require(!redirectError.isEmpty() && network.bookmarkProbes.size() == beforeFailure,
+            "never send a bookmark check after failed authentication");
+    network.response = R"({"authorized":"OK"})";
+    const auto probes = network.probes.size() + network.bookmarkProbes.size();
+    loginAs(kosync::ServerType::CrossPoint);
+    require(generic.canSyncAnnotations() && generic.setSyncAnnotations(true),
+            "a manual override can opt in");
+    require(generic.setServerType(kosync::ServerType::Standard) && !generic.syncAnnotations(),
+            "standard sync disables annotations");
+    loginAs(kosync::ServerType::Standard);
+    require(!generic.detectSavedServer({}) && !generic.canSyncAnnotations()
+                    && network.probes.size() + network.bookmarkProbes.size() == probes,
+            "neither override sends discovery requests");
+    const auto pendingPath = dir.filePath("new-account");
+    kosync::Client pending(pendingPath, nullptr, &network);
+    network.bookmarkPage.replace("\"sync_version\":1", "\"sync_version\":2");
+    pending.login(
+            "https://books.example", "reader", "fixture",
+            [&](const QString &result) { redirectError = result; }, [](const QString &) {},
+            kosync::ServerType::Automatic, kosync::Client::Login::ReviewSettings);
+    wait(pending);
+    require(redirectError.isEmpty() && pending.setupPending() && pending.sendMetadata()
+                    && pending.canSyncAnnotations() && !pending.automatic()
+                    && !pending.syncAnnotations() && !pending.needsAnnotationOffer(),
+            "CrossPoint setup waits for explicit confirmation");
+    require(pending.setSetupAnnotations(false), "Save a draft opt-out");
+    kosync::Client resumed(pendingPath);
+    require(resumed.setupPending() && !resumed.automatic() && !resumed.setupAnnotations()
+                    && resumed.mode() == kosync::Mode::Automatic,
+            "an unfinished account stays paused after restart");
+    require(resumed.setSendMetadata(false) && resumed.setSetupAnnotations(true)
+                    && !kosync::Client(pendingPath).syncAnnotations() && resumed.finishSetup(true),
+            "confirm with metadata off");
+    kosync::Client confirmed(pendingPath, nullptr, &network);
+    require(!confirmed.setupPending() && confirmed.automatic() && confirmed.syncAnnotations()
+                    && !confirmed.sendMetadata(),
+            "only confirmed choices become active");
+    require(confirmed.logout(), "Sign out before reconnecting the same account");
+    confirmed.login(
+            "https://books.example", "reader", "fixture",
+            [&](const QString &result) { redirectError = result; }, [](const QString &) {},
+            kosync::ServerType::Automatic, kosync::Client::Login::ReviewSettings);
+    wait(confirmed);
+    require(redirectError.isEmpty() && confirmed.setupPending() && !confirmed.sendMetadata()
+                    && confirmed.setupAnnotations() && !confirmed.syncAnnotations(),
+            "Signing into the same account keeps the metadata opt-out and waits for consent");
     network.calls = 0;
     network.pages.insert("/kosync", qMakePair(200, QByteArray("<code>cwasync.koplugin</code>")));
     kosync::Client client(dir.filePath("cleartext"), nullptr, &network);
@@ -915,6 +1038,28 @@ int main(int argc, char **argv)
         kosync::Progress remote{ "local", "Kobalt", "this-device", 0.3, 100, true };
         require(sync.observe(remote, "local", "this-device") == Action::Current,
                 "unchanged position is not uploaded");
+        // Android can upload a later page on pause. The reader can then go
+        // back to the original page before the next foreground exchange.
+        auto resumed = sync;
+        const kosync::Progress deferred{ "later", "Kobalt", "this-device", 0.4, 101, true };
+        require(resumed.observe(deferred, "local", "this-device") == Action::Upload
+                        && resumed.needsSync("local"),
+                "A background upload invalidates the previous foreground acknowledgement");
+        require(resumed.observe(deferred, "local", "this-device") == Action::Upload,
+                "The foreground position remains eligible after an unsuccessful upload");
+        resumed.offer(deferred);
+        resumed.acceptRemote("resolved-later");
+        require(resumed.observe(deferred, "resolved-later", "this-device") == Action::Current,
+                "Accepting a remote position in the local layout does not echo it back");
+        auto unstamped = deferred;
+        unstamped.timestamp = 0;
+        require(resumed.observe(unstamped, "local", "this-device") == Action::Upload,
+                "A timestamp is optional when fetching this reader's progress");
+        resumed.uploaded("local");
+        require(!resumed.deferredBaseline().value("found").toBool(),
+                "Android cannot use the superseded GET as permission to overwrite progress");
+        require(resumed.observe(unstamped, "local", "this-device") == Action::Upload,
+                "A repeated background upload can have the same position and no timestamp");
         require(sync.observe(remote, "new-local", "this-device") == Action::Upload,
                 "a page turn makes progress dirty");
         remote = { "remote", "KOReader", "other-device", 0.4, 101, true };
@@ -937,6 +1082,22 @@ int main(int argc, char **argv)
         sync.uploaded("remote");
         require(sync.observe(remote, "later-local", "this-device") == Action::Upload,
                 "a completed older upload does not hide a later page turn");
+        require(sync.observe(remote, "earlier-local", "this-device", true) == Action::Compare,
+                "smart sync checks the order again even for a previously accepted position");
+        sync.offer(remote);
+        sync.keepLocal();
+        auto later = remote;
+        ++later.timestamp;
+        auto newUpdate = sync;
+        require(newUpdate.observe(later, "local", "this-device", true) == Action::Compare,
+                "a later write requires a fresh comparison");
+        require(sync.observe(remote, "local", "this-device", true) == Action::Upload,
+                "an explicit choice resolves an unknown order on the next tap");
+        require(sync.observe(remote, "local", "this-device", true) == Action::Upload,
+                "a failed or cancelled upload does not undo Stay here");
+        sync.uploaded("local");
+        require(sync.observe(remote, "local", "this-device", true) == Action::Compare,
+                "a successful upload consumes the choice");
     }
     {
         // CrossPoint finds the chapter only after /body/DocFragment[N]/body/.
@@ -1016,6 +1177,32 @@ int main(int argc, char **argv)
     require(kosync::serverUrl(" http://127.0.0.1:8080/kosync/// ").toString()
                     == "http://127.0.0.1:8080/kosync",
             "HTTP server keeps its scheme, port and normalized prefix");
+    {
+        Network network;
+        const auto path = directory.path() + "/encoded.json";
+        const QString url = "https://sync.example/my%20books";
+        kosync::Client client(path, nullptr, &network);
+        network.response = R"({"authorized":"OK"})";
+        client.login(url, "reader", "secret", [](QString) { });
+        wait(client);
+        require(client.signedIn(), "Sign in under a URL prefix containing an encoded space");
+        require(network.last.url().toEncoded() == "https://sync.example/my%20books/users/auth"
+                        && storage::readJson(path).value("server").toString() == url,
+                "The request and the account file both use the encoded server path");
+        kosync::Client reopened(path, nullptr, &network);
+        require(reopened.signedIn() && reopened.server() == url,
+                "An encoded server prefix survives reopening the account");
+        require(reopened.recordSyncSuccess() && reopened.persistSyncTime()
+                        && kosync::Client(path).lastSync().isValid(),
+                "The sync timestamp is saved for the same encoded server");
+        auto legacy = storage::readJson(path);
+        legacy["server"] = "https://sync.example/my books";
+        require(storage::writeJson(path, legacy), "Save a server as earlier clients did");
+        kosync::Client previous(path, nullptr, &network);
+        require(previous.signedIn() && previous.server() == url && previous.setDeviceName("Reader")
+                        && storage::readJson(path).value("server").toString() == url,
+                "A saved URL with a decoded space is usable and corrected on the next edit");
+    }
     {
         Network http;
         const QByteArray document("900150983cd24fb0d6963f7d28e17f72");
@@ -1156,7 +1343,7 @@ int main(int argc, char **argv)
         require(scenario.signedIn() && scenario.username() == "eval"
                         && scenario.schedule().minutes == 0 && scenario.schedule().wakeWifi,
                 "a scenario account is used instead of the saved one");
-        require(!scenario.setAutomatic(false), "a scenario account is never saved");
+        require(!scenario.setMode(kosync::Mode::Manual), "a scenario account is never saved");
         require(kosync::readingIntervalMilliseconds(scenario.schedule()) == 30000,
                 "a scenario account without interval_ms keeps the 30-second check for every page");
         kosync::overrideAccount(QJsonObject{ { "schema", 1 },
@@ -1186,23 +1373,26 @@ int main(int argc, char **argv)
     kosync::Client reopened(path, nullptr, &network);
     require(reopened.signedIn() && reopened.deviceId() == client.deviceId(),
             "account and device ID survive restart");
-    require(reopened.setAutomatic(false) && !reopened.automatic(),
+    require(reopened.setMode(kosync::Mode::Manual) && !reopened.automatic(),
             "automatic sync can be disabled");
-    require(reopened.setAutomatic(true) && !kosync::automaticPaused(),
+    require(reopened.setMode(kosync::Mode::Automatic) && !kosync::automaticPaused(),
             "automatic sync is not paused by default");
     kosync::pauseAutomatic(true);
     require(kosync::automaticPaused() && reopened.automatic(),
             "a paused run keeps the saved automatic setting");
     kosync::pauseAutomatic(false);
     require(!kosync::automaticPaused(), "automatic sync resumes after a paused run");
-    require(reopened.setAutomatic(false) && !reopened.automatic(),
+    require(reopened.setMode(kosync::Mode::Manual) && !reopened.automatic(),
             "automatic sync can be disabled again");
+    require(reopened.mode() == kosync::Mode::Manual, "manual sync asks before moving by default");
+    require(reopened.setMode(kosync::Mode::ManualSmartSync), "manual smart sync can be saved");
     require(reopened.manualExplanation(), "older accounts explain manual sync on first use");
     require(reopened.setManualExplanation(false), "manual sync explanation can be acknowledged");
     kosync::Client explained(path);
-    require(!explained.manualExplanation() && !explained.automatic() && explained.signedIn(),
+    require(!explained.manualExplanation() && explained.mode() == kosync::Mode::ManualSmartSync
+                    && explained.signedIn(),
             "manual sync acknowledgment survives restart without changing sync mode or account");
-    require(explained.setDeviceName("Manual reader") && explained.setAutomatic(true),
+    require(explained.setDeviceName("Manual reader") && explained.setMode(kosync::Mode::Automatic),
             "other account edits succeed");
     require(!kosync::Client(path).manualExplanation(),
             "account edits preserve the manual sync preference");
@@ -1230,13 +1420,16 @@ int main(int argc, char **argv)
         object["sync_interval_minutes"] = 7;
         object["wake_wifi"] = "yes";
         object["auto_apply_forward"] = "yes";
+        object["automatic"] = false;
+        object["manual_smart_sync"] = "yes";
         require(stored.open(QIODevice::WriteOnly | QIODevice::Truncate)
                         && stored.write(QJsonDocument(object).toJson()) > 0,
                 "fixture writes invalid schedule values");
         stored.close();
         kosync::Client invalid(path);
-        require(invalid.schedule() == kosync::Schedule{} && invalid.storageError().isEmpty()
-                        && invalid.setAutomatic(true),
+        require(invalid.mode() == kosync::Mode::Manual && invalid.schedule() == kosync::Schedule{}
+                        && invalid.storageError().isEmpty()
+                        && invalid.setMode(kosync::Mode::Automatic),
                 "invalid schedule values use the defaults and keep the account writable");
         require(invalid.setSchedule({ 15, false })
                         && kosync::Client(path).schedule() == kosync::Schedule{},
@@ -1245,6 +1438,29 @@ int main(int argc, char **argv)
     require(!client.lastSync().isValid(), "login alone does not count as a progress sync");
     require(client.recordSyncSuccess(), "successful progress exchange records a timestamp");
     const auto synced = client.lastSync();
+    // Account edits and deferred timestamps must fit the account reader's byte limit.
+    {
+        const auto bounded = directory.path() + "/bounded.json";
+        auto object = storage::readJson(path);
+        object["extra"] = QString::fromUtf8("é");
+        const auto used = QJsonDocument(object).toJson(QJsonDocument::Compact).size();
+        object["extra"] = object["extra"].toString() + QString(storage::maxJsonBytes - used, 'x');
+        const auto full = QJsonDocument(object).toJson(QJsonDocument::Compact);
+        save(bounded, full);
+        kosync::Client limited(bounded);
+        require(full.size() == storage::maxJsonBytes && limited.signedIn()
+                        && !limited.setDeviceName(QString(128, 'x'))
+                        && storage::readJson(bounded) == object,
+                "An oversized account edit must leave the account intact");
+        require(limited.recordSyncSuccess() && !limited.persistSyncTime()
+                        && storage::readJson(bounded) == object,
+                "A timestamp must not make an account unreadable");
+        object["extra"] = object["extra"].toString().chopped(64);
+        save(bounded, QJsonDocument(object).toJson(QJsonDocument::Compact));
+        require(limited.persistSyncTime() && kosync::Client(bounded).lastSync().isValid()
+                        && storage::readJson(bounded)["extra"] == object["extra"],
+                "A retried timestamp must fit in compact form and retain unknown fields");
+    }
     require(!kosync::Client(path).lastSync().isValid(), "sync time stays in memory while reading");
     require(client.persistSyncTime(), "closing persists the informational timestamp");
     require(kosync::Client(path).customDeviceName() == "Manual reader"
@@ -1254,7 +1470,7 @@ int main(int argc, char **argv)
     require(synced.isValid()
                     && syncedReload.lastSync().toSecsSinceEpoch() == synced.toSecsSinceEpoch(),
             "last successful sync survives restart");
-    require(client.setAutomatic(true) && client.lastSync() == synced,
+    require(client.setMode(kosync::Mode::Automatic) && client.lastSync() == synced,
             "preference changes retain last sync");
     client.setDefaultDeviceName("Kobo Clara BW (Kobalt)");
     require(client.deviceName() == "Kobo Clara BW (Kobalt)",
@@ -1498,7 +1714,7 @@ int main(int argc, char **argv)
         save(invalidPath, QJsonDocument(invalid).toJson());
         kosync::Client fallback(invalidPath, nullptr, &network);
         require(!fallback.sendMetadata() && fallback.storageError().isEmpty()
-                        && fallback.setAutomatic(fallback.automatic()),
+                        && fallback.setMode(fallback.mode()),
                 "an invalid metadata choice reads as off and does not block writes");
     }
     for (const auto &body :
@@ -1566,7 +1782,7 @@ int main(int argc, char **argv)
         require(matching.recordSyncSuccess() && matching.setFilenameMatching(true)
                         && matching.filenameMatching() && !matching.lastSync().isValid(),
                 "switching matching method clears the old document's last-sync timestamp");
-        require(matching.setDeviceName("Matching reader") && matching.setAutomatic(false),
+        require(matching.setDeviceName("Matching reader") && matching.setMode(kosync::Mode::Manual),
                 "edit filename-mode preferences");
         kosync::Client restored(matchingPath, nullptr, &network);
         require(restored.filenameMatching() && restored.signedIn()
@@ -1597,7 +1813,7 @@ int main(int argc, char **argv)
         unsupported["match_method"] = "future";
         const auto futureBytes = QJsonDocument(unsupported).toJson();
         save(matchingPath, futureBytes);
-        require(!matching.setAutomatic(true),
+        require(!matching.setMode(kosync::Mode::Automatic),
                 "a matching method changed externally also blocks existing clients from overwriting it");
         kosync::Client invalid(matchingPath);
         require(!invalid.storageError().isEmpty() && !invalid.setFilenameMatching(true),
@@ -1681,7 +1897,7 @@ int main(int argc, char **argv)
         require(replies == 1, "a later sync finishes exactly once");
     }
     save(path, R"({"schema":99,"private":"preserve"})");
-    require(!reopened.setAutomatic(true),
+    require(!reopened.setMode(kosync::Mode::Automatic),
             "newer account schema blocks writes even after client construction");
     const bool explanation = reopened.manualExplanation();
     require(!reopened.setManualExplanation(!explanation)

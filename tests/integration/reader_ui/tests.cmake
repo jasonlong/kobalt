@@ -20,6 +20,7 @@ add_executable(kobalt-reader-ui-tests
     "${KOBALT_ROOT}/tests/integration/reader_ui/progress.cpp"
     "${KOBALT_ROOT}/tests/integration/reader_ui/reader_ui.h"
     "${KOBALT_ROOT}/tests/integration/reader_ui/reading_page.cpp"
+    "${KOBALT_ROOT}/tests/integration/reader_ui/sleep.cpp"
     "${KOBALT_ROOT}/src/hosts/kobo/common/native_font_scale.cpp"
     "${KOBALT_ROOT}/src/hosts/kobo/nickel-qt5/touch_input.cpp")
 # The firmware 4 adapter uses Qt 5's touch point API, which Qt 6 deprecates.
@@ -29,10 +30,11 @@ target_link_libraries(kobalt-reader-ui-tests PRIVATE kobalt-desktop kobalt-core 
 target_compile_options(kobalt-reader-ui-tests PRIVATE -Wall -Wextra -Werror)
 target_compile_definitions(kobalt-reader-ui-tests PRIVATE KOBALT_TEST_ASSET_ROOT="${KOBALT_ASSETS}")
 add_dependencies(kobalt-tests kobalt-reader-ui-tests)
-foreach(check widgetKeyboardEntry widgetKeyboardAccents widgetKeyboardLayouts widgetKeyboardCase widgetKeyboardLifetime
+foreach(check androidKeyboardHandoff widgetKeyboardEntry widgetKeyboardAccents widgetKeyboardLayouts widgetKeyboardCase widgetKeyboardLifetime
         pagedListSwipes pagedChapterGroups pagedSwipesRespectControls pagedFontSwipesKeepHolds
-        pageTurnTapFilter pageTurnFilterSeparatesInputClocks holdSourceTime holdInvalidatedTarget holdInvalidationStopsTimer holdTimerDoesNotRepeatOnRelease fontHoldCancellation fontSelectionDoesNotToggle
-        holdCallbackCanDeleteReader canvasPreservesTouchTime cancelledCanvasTouchRestoresSlider
+        sleepProgressFigures customSleepPreview
+        pageTurnTapFilter pageTurnFilterSeparatesInputClocks holdSourceTime holdReleaseTime holdInvalidatedTarget holdInvalidationStopsTimer holdTimerDoesNotRepeatOnRelease fontHoldCancellation fontSelectionDoesNotToggle
+        holdCallbackCanDeleteReader canvasPreservesTouchTime canvasTouchFocusesTextField cancelledCanvasTouchRestoresSlider
         canvasCancellationCanDeleteTarget
         canvasCancellationKeepsReentrantGesture
         canvasReleaseCanDeleteWidgets
@@ -42,11 +44,14 @@ foreach(check widgetKeyboardEntry widgetKeyboardAccents widgetKeyboardLayouts wi
         modalFitsCompletedContentsOnShow
         connectedModalFooter
         modalListDividers
+        modalFillsPages
         libraryActionButtons
         libraryPressKeepsBookIdentity
-        libraryAbout libraryUpdateSettings updateWindowTakesTouch updateWindowKeepsLargePrintOut
+        librarySettingsCaptions
+        libraryAbout libraryTrialUpdates libraryUpdateSettings updateWindowTakesTouch updateWindowKeepsLargePrintOut
         libraryFolderPicker
         libraryScanCaption
+        libraryUnavailableBook
         libraryThemeSurface
         libraryCanvasChildUpdates
         libraryCanvasFollowsViewport
@@ -69,22 +74,29 @@ foreach(check widgetKeyboardEntry widgetKeyboardAccents widgetKeyboardLayouts wi
         delayedProgressPaintsAfterTheEventLoop
         progressPaintsOnlyChangedPixels
         openingProgressPaintsAfterTheEventLoop
+        preparedReaderSurvivesAnimationChange
+        partlyPreparedReaderSeesAnimationChange
         openingProgressStepsPaintAtOnce
         openingLogoLayout
         openingCoverFirstFrame
         openingMessages
+        openingDamagedDatabase
         openingHandoffLayout
         openingFirstPaintCallback
         openingLogoSplash
+        chapterCountRepaint
         pagePaintsPaperAroundBody
         readingStripChangesLeaveBodyUnpainted
+        stripSizesIgnoreInterfaceText
         landscapeStatsReturnKeepsDestination
         landscapeStatsReturnFitsTabLabels
+        unchangedCellRuleDoesNotRepaint
         navigationPressKeepsDamageInItsTab
         navigationRefreshKeepsOverlayAndPanelPolicies
         buttonFeedbackPointsInsideButton
         paletteSwitchKeepsSheetColors
         chapterPageSurvivesLongTitles
+        pageCountBesideLongTitle
         batteryTextAlignment
         annotationPaintPreservesText
         annotationDamageBatchesLogicalUpdate

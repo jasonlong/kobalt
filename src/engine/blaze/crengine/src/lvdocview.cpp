@@ -500,7 +500,12 @@ lString8 substituteCssMacros(lString8 src, CRPropRef props) {
             }
             s = s2;
         } else {
-            res.append(1, *s);
+            // Blaze: copy all text up to the next macro at once.
+            const char * end = s + 1;
+            while (*end && *end != '$')
+                end++;
+            res.append(s, (lvsize_t)(end - s));
+            s = end - 1;
         }
     }
     return res;
@@ -2050,8 +2055,8 @@ void LVDocView::drawPageTo(LVDrawBuf * drawbuf, LVRendPageInfo & page,
 	// end of line with some fonts) to not be cut by this clipping.
 	if ( is_vert ) {
 		// Blaze: in vertical-rl, clip.right is the column anchor: line_x = clip.right - doc_y.
-		// vertPageRight() centers the text block so left and right gaps are equal.
-		clip.right = vertPageRight( *pageRect, height );
+		// vertPageRight() makes the left and right gaps of a full page equal.
+		clip.right = vertPageRight( *pageRect, page );
 	} else {
 		clip.right = pageRect->left + pageRect->width();
 	}
@@ -2761,7 +2766,7 @@ bool LVDocView::windowToDocPoint(lvPoint & pt, bool pullInPageArea) {
 				int screen_x = pt.x;
 				int screen_y = pt.y;
 				int page_right = vertPageRight( m_pageRects[page_rect_idx],
-				                                m_pages[page]->height );
+				                                *m_pages[page] );
 				int draw_x0 = m_pageRects[page_rect_idx].top + m_pageMargins.top + headerHeight;
 				// adv = offset into this page's column progression (the vertical
 				// analogue of pt.y in the horizontal branch).  On a partial page
@@ -2848,9 +2853,9 @@ bool LVDocView::docToWindowPoint(lvPoint & pt, bool isRectBottom, bool fitToPage
                         ? css_wm_is_vertical(m_pages[page + index]->writing_mode) : isVerticalText();
                     if (pt_is_vert) {
                         // Vertical-rl: reverse of windowToDocPoint vertical swap.
-                        // vertPageRight() mirrors drawPageTo's clip.right (margin + centering).
+                        // vertPageRight() is the same as drawPageTo's clip.right.
                         int page_right = vertPageRight( m_pageRects[index],
-                                                        m_pages[page + index]->height );
+                                                        *m_pages[page + index] );
                         int page_left   = m_pageRects[index].left   + m_pageMargins.left;
                         int page_top    = m_pageRects[index].top    + m_pageMargins.top;
                         int page_bottom = m_pageRects[index].bottom - m_pageMargins.bottom;
@@ -2969,8 +2974,11 @@ ldomXPointer LVDocView::getNodeByPoint(lvPoint pt, bool strictBounds, bool forTe
 			// lead to inconsistent results when we cross the half of this block element's height...
 			bool valid = false;
 			lvRect rc;
-			if ( !ptr.isNull() && ptr.isText() && ptr.getRect(rc) ) {
-				if ( pt.y >= rc.top && pt.y < rc.bottom )
+			// Blaze: compare along the lines of a box with a crossing writing mode.
+			ldomNode * box = NULL;
+			if ( !ptr.isNull() && ptr.isText() && ptr.getBoxRect(rc, false, false, NULL, box) ) {
+				const int y = box ? box->pointFromAbs(pt).y : pt.y;
+				if ( y >= rc.top && y < rc.bottom )
 					valid = true;
 			}
 			if ( !valid ) {
@@ -4613,7 +4621,8 @@ void LVDocView::createDefaultDocument(lString32 title, lString32 message) {
 // Blaze: `epubContainer` is an archive that is already open. When it is set, the
 // stream is not tested for PDB or EPUB, and the container goes to
 // ImportEpubDocument().
-bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly, LVContainerRef epubContainer) {
+bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly, LVContainerRef epubContainer,
+                             doc_format_t format) {
 
 
 	m_swapDone = false;
@@ -4644,6 +4653,33 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly, LVContainerR
 		clearImageCache();
 		m_filesize = stream->GetSize();
 		m_stream = stream;
+
+#if (USE_MD4C == 1)
+        // Blaze: a provider already validated this named stream. Even very
+        // short Markdown notes should use MD4C, never the text fallback.
+        if (format == doc_format_md ||
+                (epubContainer.isNull() && DetectMarkdownFormat(m_stream, stream->GetName()))) {
+            createEmptyDocument();
+            m_doc->setProps(m_doc_props);
+            setRenderProps(0, 0);
+            setDocFormat(doc_format_md);
+            if (m_callback)
+                m_callback->OnLoadFileFormatDetected(doc_format_md);
+            updateDocStyleSheet();
+            if (!ImportMarkdownDocument(m_stream, stream->GetName(), m_doc, m_callback, this)) {
+                setDocFormat(doc_format_none);
+                createDefaultDocument(cs32("ERROR: Error reading Markdown format"), cs32("Cannot open document"));
+                if (m_callback)
+                    m_callback->OnLoadFileError(cs32("Error reading Markdown document"));
+                return false;
+            }
+            setRenderProps(0, 0);
+            REQUEST_RENDER("loadDocument")
+            if (m_callback)
+                m_callback->OnLoadFileEnd();
+            return true;
+        }
+#endif
 
 #if (USE_ZLIB==1)
 
@@ -4685,8 +4721,9 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly, LVContainerR
 			CRLog::info("EPUB format detected");
 			createEmptyDocument();
             m_doc->setProps( m_doc_props );
-			setRenderProps( 0, 0 ); // to allow apply styles and rend method while loading
+			// Blaze: the format first, or the style sheet is parsed for no format too.
 			setDocFormat( doc_format_epub );
+			setRenderProps( 0, 0 ); // to allow apply styles and rend method while loading
 			if ( m_callback )
                 m_callback->OnLoadFileFormatDetected(doc_format_epub);
             updateDocStyleSheet();
@@ -4878,37 +4915,6 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly, LVContainerR
                     m_doc->dumpStatistics();
                 }
                 m_arc = m_doc->getContainer();
-                return true;
-            }
-        }
-#endif
-
-#if (USE_MD4C == 1)
-        if (DetectMarkdownFormat(m_stream, stream->GetName())) {
-            CRLog::info("Markdown format detected");
-            createEmptyDocument();
-            m_doc->setProps(m_doc_props);
-            setRenderProps(0, 0);
-            setDocFormat(doc_format_md);
-            if (m_callback)
-                m_callback->OnLoadFileFormatDetected(doc_format_md);
-            updateDocStyleSheet();
-            bool res = ImportMarkdownDocument(m_stream, stream->GetName(), m_doc, m_callback, this);
-            if (!res) {
-                setDocFormat(doc_format_none);
-                createDefaultDocument(cs32("ERROR: Error reading Markdown format"), cs32("Cannot open document"));
-                if (m_callback) {
-                    m_callback->OnLoadFileError(cs32("Error reading Markdown document"));
-                }
-                return false;
-            } else {
-                setRenderProps(0, 0);
-                REQUEST_RENDER("loadDocument")
-                if (m_callback) {
-                    m_callback->OnLoadFileEnd();
-                    //m_doc->compact();
-                    m_doc->dumpStatistics();
-                }
                 return true;
             }
         }
@@ -5597,6 +5603,37 @@ ldomXPointer LVDocView::getCurrentPageMiddleParagraph() {
 	return ldomXPointer(p);
 }
 
+// Blaze: the body of the spine item that holds the pointer, or NULL outside the spine items.
+static ldomNode * koblazeSpineItemBody( const ldomXPointer & ptr )
+{
+	ldomNode * node = ptr.isNull() ? NULL : ptr.getNode();
+	while ( node && node->getNodeId() != el_DocFragment )
+		node = node->getParentNode();
+	for ( int i = node ? node->getChildCount() - 1 : -1; i >= 0; i-- ) {
+		ldomNode * child = node->getChildNode(i);
+		if ( child->isElement() && child->getNodeId() == el_body )
+			return child;
+	}
+	return NULL;
+}
+
+// Blaze: the first text on a page of a tall row. A scan along the left edge meets
+// only the first cell of the row, which can end on an earlier page.
+static ldomXPointer koblazeTextInCells( ldomDocument * doc, const LVRendPageInfo * page, int width )
+{
+	for ( int y = page->start; y < page->start + page->height; y += 12 ) {
+		for ( int x = 16; x < width; x += 32 ) {
+			ldomXPointer ptr = doc->createXPointer(lvPoint(x, y), PT_DIR_EXACT);
+			if ( ptr.isNull() || !ptr.getNode()->isEffectiveText() )
+				continue;
+			lvPoint pt = ptr.toPoint();
+			if ( pt.y >= page->start && pt.y < page->start + page->height )
+				return ptr;
+		}
+	}
+	return ldomXPointer();
+}
+
 /// returns bookmark
 ldomXPointer LVDocView::getBookmark( bool precise ) {
 	LVLock lock(getMutex());
@@ -5612,9 +5649,12 @@ ldomXPointer LVDocView::getBookmark( bool precise ) {
 				LVRendPageInfo * page = m_pages[_page];
 				bool found = false;
 				ldomXPointer fallback_ptr;
+				ldomXPointer content; // Blaze: the first content that the scan found
 				if (precise) {
 					for (int y = page->start; y < page->start + page->height; y++) {
 						ptr = m_doc->createXPointer(lvPoint(0, y), PT_DIR_SCAN_FORWARD_LOGICAL_FIRST);
+						if (content.isNull())
+							content = ptr;
 						lvPoint pt = ptr.toPoint();
 						if (pt.y >= page->start) {
 							if (!fallback_ptr)
@@ -5635,13 +5675,21 @@ ldomXPointer LVDocView::getBookmark( bool precise ) {
 					// might find a better one looking backward (eg: when an
 					// element contains some floats that overflows its height).
 					ptr = m_doc->createXPointer(lvPoint(0, page->start), PT_DIR_SCAN_BACKWARD_LOGICAL_FIRST);
+					// Blaze: above the box of a spine item the scan gives the root or the spine item before it.
+					ldomNode * body = koblazeSpineItemBody(content);
+					if (body && body != koblazeSpineItemBody(ptr))
+						ptr = ldomXPointer(body, 0);
 					lvPoint pt = ptr.toPoint();
 					if (pt.y >= page->start && pt.y < page->start + page->height ) {
 						found = true;
 					}
 				}
 				if (!found) {
-					if (!fallback_ptr.isNull()) {
+					ldomXPointer cell = koblazeTextInCells(m_doc, page, std::max(m_dx, m_dy));
+					if (!cell.isNull()) {
+						ptr = cell;
+					}
+					else if (!fallback_ptr.isNull()) {
 						ptr = fallback_ptr;
 					}
 					else {
@@ -5695,9 +5743,12 @@ ldomXPointer LVDocView::getPageBookmark(int page_num, bool precise, bool interna
 	bool found = false;
 	ldomXPointer ptr;
 	ldomXPointer fallback_ptr;
+	ldomXPointer content; // Blaze: the first content that the scan found
 	if (precise) {
 		for (int y = page->start; y < page->start + page->height; y++) {
 			ptr = m_doc->createXPointer(lvPoint(0, y), PT_DIR_SCAN_FORWARD_LOGICAL_FIRST);
+			if (content.isNull())
+				content = ptr;
 			lvPoint pt = ptr.toPoint();
 			if (pt.y >= page->start) {
 				if (!fallback_ptr)
@@ -5714,13 +5765,21 @@ ldomXPointer LVDocView::getPageBookmark(int page_num, bool precise, bool interna
 	}
 	if (!found) {
 		ptr = m_doc->createXPointer(lvPoint(0, page->start), PT_DIR_SCAN_BACKWARD_LOGICAL_FIRST);
+		// Blaze: above the box of a spine item the scan gives the root or the spine item before it.
+		ldomNode * body = koblazeSpineItemBody(content);
+		if (body && body != koblazeSpineItemBody(ptr))
+			ptr = ldomXPointer(body, 0);
 		lvPoint pt = ptr.toPoint();
 		if (pt.y >= page->start && pt.y < page->start + page->height ) {
 			found = true;
 		}
 	}
 	if (!found) {
-		if (!fallback_ptr.isNull()) {
+		ldomXPointer cell = koblazeTextInCells(m_doc, page, std::max(m_dx, m_dy));
+		if (!cell.isNull()) {
+			ptr = cell;
+		}
+		else if (!fallback_ptr.isNull()) {
 			ptr = fallback_ptr;
 		}
 		else {

@@ -78,8 +78,8 @@ file(WRITE "${scratch}/src/hosts/desktop/display.cpp" [=[#include "app/reader_wi
 #include "dialogs/menu.h"
 #include "dialogs/../window.h"
 ]=])
-file(WRITE "${scratch}/src/hosts/standalone/native_image.cpp" "#include \"reading/reader_session.h\"\n")
-file(WRITE "${scratch}/src/hosts/standalone/device-loopback.cpp" "#include \"ui/controls/text.h\"\n")
+file(WRITE "${scratch}/src/hosts/shared/native_image.cpp" "#include \"reading/reader_session.h\"\n")
+file(WRITE "${scratch}/src/hosts/shared/device-loopback.cpp" "#include \"ui/controls/text.h\"\n")
 file(WRITE "${scratch}/src/hosts/kobo/common/native_image.cpp" "#include \"storage/record_writer.h\"\n")
 file(WRITE "${scratch}/src/hosts/kobo/common/loopback.cpp" "#include \"hosts/desktop/window.h\"\n")
 file(WRITE "${scratch}/src/ui/keyboard.cpp" [=[
@@ -190,14 +190,111 @@ file(WRITE "${scratch}/src/ui/theme.cpp" [=[
 widget->setProperty("reader_dark", false);
 frame->property("reader_native_colors");
 copyProperties(widget, { "reader_planted", "reader_dark" });
+copyProperties(widget, { "reader_planted", "reader_second_typo" });
+copyProperties(widget, { "reader_dark", "reader_native_colors" });
+]=])
+file(WRITE "${scratch}/src/storage/files.cpp" [=[#include <QSaveFile>
+bool reportedWrite(const QString &path)
+{
+    mainthread::BlockingOperation wait("planted write");
+    QSaveFile file(path);
+    return ::fsync(descriptor) == 0;
+}
+
+bool hiddenWrite(const QString &path)
+{
+    QSaveFile file(path);
+    return true;
+}
+
+bool hiddenRename()
+{
+    return ::rename(from, to) == 0;
+}
+]=])
+file(WRITE "${scratch}/tests/unit/waits.cpp" [=[void waits()
+{
+    QTest::qWait(99);
+    QTest::qWait(100);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    QThread::msleep(20);
+    child.waitForFinished(5000);
+    std::this_thread::sleep_for(99ms);
+    std::this_thread::sleep_for(100ms);
+    std::this_thread::sleep_for(1s);
+    std::this_thread::sleep_for(150us);
+    QThread::sleep(1);
+    std::this_thread::sleep_for(0s);
+    QThread::sleep(250ms);
+    QThread::sleep(50ms);
+    QThread::sleep(std::chrono::seconds{1});
+    QThread::msleep(150UL);
+    QThread::sleep(1u);
+    check(); // Replaces QThread::sleep(1).
+}
+]=])
+file(WRITE "${scratch}/src/hosts/kobo/nickel-qt5/reader.cpp" "#include \"../nickel-qt6/reader.h\"\n")
+file(WRITE "${scratch}/src/hosts/kobo/nickel-qt6/reader.cpp" "using namespace kobalt::nickel_qt5;\n")
+file(WRITE "${scratch}/src/hosts/kobo/common/shared.cpp" [=[#include "../nickel-qt5/refresh.h"
+int target = QT_VERSION >> 16;
+void choose()
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#endif
+#if QT_VERSION_CHECK(6, 0, 0) <= QT_VERSION
+    kobalt::nickel_qt5::start();
+    kobalt::nickel_qt6::start();
+    stream << QT_VERSION;
+    namespace alias = fake_nickel_qt5;
+    int version = QT_VERSION; // Used by nickel_qt6.
+#elif (QT_VERSION >> 16) == 5
+#elif (QT_VERSION) >= QT_VERSION_CHECK(6, 0, 0)
+#endif
+    if (QT_VERSION <
+        QT_VERSION_CHECK(6, 0, 0)) return;
+    if (QT_VERSION >
+        QT_VERSION_CHECK(5, 2, 0)) return;
+}
 ]=])
 set(empty "${scratch}/empty")
 foreach(list IN ITEMS storage-io blocking-reasons blocking-forwarders reader-properties short-timers
-        reading-leaf)
+        reading-leaf storage-reports test-waits adapter-switches)
     file(WRITE "${empty}/${list}.allow" "# Nothing is allowed.\n")
 endforeach()
 run_check("${scratch}" "${empty}" result output)
+foreach(accepted IN ITEMS "in reportedWrite" "waits.cpp:3 " "waits.cpp:7 " "waits.cpp:8 " "waits.cpp:9 "
+        "waits.cpp:12 " "waits.cpp:14 " "waits.cpp:16 " "waits.cpp:20 "
+        "shared.cpp:2 " "shared.cpp:10 " "shared.cpp:11 " "shared.cpp:12 ")
+    string(FIND "${output}" "${accepted}" position)
+    if(NOT position EQUAL -1)
+        message(FATAL_ERROR "The check reported allowed code `${accepted}`:\n${output}")
+    endif()
+endforeach()
 foreach(expected IN ITEMS
+        "writes storage without a main-thread report: src/storage/files.cpp:11 in hiddenWrite"
+        "writes storage without a main-thread report: src/storage/files.cpp:17 in hiddenRename"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:4 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:5 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:6 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:10 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:11 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:13 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:15 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:17 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:18 in waits"
+        "test waits for a fixed time of 100 ms or more: tests/unit/waits.cpp:19 in waits"
+        "the Qt 5 adapter uses the Qt 6 adapter: src/hosts/kobo/nickel-qt5/reader.cpp:1"
+        "the Qt 6 adapter uses the Qt 5 adapter: src/hosts/kobo/nickel-qt6/reader.cpp:1"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:1 in (file scope)"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:5 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:7 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:8 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:9 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:13 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:14 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:16 in choose"
+        "shared Kobo code differs per Qt version: src/hosts/kobo/common/shared.cpp:18 in choose"
         "unlisted reader_ name: `reader_controls_opening` at src/ui/navigation.cpp:1"
         "unlisted reader_ name: `reader_navigation_bar` at src/ui/navigation.cpp:2"
         "unlisted reader_ name: `reader_navigation_dismissal` at src/ui/navigation.cpp:3"
@@ -260,6 +357,9 @@ foreach(expected IN ITEMS
         "use WidgetTheme for reader_dark at src/ui/theme.cpp:1"
         "use WidgetTheme for reader_native_colors at src/ui/theme.cpp:2"
         "use WidgetTheme for reader_dark at src/ui/theme.cpp:3"
+        "unlisted reader_ name: `reader_second_typo` at src/ui/theme.cpp:4"
+        "use WidgetTheme for reader_dark at src/ui/theme.cpp:5"
+        "use WidgetTheme for reader_native_colors at src/ui/theme.cpp:5"
         "support includes external path platform/api/display.h at src/support/helper.h:1"
         "support includes external path QtGui/QFont at src/support/helper.h:2"
         "support includes external path support/../model/chapter.h at src/support/helper.h:3"
@@ -368,6 +468,7 @@ auto field = keyboardEditorBounds(window);
 auto native = nativeKeyboardEditor(editor);
 ]=])
 file(WRITE "${scratch}/src/ui/theme.cpp" [=[
+copyProperties(widget, { "reader_planted", "reader_tool_probe" });
 WidgetTheme::setDark(widget, false);
 auto theme = WidgetTheme::local(widget);
 WidgetTheme::set(widget, WidgetTheme::Mode::Inherit);
@@ -403,7 +504,7 @@ file(WRITE "${scratch}/src/engine/blaze/adapter/example.cpp" "#include \"publica
 file(WRITE "${scratch}/src/platform/api/window_presentation.h" [=[#include "model/sleep_settings.h"
 namespace kobalt::sleep { struct Snapshot; }
 ]=])
-foreach(file IN ITEMS desktop/display standalone/native_image standalone/device-loopback
+foreach(file IN ITEMS desktop/display shared/native_image shared/device-loopback
         kobo/common/native_image kobo/common/loopback)
     file(WRITE "${scratch}/src/hosts/${file}.cpp" "#include \"platform/api/native_image.h\"\n")
 endforeach()
@@ -415,6 +516,17 @@ file(WRITE "${lists}/blocking-forwarders.allow" "src/app/planted.cpp|Planted::wa
 file(WRITE "${lists}/blocking-reasons.allow" "planted wait\n")
 file(WRITE "${lists}/reader-properties.allow" "reader_planted|Fixture.\nreader_tool_probe|Fixture.\n")
 file(WRITE "${lists}/reading-leaf.allow" "reading/planted.h\n")
+file(WRITE "${lists}/storage-reports.allow"
+    "src/storage/files.cpp|hiddenWrite|Fixture.\nsrc/storage/files.cpp|hiddenRename|Fixture.\n")
+file(WRITE "${lists}/test-waits.allow" "tests/unit/waits.cpp|waits|Fixture.\n")
+file(WRITE "${lists}/adapter-switches.allow"
+    "src/hosts/kobo/common/shared.cpp|(file scope)|Fixture.\nsrc/hosts/kobo/common/shared.cpp|choose|Fixture.\n")
+# No allowlist can let one Kobo adapter use the other.
+run_check("${scratch}" "${lists}" result output)
+if(result EQUAL 0 OR NOT output MATCHES "Qt 5 adapter uses the Qt 6" OR NOT output MATCHES "Qt 6 adapter uses the Qt 5")
+    message(FATAL_ERROR "The adapters must stay separate whatever the lists say:\n${output}")
+endif()
+file(REMOVE_RECURSE "${scratch}/src/hosts/kobo/nickel-qt5" "${scratch}/src/hosts/kobo/nickel-qt6")
 # Even an allowlist entry cannot authorize a reverse dependency.
 run_check("${scratch}" "${lists}" result output)
 if(result EQUAL 0 OR NOT output MATCHES "engine includes undeclared module reading"
@@ -433,9 +545,13 @@ file(APPEND "${lists}/storage-io.allow" "src/app/planted.cpp|Planted::gone|Fixtu
 file(APPEND "${lists}/blocking-reasons.allow" "gone wait\n")
 file(APPEND "${lists}/reader-properties.allow" "reader_gone|Fixture.\n")
 file(APPEND "${lists}/reading-leaf.allow" "reading/gone.h\n")
+file(APPEND "${lists}/storage-reports.allow" "src/storage/files.cpp|gone|Fixture.\n")
+file(APPEND "${lists}/test-waits.allow" "tests/unit/waits.cpp|gone|Fixture.\n")
+file(APPEND "${lists}/adapter-switches.allow" "src/hosts/kobo/common/shared.cpp|gone|Fixture.\n")
 run_check("${scratch}" "${lists}" result output)
 foreach(expected IN ITEMS "remove it: src/app/planted.cpp|Planted::gone" "without a use, remove it: gone wait"
-        "remove it: reader_gone" "remove it: reading/gone.h")
+        "remove it: reader_gone" "remove it: reading/gone.h" "remove it: src/storage/files.cpp|gone"
+        "remove it: tests/unit/waits.cpp|gone" "remove it: src/hosts/kobo/common/shared.cpp|gone")
     string(FIND "${output}" "${expected}" position)
     if(result EQUAL 0 OR position EQUAL -1)
         message(FATAL_ERROR "Stale allowlist entry not reported as `${expected}`:\n${output}")

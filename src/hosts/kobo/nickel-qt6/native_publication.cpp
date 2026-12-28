@@ -4,6 +4,7 @@
 #include "hosts/kobo/common/native_ui.h"
 #include "hosts/kobo/common/publication_source.h"
 #include "publication/native_resources.h"
+#include "publication/book_provider.h"
 #include "hosts/kobo/common/native_location.h"
 #include <QMap>
 #include <QVariant>
@@ -57,10 +58,15 @@ const Api &api()
 
 bool NativePublication::available()
 {
-    return api().valid() && native::publicationSource().available();
+    return api().valid() && native::onPublicationThread();
 }
 
-NativePublication::NativePublication() = default;
+NativePublication::NativePublication(const BookProvider &provider) : provider_(provider) { }
+
+bool NativePublication::isLocalEpub() const
+{
+    return provider_.isLocalEpub();
+}
 
 bool NativePublication::active() const
 {
@@ -88,7 +94,7 @@ void NativePublication::close()
 }
 
 bool NativePublication::open(const void *volume, const void *bookmark, QString *error,
-                             const void *openingKeys)
+                             const void *openingKeys, BookInspection *inspection)
 {
     close();
     identity_.clear();
@@ -102,7 +108,7 @@ bool NativePublication::open(const void *volume, const void *bookmark, QString *
         return false;
     };
     const auto &native = api();
-    if (!volume || !native.valid() || !native::publicationSource().available())
+    if (!volume || !native.valid() || !native::onPublicationThread())
         return fail(strings::get("error.native_publication_api_is_unavailable"));
     identity_ = native.identity(volume, QString());
     path_ = native.path(volume);
@@ -124,18 +130,17 @@ bool NativePublication::open(const void *volume, const void *bookmark, QString *
             location_ = saved;
         } else if (!unsetNativeLocation(saved)) {
             const auto location = native.location(saved, QString());
-            if (!native.locationValid(&location))
-                return fail(strings::get("error.native_saved_position_is_unsupported"));
-            location_ = native.locationString(&location);
-            if (location_.isEmpty())
-                return fail(strings::get("error.native_saved_position_cannot_be_converted"));
+            // An unreadable saved position still lets the reader use its own position.
+            if (native.locationValid(&location))
+                location_ = native.locationString(&location);
         }
     }
     // Eligibility already keeps LCP books in Nickel. Refuse them here too, so
     // no other opening path can start a native service for one.
     if (native.lcp(volume))
         return fail(strings::get("error.this_publication_is_lcp_protected"));
-    source_ = native::publicationSource().open(volume, openingKeys, path_, identity_, error);
+    source_ = provider_.open({ path_, identity_, {}, provider_.access, volume, openingKeys },
+                             inspection, error);
     if (!source_)
         return false;
     port_ = source_->port();

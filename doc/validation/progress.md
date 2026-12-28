@@ -1,8 +1,8 @@
 # Progress and statistics checks
 
-`session.reader-session` checks chapter progress at page 29 of 50, where converting the page fraction back to a percentage can lose one point. It also checks a bounded main-text range and the fraction used before a page estimate exists.
-
 Label `progress`. Build `mac-tests`, then run `ctest --preset mac -L progress` from the repository root. `ctest --preset mac -N -L progress` lists its tests.
+
+`session.reader-session` checks chapter progress at page 29 of 50, where converting the page fraction back to a percentage can lose one point. It also checks a bounded main-text range and the fraction used before a page estimate exists.
 
 These checks cover progress percentages, chapter progress, native progress, progress choices, finish prompts, reading pace and speed, word counts and Stats. The `model` checks hold the calculations, and the `lifecycle` checks drive the production reader. `session.reading-book`, in [Storage and history](storage.md), checks the saved finish prompt, the reading-time counter and when the reader reads native progress.
 
@@ -11,6 +11,8 @@ On Kobo, Nickel's sync and USB signals start a progress check. A failed read rep
 The progress checks include a changed native position with an unchanged or older nonzero timestamp and an unread reset that clears the timestamp and location. Each check reads the current committed native row. The reader must offer a conflict choice, and choosing the local position must allow the next save. A choice from an earlier alert must not acknowledge a different current position.
 
 Same-timestamp KEPUB span locations that drop a positive character offset to zero or omit it keep the precise local position and allow the next save without a choice. Model and session checks retain conflicts for other changed positions, timestamps and statuses, and for normalization of an unacknowledged position. A genuine same-timestamp move to the same span start has the same representation and follows this rule.
+
+Kobalt saves the current passage before it asks whether the book is finished. To test an interrupted exit, a child process saves a later passage, turns back and exits without cleanup while the question is open. The next process reopens the book at the earlier passage.
 
 At the end of a book, sleep dismisses a finish prompt opened by Exit. A prompt opened by a forward page turn survives sleep. If Exit was requested while that prompt was open, choosing Still reading after wake keeps the book open.
 
@@ -44,7 +46,7 @@ Native normalization is supplied by the host. The portable reconciler requires a
 
 Native activity methods report completed, not required, failed or abandoned outcomes. Adapters must implement both opening and completion obligations explicitly. A not-required opening does not change the saved native status. Revocation releases pending completion callbacks as abandoned and ignores late replies. Native cloud-sync policy and its explanation come from the host and remain available after revocation; shared code does not infer them from publication identifiers.
 
-ReadingBook receives its reading clock from the host. Kobo supplies the suspend-inclusive boot clock; standalone hosts retain the Qt elapsed timer. Session checks verify injected time, explicit stop and resume, failed samples and recovery without changing clock origins. Shared reading code no longer selects a platform clock.
+ReadingBook receives its reading clock from the host. Kobo supplies the suspend-inclusive boot clock; application hosts retain the Qt elapsed timer. Session checks verify injected time, explicit stop and resume, failed samples and recovery without changing clock origins. Shared reading code no longer selects a platform clock.
 
 Development progress controls are supplied by the host. Lifecycle checks cover an absent capability, an unavailable book, each typed action and a failed simulation. The host supplies the description and receives the current progress; the shared reader does not select fixture paths or create native commands. Routine reports are opt-in; opening and lifecycle snapshots remain available. State reports include link geometry and reading estimates only when the host enables detailed reports.
 
@@ -54,7 +56,7 @@ Development progress controls are supplied by the host. Lifecycle checks cover a
 
 `engine.reader` also checks the original KEPUB whitespace reproduction, every span in its affected chapter, and import/export within the reported span. Synthetic cases cover collapsed whitespace boundaries and text ends, supplementary Unicode and invalid offsets, inline elements, preformatted text, CDATA, entities and XML line endings. Duplicate IDs remain rejected after normalization. Entity whitespace or block structure that does not match the complete engine text retains the existing fallback. These checks run against the production codec, without Nickel or a sync server.
 
-`lifecycle.progressExitDuringSync` checks the toolbar exit during Kobo sync, automatic close, conflict resolution, cancellation and a local save without a Nickel position write.
+`lifecycle.progressExitDuringSync` checks the toolbar exit during Kobo sync, automatic close, conflict resolution, cancellation and a local save without a Nickel position write. The menu closes before the sync prompt appears and stays closed after cancellation. The gallery also checks that the bottom tabs and page scrubber are hidden behind the prompt.
 
 `engine.epub-compatibility` opens an EPUB with a glossary inside a chapter and a separate glossary at the end of the book. The publication glossary supplies the end of the main text. Narrative fixtures check that structural markup and landmarks extend the main text only across adjacent prologues and epilogues. The test also checks the order of two boundaries in an unloaded chapter when a position omits first-child indices. A mixed inline and block fixture checks that the start and end anchors resolve to the expected words when the main section floats.
 

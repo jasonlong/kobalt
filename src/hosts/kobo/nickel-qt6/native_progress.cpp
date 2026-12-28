@@ -1,5 +1,5 @@
 #include "support/diagnostics.h"
-#include "hosts/kobo/nickel-qt6/native_types.h"
+#include "native_types.h"
 #include "support/qt_compat.h"
 #include "reading/reading_bridge.h"
 #include "reading/word_estimates.h"
@@ -221,6 +221,45 @@ ReadingProgress NativeProgress::decode(const QVariantMap &row, QString *error) c
     return value;
 }
 
+void NativeProgress::requestBookmark(std::function<void(const ReadingProgress &)> receive)
+{
+    const auto &native = api();
+    const auto manager = symbol<QObject *(*)()>("_ZN13N3SyncManager14sharedInstanceEv");
+    const auto request = symbol<void (*)(QObject *, const Volume &)>(
+            "_ZN15SyncManagerBase11getBookmarkERK6Volume");
+    if (!manager || !request || !available() || deviceTransition()
+        || native.tolino(native.device()))
+        return;
+    auto *sync = manager();
+    auto *bookmarks = native.manager();
+    if (!sync || !bookmarks)
+        return;
+    const auto volume = native.get(book, native.dbName(native.device()));
+    if (native.values(&volume).value("ContentID").toString() != book
+        || !native.syncEligible(bookmarks, &volume))
+        return;
+    if (!bookmarkConnection)
+        bookmarkConnection = connect(sync, SIGNAL(bookmarkRequestSuccess(Volume)), this,
+                                     SLOT(receiveBookmark(Volume)));
+    if (!bookmarkConnection)
+        return;
+    bookmarkReply = std::move(receive);
+    request(sync, volume);
+}
+
+void NativeProgress::receiveBookmark(const Volume &volume)
+{
+    if (!bookmarkReply || deviceTransition())
+        return;
+    const auto reply = snapshot(api().values(&volume));
+    if (reply.book != book)
+        return;
+    // Opening and wake requests can overlap. Nickel labels replies by book only.
+    bookmarkReply(reply);
+    if (changeAvailable)
+        changeAvailable();
+}
+
 bool NativeProgress::markReading()
 {
     invalidatePoll();
@@ -238,20 +277,28 @@ bool NativeProgress::markReading()
                         { "FirstTimeReading", false },
                         { "ReadStateSynced", false },
                         { "HideFromHomePage", false } };
+    bool unchanged = false;
     if (!native.tolino(native.device())) {
         QSqlQuery query(native.connection(db, true));
         query.prepare(
-                "SELECT ReadStatus, ChapterIDBookmarked FROM content WHERE ContentID=? AND ContentType=6");
+                "SELECT ReadStatus, ChapterIDBookmarked, FirstTimeReading IN (0,'false') AND "
+                "HideFromHomePage IN (0,'false'), ReadStateSynced IN (0,'false') FROM content "
+                "WHERE ContentID=? AND ContentType=6");
         query.addBindValue(book);
         if (!query.exec() || !query.next()) {
             native.end(db, false);
             return false;
         }
-        if (query.value(0).toInt() == 1
-            && (koboCloud || nativeCfiStart(query.value(1).toString()) >= 0))
-            fields.remove("ReadStateSynced");
+        if (query.value(0).toInt() == 1) {
+            const bool stack = koboCloud || nativeCfiStart(query.value(1).toString()) >= 0;
+            if (stack)
+                fields.remove("ReadStateSynced");
+            // A Stack reopen keeps the sync flag, whatever its value.
+            unchanged = !koboCloud && book.startsWith("file:///") && query.value(2).toBool()
+                    && (stack || query.value(3).toBool());
+        }
     }
-    const bool saved = native.update(book, fields, { { "ContentID", book } }, db);
+    const bool saved = unchanged || native.update(book, fields, { { "ContentID", book } }, db);
     if (!saved || !native.end(db, true)) {
         native.end(db, false);
         return false;

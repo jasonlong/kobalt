@@ -1,22 +1,30 @@
 #include "window.h"
 #include "services.h"
 #include "device.h"
+#include "network.h"
 #include "pointer_cancellation.h"
 #include "qpa/sleep_frame.h"
-#include "hosts/standalone/canvas.h"
-#include "hosts/standalone/library_sleep_frame.h"
-#include "hosts/standalone/library_progress.h"
-#include "hosts/standalone/start_screen.h"
+#include "hosts/shared/canvas.h"
+#include "hosts/shared/library_sleep_frame.h"
+#include "hosts/shared/library_progress.h"
+#include "hosts/shared/start_screen.h"
+#include "hosts/shared/updates/success.h"
 #include "app/library/library_view.h"
-#include "app/reader/views/annotation_exporter.h"
+#include "app/reader/annotations/annotation_exporter.h"
 #include "platform/api/reader_refresh.h"
+#include "support/main_thread.h"
 #include "support/strings.h"
-#include "ui/controls/panels.h"
+#include "ui/controls/brand_icon.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "ui/style/fonts.h"
 #include "ui/style/private_text.h"
+#ifdef KOBALT_DEVICE_EVAL
+#  include "tools/scenario/sync_server.h"
+#endif
 #include <QPainter>
 #include <QCloseEvent>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QLabel>
 #include <QKeyEvent>
@@ -73,13 +81,31 @@ void Splash::paintEvent(QPaintEvent *)
     }
 }
 
-Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder, QString root)
+Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder, QString root,
+               const readerota::Installation &running, const QUrl &feed)
     : device(makeDevice()),
+      host(readerServices(device, paths.directory)),
+      check(readerota::updater(
+              this, running, feed, host.integrations.syncNetwork,
+              [this] {
+                  if (auto *reader = controller.window())
+                      return reader->palette();
+                  return start->palette();
+              },
+              qgetenv("KOBALT_KINDLE_RESTART") == "available"
+                      ? readerota::Restart([this](int, std::function<void()> cancel) {
+                            restartAfterUpdate(std::move(cancel));
+                        })
+                      : readerota::Restart{})),
       controller(
               paths, std::move(fonts), std::move(placeholder),
-              [host = readerServices(device),
-               exports = paths.directory + QStringLiteral("/exports")] {
+              [this, exports = paths.directory + QStringLiteral("/exports")] {
                   auto services = host;
+                  services.integrations.checkForUpdate = check;
+                  services.integrations.updateWifiConnected = wifiConnected;
+#ifdef KOBALT_DEVICE_EVAL
+                  scenario::useSyncServer(services);
+#endif
                   services.integrations.annotationExporter = [exports](QWidget *widget) {
                       return reader::directoryAnnotationExporter(widget, exports);
                   };
@@ -100,6 +126,7 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
 {
     setWindowTitle(QStringLiteral("Kobalt"));
     controller.setDocumentCacheDirectory(paths.documentCache());
+    controller.setUserDictionaryDirectory(userDictionaries(paths.directory));
     new PointerCancellation(this);
     setObjectName("kindleWindow");
     auto *layout = new QVBoxLayout(this);
@@ -121,11 +148,14 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
     retirementView->hide();
     connect(device.get(), &Device::sleepingChanged, this, &Window::sleepingChanged);
     connect(device.get(), &Device::sleepFrameChanged, this, &Window::updateSleepView);
-    connect(device.get(), &Device::usbRequested, this, &QWidget::close);
+    connect(device.get(), &Device::usbRequested, this, [this] {
+        exitReason = ReaderLifecycleController::CloseReason::Usb;
+        interruptClose();
+    });
     connect(device.get(), &Device::lifecycleFailed, this, [this](const QString &error) {
         deviceFailure = true;
         qCritical().noquote() << error;
-        close();
+        interruptClose();
     });
     standby.setInterval(100);
     connect(&standby, &QTimer::timeout, this, [this] {
@@ -134,12 +164,24 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
             standby.stop();
     });
     qApp->installEventFilter(this);
-    start = new standalone::StartScreen(readerServices(device).display.presentation, store, {},
-                                        stack, libraryRoot, QGraphicsItem::NoCache);
+    // Start scanning before the first paint to avoid showing "Add your first
+    // book" while the documents folder still has unread entries.
+    const QFileInfo folder(libraryRoot);
+    const bool available = folder.isDir();
+    if (available) {
+        if (!store.index().hasFolder(libraryRoot))
+            store.addFolder({ libraryRoot, folder.fileName() });
+        else if (store.index().settings.checkAtStart)
+            store.scan();
+    }
+    start = new shell::StartScreen(host.display.presentation, store, {}, stack, libraryRoot,
+                                   QGraphicsItem::NoCache);
+    if (check)
+        start->setUpdates(check);
     start->setLibraryExitAction([this] { close(); });
-    start->setKeyboardFactory(readerServices(device).integrations.keyboard);
-    start->applyLibraryTheme(controller.preferences(), controller.fontSources());
-    canvas = new standalone::WidgetCanvas(stack, QGraphicsItem::NoCache);
+    start->setKeyboardFactory(host.integrations.keyboard);
+    start->applyLibraryTheme(controller.preferences(), controller.fontInputs());
+    canvas = new shell::WidgetCanvas(stack, QGraphicsItem::NoCache);
     canvas->setObjectName("kindleReaderCanvas");
     stack->addWidget(start);
     stack->addWidget(canvas);
@@ -169,39 +211,38 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
                 windowHandle()->setProperty("kobalt.pageTurnAngle", readerAngle);
         }
     };
-    connect(start, &standalone::StartScreen::bookRequested, this,
+    connect(start, &shell::StartScreen::bookRequested, this,
             [this](const QString &key) { openBook(key); });
-    connect(start, &standalone::StartScreen::passageRequested, this, &Window::openBook);
-    connect(start, &standalone::StartScreen::exitRequested, this, &Window::closeBook);
-    connect(start, &standalone::StartScreen::removeBookRequested, &store,
-            &library::Store::removeBook);
-    connect(start, &standalone::StartScreen::markUnreadRequested, this, [this](const QString &key) {
+    connect(start, &shell::StartScreen::passageRequested, this, &Window::openBook);
+    start->bindOpening(controller, [this] { closeBook(); });
+    connect(start, &shell::StartScreen::removeBookRequested, &store, &library::Store::removeBook);
+    connect(start, &shell::StartScreen::markUnreadRequested, this, [this](const QString &key) {
         if (controller.resetBook(key))
             store.setMark(key, library::Book::Mark::Unread);
         else
             start->showLibraryError(
                     tr("The book's reading settings and position could not be reset."));
     });
-    connect(&controller, &standalone::ReaderController::openingProgress, start,
-            &standalone::StartScreen::setProgress);
-    connect(&controller, &standalone::ReaderController::reopeningBook, start,
-            &standalone::StartScreen::setReopening);
-    connect(&controller, &standalone::ReaderController::openingCover, start,
-            &standalone::StartScreen::setCover);
-    connect(&controller, &standalone::ReaderController::exitRequested, this, &Window::closeBook);
-    connect(&controller, &standalone::ReaderController::opened, this, [this] {
+    connect(&controller, &ReaderLifecycleController::exitRequested, this, &Window::closeBook);
+    connect(start, &shell::StartScreen::openingPresented, this, [this] {
+        retirementView->hide();
+        retirementView->clear();
+    });
+    connect(&controller, &ReaderLifecycleController::opened, this, [this] {
         const auto &path = controller.path();
         if (store.index().books.contains(path)) {
             openedKey = path;
             store.setOpened(openedKey);
         }
+        controller.enableRecentBooks(store);
         auto *reader = controller.window();
         canvas->setContent(reader);
         stack->setCurrentWidget(canvas);
         start->releaseOpening();
         sizeCanvas();
         reader->show();
-        reader->checkpoint();
+        retirementView->hide();
+        retirementView->clear();
         if (device->state().sleeping) {
             reader->sleepReader();
             reader->sleepViewReady();
@@ -210,14 +251,18 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
         platform::requestRefresh(this, platform::RefreshIntent::CleanPage);
         emit bookOpened();
     });
-    connect(&controller, &standalone::ReaderController::failed, this, [this](const QString &error) {
+    connect(&controller, &ReaderLifecycleController::failed, this, [this](const QString &error) {
         failed = true;
+        retirementView->hide();
+        retirementView->clear();
         start->showLibraryError(error);
         stack->setCurrentWidget(start);
         emit bookFailed(error);
     });
-    connect(&controller, &standalone::ReaderController::retiring, this, [this] {
-        if (stack->currentWidget() != canvas || !controller.window())
+    connect(&controller, &ReaderLifecycleController::retiring, this, [this] {
+        // Keep the interactive save retry visible until the update close succeeds.
+        if ((closing && exitReason == ReaderLifecycleController::CloseReason::Interactive)
+            || stack->currentWidget() != canvas || !controller.window())
             return;
         // Reader destruction precedes asynchronous engine/resource cleanup.
         // Retain its visible frame until the Library can replace it.
@@ -228,9 +273,14 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
         if (device->state().sleeping)
             sleepView->raise();
     });
-    connect(&controller, &standalone::ReaderController::closed, this, [this] {
-        standalone::recordLibraryProgress(controller, store, openedKey);
-        start->applyLibraryTheme(controller.preferences(), controller.fontSources());
+    connect(&controller, &ReaderLifecycleController::closed, this, [this] {
+        shell::recordLibraryProgress(controller, store, openedKey);
+        start->applyLibraryTheme(controller.preferences(), controller.fontInputs());
+        const auto recent = controller.takeRecentBook(store);
+        if (!closing && !device->state().sleeping && !recent.isEmpty()) {
+            openBook(recent);
+            return;
+        }
         if (!closing)
             controller.prepareReaderControls(readerPixels());
         if (!failed)
@@ -251,26 +301,20 @@ Window::Window(storage::Paths paths, EngineFontInputs fonts, QString placeholder
     connect(device.get(), &Device::initializedChanged, this, [this] {
         if (device->initialized() && !pendingOpen.isEmpty()) {
             const auto path = pendingOpen;
-            openBook(path, std::exchange(pendingPosition, {}));
+            openBook(path, std::exchange(pendingPosition, {}),
+                     std::exchange(pendingFingerprint, {}));
         }
+        if (device->powerReady() && std::exchange(announceLibraryWhenReady, false))
+            announceUpdate({});
         if (device->initialized()) {
             platform::requestRefresh(this, platform::RefreshIntent::CleanPage);
             update();
         }
     });
-    QTimer::singleShot(0, this, [this] {
+    QTimer::singleShot(0, this, [this, available] {
         controller.prepareReaderControls(readerPixels());
-        if (!QFileInfo(libraryRoot).isDir()) {
+        if (!available)
             start->showLibraryError(tr("Library folder %1 does not exist.").arg(libraryRoot));
-            return;
-        }
-        bool known = false;
-        for (const auto &folder : store.index().folders)
-            known = known || folder.key == libraryRoot;
-        if (!known)
-            store.addFolder({ libraryRoot, QFileInfo(libraryRoot).fileName() });
-        else if (store.index().settings.checkAtStart)
-            store.scan();
     });
 }
 
@@ -281,6 +325,11 @@ void Window::startDeviceLifecycle()
                                                         + QStringLiteral("/kobalt-power-bridge")));
 }
 #ifdef KOBALT_KINDLE_NATIVE_TESTING
+bool Window::deviceInitialized() const
+{
+    return device->initialized();
+}
+
 void Window::simulatePowerEvent(const QByteArray &event)
 {
     device->simulatePowerEvent(event);
@@ -293,8 +342,8 @@ void Window::simulateBattery(int percent, bool charging)
 #endif
 QImage Window::librarySleepFrame() const
 {
-    return standalone::librarySleepFrame(controller, store, size(), device->state().battery,
-                                         QTime::currentTime().toString("HH:mm"), false);
+    return shell::librarySleepFrame(controller, store, size(), device->state().battery,
+                                    QTime::currentTime().toString("HH:mm"), false);
 }
 
 void Window::updateSleepView()
@@ -324,11 +373,15 @@ void Window::sleepingChanged(bool sleeping)
         QEvent cancel(QEvent::UngrabMouse);
         QCoreApplication::sendEvent(windowHandle(), &cancel);
     }
+    // A book that is still opening goes to sleep when it is presented.
+    auto *reader = controller.reading() ? controller.window() : nullptr;
     if (sleeping) {
-        if (auto *reader = controller.window()) {
+        if (reader) {
             reader->sleepReader();
             reader->sleepViewReady();
             standby.start();
+        } else if (start->libraryShown()) {
+            start->library()->prepareForSleep();
         }
         updateSleepView();
     } else {
@@ -336,7 +389,14 @@ void Window::sleepingChanged(bool sleeping)
         if (windowHandle())
             ::kindle::wakeDisplay(*windowHandle());
         sleepView->hide();
-        if (auto *reader = controller.window()) {
+        if (std::exchange(announceLibraryWhenReady, false))
+            announceUpdate({});
+        if (restartRequested && !closing)
+            QTimer::singleShot(0, this, [this] {
+                if (restartRequested)
+                    restartAfterUpdate();
+            });
+        if (reader) {
             reader->prepareWake();
             reader->wakeReader();
         }
@@ -403,23 +463,77 @@ void Window::resizeEvent(QResizeEvent *event)
     updateSleepView();
 }
 
-void Window::openBook(const QString &path, const QString &position)
+#ifdef KOBALT_DEVICE_EVAL
+void Window::startBenchmark(scenario::DeviceRun &run, const QString &config)
 {
-    if (closing || !controller.idle())
+    run.header["target"] = "kindle";
+    run.header["display_profile"] = qEnvironmentVariable("KOBALT_KINDLE_DISPLAY_PROFILE");
+    run.start(*this, controller, *canvas, readerServices(device, config),
+              [this](const QString &path) { openBook(path); });
+}
+#endif
+
+void Window::announceUpdate(const QString &book)
+{
+    if (closing || deviceFailure || !controller.idle() || !pendingOpen.isEmpty())
         return;
+    if (book.isEmpty() && (!device->powerReady() || device->state().sleeping)) {
+        announceLibraryWhenReady = true;
+        return;
+    }
+    if (store.available() && (!book.isEmpty() || QFileInfo(libraryRoot).isDir()))
+        readerota::announceUpdate(this, controller, start, book);
+}
+
+void Window::resumeAfterUpdate(const QString &resumeFile, bool updated)
+{
+    // Only an empty handoff means Library. A failed read or a missing book
+    // cannot confirm that we returned to the previous screen.
+    mainthread::blocking("Read Kindle update handoff");
+    QFile file(resumeFile);
+    if (!QFileInfo(file).isFile() || !file.open(QFile::ReadOnly) || file.size() > 4096)
+        return;
+    const auto bytes = file.read(4097);
+    if (file.error() != QFile::NoError || bytes.size() != file.size() || bytes.contains('\0'))
+        return;
+    const auto path = QFile::decodeName(bytes);
+    if (!bytes.isEmpty()) {
+        if (!QDir::isAbsolutePath(path) || !QFileInfo(path).isFile())
+            return;
+        QTimer::singleShot(0, this, [this, path] {
+            resumePath = path;
+            openBook(path);
+        });
+    }
+    if (updated)
+        announceUpdate(path);
+}
+
+void Window::openBook(const QString &path, const QString &position, const QString &fingerprint)
+{
+    if (closing || finishingSettings || !controller.idle())
+        return;
+    announceLibraryWhenReady = false;
     if (!device->initialized()) {
         pendingOpen = path;
         pendingPosition = position;
+        pendingFingerprint = fingerprint;
         start->showOpening(QFileInfo(path).absoluteFilePath());
         return;
     }
     const bool resuming = std::exchange(pendingOpen, {}) == path;
     const auto absolute = QFileInfo(path).absoluteFilePath();
+    // Relaunching on the last page must not start a new reading.
+    const bool restart = std::exchange(resumePath, {}) != absolute
+            && store.index().books.value(absolute).status() == library::Status::Finished;
     if (!store.index().books.contains(absolute))
         store.addBook(absolute);
     failed = false;
-    if (!resuming)
-        start->showOpening(absolute);
+    if (!resuming) {
+        using Origin = shell::StartScreen::Origin;
+        start->showOpening(absolute,
+                           retirementView->isVisible() ? Origin::HeldFrame : Origin::Library);
+    }
     stack->setCurrentWidget(start);
     // Use the allocated reading area before the hidden canvas is first shown.
     layout()->activate();
@@ -432,7 +546,7 @@ void Window::openBook(const QString &path, const QString &position)
         if (showCover && !thumbnail.isNull())
             start->setCover(thumbnail);
     }
-    controller.open(absolute, readerPixels(), {}, false, position, thumbnail);
+    controller.open(absolute, readerPixels(), {}, restart, position, thumbnail, fingerprint);
 }
 
 void Window::closeBook()
@@ -440,16 +554,66 @@ void Window::closeBook()
     if (!pendingOpen.isEmpty()) {
         pendingOpen.clear();
         pendingPosition.clear();
+        pendingFingerprint.clear();
         start->showLibrary();
     }
     controller.close();
 }
 
+void Window::restartAfterUpdate(std::function<void()> cancel)
+{
+    if (closing || deviceFailure || exitReason == ReaderLifecycleController::CloseReason::Usb)
+        return;
+    if (cancel)
+        cancelUpdate = std::move(cancel);
+    restartRequested = true;
+    if (device->state().sleeping)
+        return;
+    if (controller.reading())
+        resumePath = controller.path();
+    close();
+}
+
+void Window::interruptClose()
+{
+    // USB, TERM and device failure must still be able to supersede an
+    // interactive save retry while the firmware is withdrawing input.
+    restartRequested = false;
+    if (exitReason != ReaderLifecycleController::CloseReason::Usb)
+        exitReason = ReaderLifecycleController::CloseReason::Shutdown;
+    if (closing && !controller.idle())
+        controller.requestClose(exitReason);
+    close();
+}
+
 void Window::closeEvent(QCloseEvent *event)
 {
+    readerota::cancelTransfers();
     if (controller.idle()) {
-        if (QGuiApplication::platformName() == QStringLiteral("kindle") && !deviceFailure
-            && !device->state().sleeping && !exitFrameReady) {
+        // Update Now and Exit Kobalt can both arrive from Library Settings.
+        // Firmware shutdown must still be able to interrupt the write.
+        if (exitReason == ReaderLifecycleController::CloseReason::Interactive && !closing
+            && (finishingSettings || (start->libraryShown() && start->library()->settingsOpen()))) {
+            event->ignore();
+            if (std::exchange(finishingSettings, true))
+                return;
+            start->finishSettingsForOpen([this](bool saved) {
+                finishingSettings = false;
+                if (closing)
+                    return;
+                if (!saved) {
+                    restartRequested = false;
+                    if (auto cancel = std::exchange(cancelUpdate, {}))
+                        cancel();
+                    return;
+                }
+                if (!device->state().sleeping)
+                    close();
+            });
+            return;
+        }
+        if (!restartRequested && QGuiApplication::platformName() == QStringLiteral("kindle")
+            && !deviceFailure && !device->state().sleeping && !exitFrameReady) {
             event->ignore();
             if (!std::exchange(exitFramePending, true)) {
                 closing = true;
@@ -483,12 +647,24 @@ void Window::closeEvent(QCloseEvent *event)
         return;
     }
     event->ignore();
-    if (!std::exchange(closing, true))
-        controller.close();
+    // Exit Kobalt is voluntary even when the supervisor cannot restart
+    // again. Firmware exits and a sleeping device cannot wait for Retry.
+    if (!std::exchange(closing, true)) {
+        if (device->state().sleeping
+            && exitReason == ReaderLifecycleController::CloseReason::Interactive)
+            exitReason = ReaderLifecycleController::CloseReason::Shutdown;
+        controller.requestClose(exitReason);
+    }
 }
 
 bool Window::eventFilter(QObject *object, QEvent *event)
 {
+    // A download can finish while the reader sleeps. Keep the dialog for
+    // wake without letting its show or raise replace the sleep frame.
+    if ((event->type() == QEvent::Show || event->type() == QEvent::ZOrderChange)
+        && object->parent() == this && sleepView->isVisible()
+        && dynamic_cast<ui::ModalOverlay *>(object))
+        sleepView->raise();
     if (object == windowHandle() && event->type() == QEvent::DynamicPropertyChange
         && static_cast<QDynamicPropertyChangeEvent *>(event)->propertyName()
                 == "kobalt.exitPresented"
@@ -500,20 +676,27 @@ bool Window::eventFilter(QObject *object, QEvent *event)
         && static_cast<QDynamicPropertyChangeEvent *>(event)->propertyName()
                 == "kobalt.displayFailure") {
         deviceFailure = true;
-        close();
+        interruptClose();
     }
     if (object == windowHandle()
         && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
         auto *key = static_cast<QKeyEvent *>(event);
         const int direction = pageButtonDirection(key->key());
         if (direction && stack->currentWidget() == canvas) {
-            // The standalone reader is embedded in a graphics view. Route
+            // The application reader is embedded in a graphics view. Route
             // device keys from the host window without depending on focus
             // inside the embedded widget.
             if (event->type() == QEvent::KeyPress && !key->isAutoRepeat() && !closing
                 && !device->state().sleeping) {
                 if (auto *reader = controller.window()) {
                     device->activity();
+                    for (auto *child : children()) {
+                        auto *modal = dynamic_cast<ui::ModalOverlay *>(child);
+                        if (modal && modal->isVisible() && modal->inputBarrier()) {
+                            event->accept();
+                            return true;
+                        }
+                    }
                     reader->physicalPageButton(key->key(), direction);
                 }
             }

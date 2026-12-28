@@ -1,6 +1,7 @@
 #include "keyboard.h"
 #include "platform/api/keyboard_state.h"
-#include "buttons.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/buttons/action_button.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
 #include "ui/style/metrics.h"
@@ -204,7 +205,7 @@ public:
             symbolPage = enabled;
             render();
         });
-        auto *space = new ActionButton(strings::get("keyboard.space"), panel);
+        space = new ActionButton(strings::get("keyboard.space"), panel);
         erase = new ActionButton(panel);
         done = new ActionButton(strings::get("keyboard.done"), panel);
         for (const auto &item :
@@ -294,6 +295,8 @@ public:
         }
         return true;
     }
+
+    QWidget *panelWidget() const override { return panel; }
 
     void setSubmitText(const QString &text) override
     {
@@ -501,6 +504,7 @@ private:
     ShiftButton *shift = nullptr;
     ActionButton *erase = nullptr;
     ActionButton *symbols = nullptr;
+    ActionButton *space = nullptr;
     QHBoxLayout *lastRow = nullptr;
     enum class Case { Lower, Once, Locked };
     Case caseMode = Case::Lower;
@@ -557,8 +561,9 @@ private:
                                         / rowCount);
         shift->setFixedWidth(width * 3 / 2);
         erase->setFixedWidth(width * 3 / 2);
-        shift->setFixedHeight(height);
-        erase->setFixedHeight(height);
+        // The fifth row on the symbols page must fit inside the same panel as letters.
+        for (auto *key : std::array<ActionButton *, 5>{ shift, symbols, space, erase, done.data() })
+            key->setFixedHeight(height);
         // Style the keys before showing their row. Showing polishes them, and
         // a style sheet on a polished widget polishes it again.
         for (int row = 0; row < rows.size(); ++row) {

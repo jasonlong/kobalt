@@ -1,12 +1,13 @@
 #pragma once
 #include <utility>
-#include "annotation_gestures.h"
+#include "app/reader/annotations/annotation_gestures.h"
 #include "app/reader_refresh_page.h"
 #include "app/reader_refresh_preview.h"
 #include <QPainterPath>
 #include "ui/style/metrics.h"
 #include "reading/header_footer.h"
 #include "render/page_refresh_regions.h"
+#include "render/page_content.h"
 #include "render/screen_refresh.h"
 #include "model/page_turn_animation.h"
 #include "reading/highlight_geometry.h"
@@ -134,6 +135,7 @@ public:
     std::function<void(QPoint)> held;
     // An image hold takes precedence over text selection, including annotation mode.
     std::function<bool(QPoint)> imageHeld;
+    int imageRetryAt(QPoint bodyPoint) const;
 
     void setLongPressDuration(int ms)
     {
@@ -168,10 +170,12 @@ public:
     QRegion annotationHandleHitRegion() const;
     // The full tap targets, even when the dots are drawn smaller.
     QRegion annotationHandleTapRegion() const;
+    std::function<bool()> canPreviewHold;
     // Boundary -1 starts a new drag; 0 and 1 move the source start and end.
     std::function<bool(QPoint, int)> annotationDragStarted;
     std::function<void(QPoint)> annotationDragMoved;
-    std::function<void(bool)> annotationDragFinished;
+    enum class DragEnd { Released, Cancelled, ShortTap };
+    std::function<void(DragEnd)> annotationDragFinished;
     std::function<bool()> annotationEndHandleTapped;
 
     bool annotationContains(QPoint point) const { return draftContour.contains(point); }
@@ -204,6 +208,7 @@ public:
     void refreshContent(bool reading = false, bool now = false,
                         PageTurnRefreshStrength strength = PageTurnRefreshStrength::Standard,
                         bool einkPreview = false, bool colourPreview = true);
+    bool deferChapterCount = false;
     void refreshStrips();
 
     bool sweeping() const override { return pageTurnAnimation.state() == QTimeLine::Running; }
@@ -280,6 +285,7 @@ private:
     HeaderState headerState;
     FooterState footerState;
     QImage renderedBody, headerPixels, footerPixels;
+    QVector<ImagePlaceholder> placeholders;
     QPointer<QWidget> refreshControls;
     QRegion strongPageTurnDamage;
 
@@ -297,20 +303,23 @@ private:
     QSize renderedSize;
     qint64 renderedPalette = 0;
     int renderedTop = -1, renderedBottom = -1;
-    QRect renderedRibbon;
+    QRect renderedRibbon, renderedIllustration;
     QImage renderStrip(int height, const std::function<void(QPainter &)> &draw);
     QRegion renderStrips(bool geometryChanged, qint64 paletteKey);
     void paintHeader(QPainter &painter, bool sleeping = false) const;
     void paintBar(QPainter &painter, int edge, bool atTop) const;
     void paintFooter(QPainter &painter, bool sleeping = false) const;
     QColor pagePaper() const;
-    void paintContents(QPainter &painter, bool sleeping = false) const;
-    void paintBody(QPainter &painter) const;
+    void paintContents(QPainter &painter, bool sleeping = false,
+                       QWidget *illustrationTarget = nullptr) const;
+    void paintBody(QPainter &painter, QWidget *illustrationTarget) const;
     bool changingViewport = false;
     int headerRightWidth() const;
     ui::HoldTimer holdTimer;
     enum class HoldTarget { Current, Stale };
     HoldTarget holdTarget = HoldTarget::Stale;
+    enum class HoldAction { None, Deferred, OnRelease };
+    HoldAction holdAction = HoldAction::None;
     QVector<QRect> selection, revealedLinks, draftAnnotations, savedAnnotations,
             candidateAnnotations;
     QRegion draftContour, annotationColorRegion;
@@ -345,8 +354,8 @@ private:
     bool tracking = false, moved = false, consumed = false;
     QPointF origin, latest;
     kobalt::ui::BrightnessGesture brightnessGesture;
-    void updatePointer();
-    void finishGesture();
+    void updatePointer(const QInputEvent *event);
+    void finishGesture(const QInputEvent *event);
     quint32 pressTime = 0, gestureTime = 0;
 };
 

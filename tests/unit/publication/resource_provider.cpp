@@ -5,6 +5,7 @@
 #include "support/diagnostics.h"
 #include "support/qt_compat.h"
 #include "check.h"
+#include "zip_fixture.h"
 #include "reader_inputs.h"
 #include <QCryptographicHash>
 #include <QCoreApplication>
@@ -22,78 +23,13 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
-#include <QtEndian>
-#include <zlib.h>
 #include <cstring>
 #include <vector>
+#include <thread>
 using namespace kobalt;
+using test::zipFixture::zip;
 
 namespace {
-void u16(QByteArray &bytes, quint16 value)
-{
-    value = qToLittleEndian(value);
-    bytes.append(reinterpret_cast<const char *>(&value), 2);
-}
-
-void u32(QByteArray &bytes, quint32 value)
-{
-    value = qToLittleEndian(value);
-    bytes.append(reinterpret_cast<const char *>(&value), 4);
-}
-
-QByteArray zip(const QMap<QString, QByteArray> &files)
-{
-    QByteArray bytes, directory;
-    QList<QPair<QByteArray, QByteArray>> entries;
-    for (auto it = files.cbegin(); it != files.cend(); ++it)
-        entries.append({ it.key().toUtf8(), it.value() });
-    for (const auto &entry : entries) {
-        const auto offset = bytes.size();
-        const auto crc = crc32(0, reinterpret_cast<const Bytef *>(entry.second.constData()),
-                               entry.second.size());
-        u32(bytes, 0x04034b50);
-        u16(bytes, 20);
-        u16(bytes, 0);
-        u16(bytes, 0);
-        u32(bytes, 0);
-        u32(bytes, crc);
-        u32(bytes, entry.second.size());
-        u32(bytes, entry.second.size());
-        u16(bytes, entry.first.size());
-        u16(bytes, 0);
-        bytes += entry.first;
-        bytes += entry.second;
-        u32(directory, 0x02014b50);
-        u16(directory, 20);
-        u16(directory, 20);
-        u16(directory, 0);
-        u16(directory, 0);
-        u32(directory, 0);
-        u32(directory, crc);
-        u32(directory, entry.second.size());
-        u32(directory, entry.second.size());
-        u16(directory, entry.first.size());
-        u16(directory, 0);
-        u16(directory, 0);
-        u16(directory, 0);
-        u16(directory, 0);
-        u32(directory, 0);
-        u32(directory, offset);
-        directory += entry.first;
-    }
-    const auto offset = bytes.size();
-    bytes += directory;
-    u32(bytes, 0x06054b50);
-    u16(bytes, 0);
-    u16(bytes, 0);
-    u16(bytes, entries.size());
-    u16(bytes, entries.size());
-    u32(bytes, directory.size());
-    u32(bytes, offset);
-    u16(bytes, 0);
-    return bytes;
-}
-
 struct Counters
 {
     int opened = 0, requested = 0, aborted = 0, replies = 0, destroyed = 0;
@@ -529,7 +465,8 @@ int main(int argc, char **argv)
            { "font.otf", "book.opf" },
            { "font.otf", "missing.otf" },
            { "font.otf", "../font.otf" },
-           { "font.otf", "font%2eotf" },
+           { "font.otf", "font%2Fotf" },
+           { "font.otf", "%2e%2e/font.otf" },
            { "font.otf", "https://invalid.test/font.otf" },
            { "http://www.w3.org/2001/04/xmlenc#", "urn:wrong-namespace" },
            { "enc:CipherReference", "enc:CipherValue" } }) {
@@ -537,6 +474,28 @@ int main(int argc, char **argv)
         obfuscatedFiles["META-INF/encryption.xml"].replace(replacement.first, replacement.second);
         require(!inspection.inspect(zip(obfuscatedFiles), &reason),
                 "reject unsupported or ambiguous encryption metadata");
+    }
+    {
+        // Links are percent-encoded. The archive has the decoded names.
+        auto files = obfuscatedFiles;
+        files["my f.otf"] = files.take("font.otf");
+        files["chapter 1.xhtml"] = "<html/>";
+        files["book.opf"].replace("font.otf", "my%20f.otf");
+        files["book.opf"].replace("</manifest>",
+                                  "<item id='c' href='chapter%201.xhtml' "
+                                  "media-type='application/xhtml+xml'/></manifest>");
+        files["META-INF/encryption.xml"] = validMetadata;
+        files["META-INF/encryption.xml"].replace("font.otf", "my%20f.otf");
+        require(inspection.inspect(zip(files), &reason),
+                "accept percent-encoded links next to an obfuscated font");
+        files["book.opf"].replace("chapter%201.xhtml", "%2e%2e/chapter.xhtml");
+        require(!inspection.inspect(zip(files), &reason),
+                "reject an encoded link that leaves the publication");
+        files = obfuscatedFiles;
+        files["META-INF/encryption.xml"] = validMetadata;
+        files.remove("font.otf");
+        require(inspection.inspect(zip(files), &reason),
+                "accept a listed font that the archive does not have");
     }
     obfuscatedFiles["META-INF/encryption.xml"] =
             "<!DOCTYPE encryption [<!ENTITY target 'font.otf'>]>" + validMetadata;
@@ -571,6 +530,27 @@ int main(int argc, char **argv)
                     && inspection.protectedBook() && protectedResult.failure()
                     && protectedResult.failure()->kind == OpeningFailureKind::Protected,
             "font metadata must not bypass LCP detection");
+    {
+        const QMap<QString, QByteArray> plain{ { "mimetype", "application/epub+zip" },
+                                               { "META-INF/container.xml", "<container/>" },
+                                               { "chapter.xhtml", "<html/>" },
+                                               { "images/caf?.jpg", "image" } };
+        auto files = plain;
+        files.remove("mimetype");
+        require(inspection.inspect(zip(files), &reason) && !inspection.names().contains("mimetype"),
+                "accept a publication without a mimetype file");
+        auto latin1 = zip(plain);
+        latin1.replace("images/caf?.jpg", "images/caf\xe9.jpg");
+        require(inspection.inspect(latin1, &reason) && inspection.names().size() == 3
+                        && inspection.sizes().size() == 3,
+                "leave out a file whose name is not UTF-8");
+        require(inspection.inspect(zip(plain) + QByteArray(8192, '\0'), &reason),
+                "accept extra bytes after the archive");
+        // The end record of a stored archive inside a cut off file is not the end of that file.
+        const auto inner = zip(plain);
+        require(!inspection.inspect(QByteArray(100, 'x') + inner + QByteArray(100, 'x'), &reason),
+                "reject an archive that is only part of the file");
+    }
     QImage image(3, 2, QImage::Format_ARGB32);
     image.fill(Qt::black);
     QByteArray png;
@@ -653,6 +633,26 @@ int main(int argc, char **argv)
             require(body(reply) == largePng,
                     "plaintext image stream preserves every byte across blocks");
         }
+    }
+
+    // The path can be replaced while the original archive is still open.
+    // Only the provider can supply a reply for the original book now.
+    require(QFile::rename(path, path + ".old") && file.open(QIODevice::WriteOnly)
+                    && file.write(bytes) == bytes.size(),
+            "replace the publication with an identical copy");
+    file.close();
+    {
+        QTcpSocket client;
+        connectRequest(client, streamed,
+                       "GET " + route.toEncoded()
+                               + " HTTP/1.1\r\nfilename: image.png\r\nX-Kobalt-Secret: "
+                               + resourceSecret() + "\r\n\r\n");
+        waitFor([&] { return streamedCounts.requested || client.bytesAvailable(); },
+                "process the image request after replacement");
+        require(streamedCounts.requested == 1,
+                "do not stream images from a replacement archive under the original provider");
+        client.abort();
+        waitFor([&] { return !streamedCounts.replies; }, "release the fallback request");
     }
 
     Counters protocolCounts;
@@ -783,6 +783,47 @@ int main(int argc, char **argv)
     }
     require(nativeImage.sizes == 0 && nativeImage.reads == 0 && nativeImage.destroyed == 1,
             "A validated vector source needs no native raster conversion");
+    {
+        // A turn interrupts a pending native image without blacklisting it.
+        // The retry must deliver the host pixels, not a PNG or the ZIP image.
+        auto lease = std::make_shared<SourceLease>();
+        auto factory = protocol.resources(lease);
+        require(bool(factory), "Cannot create native resource factory");
+        nativeImage.plain = false;
+        const int start = protocolCounts.requested;
+        std::atomic_bool current{ true }, done{ false };
+        std::thread worker([&] {
+            auto cache = factory({ { "image.png", 512 * 1024 } }, {}, {});
+            const auto name = QStringLiteral("image.png");
+            require(cache->deferredImageSize(name) == QSize(3, 2) && !cache->imageReady(name),
+                    "A native probe failed to defer its pixels");
+            require(!cache->loadNextImage([&] { return current.load(); })
+                            && cache->error().isEmpty()
+                            && cache->statistics()["image_error"].toString().isEmpty()
+                            && cache->statistics()["pending_images"].toInt() == 1,
+                    "A superseded transfer lost its retry or raised an image error");
+            require(cache->loadNextImage()
+                            && cache->nativeRaster(name).pixel(0, 0) == qRgb(255, 0, 0)
+                            && cache->statistics()["allocated_bytes"].toDouble() == 0,
+                    "Native raster transfer encoded or lost the host pixels");
+            lease->revoke();
+            require(cache->nativeRaster(name).isNull(), "Revocation exposed native pixels");
+            done = true;
+        });
+        for (int i = 1; i <= 3; ++i) {
+            waitFor([&] { return protocolCounts.requested == start + i; },
+                    "Native image request did not reach the provider");
+            if (i == 2) {
+                current = false;
+            } else {
+                provider->latest->append("native-image-reference");
+                provider->latest->complete(22, QNetworkReply::NoError, "image/x-test-native");
+            }
+        }
+        waitFor([&] { return done.load() && protocolCounts.replies == 0; },
+                "Deferred request did not release its native reply");
+        worker.join();
+    }
     for (int mode = 0; mode < 5; ++mode) {
         nativeImage.plain = mode != 1;
         nativeImage.size = mode == 2 ? QSize(4, 2) : QSize(3, 2);
@@ -873,5 +914,8 @@ int main(int argc, char **argv)
         require(body(response(recovered)) == "recovered",
                 "server remains usable after limits and cancellation");
     }
+    // Let the resource network stop through the normal application shutdown.
+    qt::later(0, &app, &QCoreApplication::quit);
+    app.exec();
     qInfo("PASS: provider lifetime, authentication, request validation, streamed replies, failures, image probes and cancellation");
 }

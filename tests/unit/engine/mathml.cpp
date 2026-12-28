@@ -55,6 +55,17 @@ void openFixture(kobalt::EngineDocument &model, const QJsonObject &settings = {}
             qPrintable(error));
 }
 
+void checkStringQuotes()
+{
+    kobalt::EngineDocument model(kobalt::test::readerFonts());
+    openFixture(model, {},
+                "<math xmlns='http://www.w3.org/1998/Math/MathML'>"
+                "<mrow><ms lquote='[[' rquote=']]'>a[[b]]c</ms>"
+                "<ms lquote='«' rquote='»«'>x«y»«z</ms></mrow></math>");
+    marker(model, QStringLiteral("x\\«y\\»«z"));
+    marker(model, QStringLiteral("a\\[[b\\]]c"));
+}
+
 QImage checkFraction()
 {
     kobalt::EngineDocument model(kobalt::test::readerFonts());
@@ -157,6 +168,11 @@ void checkMathFonts(const QString &captureDirectory)
     openFixture(explicitMath, publisher, symbols);
     require(generic.image(0) == explicitMath.image(0),
             "CSS math family did not resolve to Noto Sans Math");
+    kobalt::EngineDocument emoji(kobalt::test::readerFonts()), plain(kobalt::test::readerFonts());
+    openFixture(emoji, publisher, "<p style='font-family:emoji'>Page 1 of 20 &#x1F600;</p>");
+    openFixture(plain, publisher, "<p style='font-family:fangsong'>Page 1 of 20 &#x1F600;</p>");
+    require(emoji.image(0) == plain.image(0),
+            "CSS emoji family drew digits or spaces with the emoji font");
 
     kobalt::EngineDocument named(kobalt::test::readerFonts()),
             namedReference(kobalt::test::readerFonts()), defaultMath(kobalt::test::readerFonts());
@@ -173,6 +189,7 @@ void checkMathFonts(const QString &captureDirectory)
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    checkStringQuotes();
     const auto image = checkFraction();
     require(!image.isNull(), "MathML fraction page did not render");
     const QString captures = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();

@@ -4,6 +4,7 @@
 #include "page_navigation.h"
 #include "page_refresh.h"
 #include "rendering_preference.h"
+#include "reading_timeout.h"
 #include "session_timeout.h"
 #include "text_presets.h"
 #include "typography.h"
@@ -59,6 +60,7 @@ QJsonObject globalPreferences(QJsonObject preferences)
     preferences.remove("columns");
     preferences.remove("column_spacing");
     preferences.remove(pageNavigation::barVisibleKey);
+    preferences.remove(pageNavigation::barButtonsKey);
     if (!preferences.contains(pageNavigation::menuViewKey)
         && (preferences.contains("pin_stats")
             || preferences.contains(pageNavigation::thumbnailsKey)))
@@ -76,10 +78,8 @@ QJsonObject cleanPreferences(QJsonObject preferences)
     if (preferences.contains("schema") && preferences.value("schema").toDouble(-1) != 1)
         return preferences;
     preferences.remove("kobalt_sleep_screen");
-    // Smart Wi-Fi power saving is not final yet. Until beta 7 its setting is
-    // never saved, and a saved one is removed, so the saver stays off.
-    preferences.remove(wifiPowerSaverKey);
     preferences.remove("highlight_help_seen");
+    preferences.remove("show_recent_books");
     bool oldChrome = false;
     for (const auto *key : { "show_header", "show_footer", "show_clock", "show_progress_bar",
                              "header_text_size", "footer_text_size" })
@@ -117,6 +117,8 @@ QJsonObject cleanPreferences(QJsonObject preferences)
                              "two_columns_landscape",
                              "chapter_starts_spread",
                              "page_animations",
+                             systemGrayscaleKey,
+                             systemGrayscaleConfirmedKey,
                              "edge_light_gestures",
                              "show_light_gesture_feedback",
                              disableWarmthSwipesKey,
@@ -130,6 +132,8 @@ QJsonObject cleanPreferences(QJsonObject preferences)
                              "reduce_chapter_spacing",
                              "minimal_annotation_mode",
                              immediatelySaveHighlightKey,
+                             fineTypographyKey,
+                             moreFootnotesKey,
                              "show_header",
                              "show_footer",
                              "show_clock",
@@ -159,6 +163,13 @@ QJsonObject cleanPreferences(QJsonObject preferences)
     choice("annotation_interaction", { "toggle", "quick" });
     choice("bold_reading", { "off", "bold" });
     choice("widows_orphans", { "publisher", "avoid", "allow" });
+    choice("ruled_lines", { "off", "solid", "dotted" });
+    choice("ruled_lines_shade", appearance::ruledLinesShades());
+    choice("ruled_lines_width", { "text", "column", "page" });
+    if (preferences.contains("ruled_lines_offset")
+        && preferences.value("ruled_lines_offset")
+                != ruledLinesOffset(preferences.value("ruled_lines_offset")))
+        preferences.remove("ruled_lines_offset");
     if (preferences.contains("vertical_justification"))
         preferences["vertical_justification"] =
                 verticalSpacingMode(preferences.value("vertical_justification"));
@@ -185,13 +196,16 @@ QJsonObject cleanPreferences(QJsonObject preferences)
     choice(secondaryNumberKey, secondaryNumberStyles());
     choice(headerfooter::percentageFormatKey, { "whole", "decimal" });
     choice(renderingMode::preferenceKey, { "hybrid", "fast", "accurate" });
+    choice(renderingMode::paginationKey, renderingMode::paginationValues());
     if (preferences.contains(sessionTimeout::preferenceKey)
         && !sessionTimeout::valid(preferences.value(sessionTimeout::preferenceKey)))
         preferences.remove(sessionTimeout::preferenceKey);
+    if (preferences.contains(readingTimeout::preferenceKey)
+        && !readingTimeout::valid(preferences.value(readingTimeout::preferenceKey)))
+        preferences.remove(readingTimeout::preferenceKey);
     choice("header_footer", { "default", "alternative_a", "alternative_b", "phone", "custom" });
     choice("ui_palette", { "grayscale", "blue", "sage", "sepia" });
     choice("default_menu_view", { "none", "seek", "stats", "minimal" });
-    choice("navigation_bar_buttons", { "chapters", "pages" });
     choice("chapter_groups", { "current", "all", "off" });
     choice("page_navigation", { "taps_and_swipes", "taps_only", "swipes_only", "buttons_only" });
     if (preferences.contains(pageNavigation::longPressKey)

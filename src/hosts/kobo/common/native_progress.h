@@ -9,6 +9,7 @@
 namespace kobalt {
 struct ReadingEstimates;
 struct ReadingActivity;
+struct Volume;
 
 // Work that rides the progress transaction. Nickel's reader ends its reading
 // session and saves the reading time in the transaction that saves the
@@ -58,6 +59,7 @@ public:
                            bool finished, const ReadingEstimates *estimates = nullptr,
                            const ReadingActivity *activity = nullptr,
                            NativeProgressExtra *extra = nullptr);
+    void requestBookmark(std::function<void(const ReadingProgress &)> receive);
     bool markReading();
     // Records the book as recently read for Nickel's Home screen, as Nickel's
     // reader does when a book closes. Best effort; a busy database skips it.
@@ -83,6 +85,11 @@ public:
     // Nickel data of its own compares it to know when to read that data again.
     quint64 changes() const { return changeCount; }
 
+    // A Library change invalidates the drawer without scheduling a progress poll.
+    quint64 recentBooksRevision() const { return changeCount + libraryChanges; }
+
+    bool signalsRecentBooks() const { return signalled && librarySignalled; }
+
     // Wakes the reader on the GUI thread after a native change or a completed poll.
     std::function<void()> changeAvailable;
 #ifndef KOBALT_READER_HARDWARE
@@ -91,9 +98,19 @@ public:
 #endif
 private slots:
 
-    void beginTransition() { transitioning = true; }
+    void receiveBookmark(const Volume &volume);
 
-    void beginProcessing() { processing = transitioning = true; }
+    void beginTransition()
+    {
+        bookmarkReply = {};
+        transitioning = true;
+    }
+
+    void beginProcessing()
+    {
+        beginTransition();
+        processing = true;
+    }
 
     void endTransition()
     {
@@ -109,6 +126,8 @@ private slots:
 
     void markChanged() { noteChange(); }
 
+    void markLibraryChanged() { ++libraryChanges; }
+
 private:
     void noteChange()
     {
@@ -123,10 +142,13 @@ private:
 #ifndef KOBALT_READER_HARDWARE
     static bool failNextWrite;
 #endif
+    std::function<void(const ReadingProgress &)> bookmarkReply;
+    QMetaObject::Connection bookmarkConnection;
     QString book, packagePath;
     const bool koboCloud;
     quint64 connectionId;
-    quint64 changeCount = 0;
+    quint64 changeCount = 0, libraryChanges = 0;
+    bool librarySignalled = false;
     bool transitioning = false, processing = false, changed = true, signalled = false;
 
     void invalidatePoll() const

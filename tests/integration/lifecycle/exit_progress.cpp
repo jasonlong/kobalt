@@ -1,18 +1,26 @@
 #include "suite.h"
 #include "fixture.h"
+#include "ui/dialogs/choice_modal.h"
 
 using namespace lifecycle;
 
 void ReaderLifecycleTests::sleepCancelsPendingExit_data()
 {
     QTest::addColumn<bool>("waitForCloseNotice");
-    QTest::newRow("save-in-flight") << false;
-    QTest::newRow("timeout-notice-open") << true;
+    QTest::addColumn<bool>("usbAfterWake");
+    QTest::addColumn<bool>("finishCheckpoint");
+    QTest::newRow("save-in-flight") << false << false << false;
+    QTest::newRow("timeout-notice-open") << true << false << false;
+    QTest::newRow("late-failure-during-usb") << false << true << false;
+    QTest::newRow("before-finish-question") << false << false << true;
 }
 
 void ReaderLifecycleTests::sleepCancelsPendingExit()
 {
     QFETCH(bool, waitForCloseNotice);
+    QFETCH(bool, usbAfterWake);
+    QFETCH(bool, finishCheckpoint);
+    int handoffs = 0;
     ReaderFixture host(testPaths(), testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     const auto identity = QUrl::fromLocalFile(QFileInfo(textBook).absoluteFilePath()).toString();
@@ -27,6 +35,26 @@ void ReaderLifecycleTests::sleepCancelsPendingExit()
     canvas.show();
     QVERIFY(QTest::qWaitForWindowExposed(&canvas));
     QTRY_VERIFY(!host.session()->busy());
+    if (finishCheckpoint) {
+        QVERIFY(host.session()->goToFraction(1.0));
+        QTRY_VERIFY(!host.session()->busy() && !host.window()->pendingStorageSave());
+        QVERIFY(host.book()->offerFinish());
+        const int last = host.session()->page();
+        QVERIFY(!host.window()->close());
+        QVERIFY(!host.window()->isEnabled());
+        // Sleep before Qt delivers the checkpoint reply that opens the question.
+        QVERIFY(!host.window()->findChild<QWidget *>("finishBook"));
+        host.window()->sleepReader();
+        host.window()->sleepViewReady();
+        host.window()->wakeReader();
+        QTRY_VERIFY(!host.window()->pendingStorageSave());
+        QVERIFY(host.window()->isEnabled());
+        QVERIFY(!host.window()->findChild<QWidget *>("finishBook"));
+        host.window()->pageButton(-1);
+        QTRY_VERIFY(!host.session()->busy() && host.session()->page() == last - 1);
+        QCOMPARE(closed.count(), 0);
+        return;
+    }
     const int page = host.session()->page();
 
     host.progress->holdFinish = true;
@@ -45,6 +73,38 @@ void ReaderLifecycleTests::sleepCancelsPendingExit()
     QVERIFY(!notice || !notice->isVisible());
     QTRY_VERIFY(!host.session()->busy() && host.session()->page() == page + 1);
     QVERIFY(host.progress->finishDone);
+
+    if (usbAfterWake) {
+        // A failed close from before sleep must not complete the new USB save.
+        const auto position = host.session()->state().value("position").toString();
+        QVERIFY(!position.isEmpty());
+        const int writes = host.progress->writes;
+        const int finishes = host.progress->finishAttempts;
+        host.window()->prepareUsb([&] { ++handoffs; }, true);
+        QPointer<QTimer> mapping = transitionMappingDeadline(host.window());
+        QVERIFY(mapping);
+        QTRY_VERIFY(!mapping || !mapping->isActive());
+        QCOMPARE(handoffs, 0);
+        QCOMPARE(host.progress->writes, writes);
+        host.progress->completeFinish(false);
+        QTRY_VERIFY(host.progress->finishDone);
+        QCOMPARE(host.progress->finishAttempts, finishes + 1);
+        QCOMPARE(host.progress->writesAtFinish, writes + 1);
+        QCOMPARE(host.progress->saveRetries, 0);
+        QCOMPARE(handoffs, 0);
+        QVERIFY(!host.window()->findChild<QPushButton *>("closeSaveRetry"));
+        QVERIFY(!host.window()->findChild<QPushButton *>("sleepSaveRetry"));
+        host.progress->holdFinish = false;
+        host.progress->completeFinish(true);
+        QTRY_COMPARE(handoffs, 1);
+        QCoreApplication::processEvents();
+        QCOMPARE(handoffs, 1);
+        QCOMPARE(closed.count(), 0);
+        QCOMPARE(host.progress->writes, writes + 1);
+        QCOMPARE(storage::readBookState(testPaths(), identity).object.value("position").toString(),
+                 position);
+        return;
+    }
 
     host.progress->holdFinish = false;
     host.progress->completeFinish(true);
@@ -115,11 +175,14 @@ void ReaderLifecycleTests::retryFailedSaveAfterWake_data()
     QTest::addColumn<bool>("failAsleep");
     QTest::addColumn<bool>("autoSucceeds");
     QTest::addColumn<QString>("newSave");
-    QTest::newRow("failure-after-page-turn") << false << false << QString();
-    QTest::newRow("failure-before-wake") << true << false << QString();
-    QTest::newRow("background-retry-succeeds") << true << true << QString();
-    QTest::newRow("new-save-before-original-reply") << false << false << QString("original");
-    QTest::newRow("new-save-before-retry-reply") << false << false << QString("retry");
+    QTest::addColumn<bool>("progressDuringError");
+    QTest::newRow("failure-after-page-turn") << false << false << QString() << false;
+    QTest::newRow("failure-before-wake") << true << false << QString() << false;
+    QTest::newRow("background-retry-succeeds") << true << true << QString() << false;
+    QTest::newRow("new-save-before-original-reply")
+            << false << false << QString("original") << false;
+    QTest::newRow("new-save-before-retry-reply") << false << false << QString("retry") << false;
+    QTest::newRow("progress-during-save-error") << true << false << QString() << true;
 }
 
 void ReaderLifecycleTests::retryFailedSaveAfterWake()
@@ -127,7 +190,12 @@ void ReaderLifecycleTests::retryFailedSaveAfterWake()
     QFETCH(bool, failAsleep);
     QFETCH(bool, autoSucceeds);
     QFETCH(QString, newSave);
+    QFETCH(bool, progressDuringError);
+    int cancellations = 0;
     ReaderFixture host(testPaths(), testFonts, testPlaceholder);
+    host.configureServices = [&](ReaderHostServices &services) {
+        services.lifecycle.exitCancelled = [&] { ++cancellations; };
+    };
     CloseHost cleanup{ host };
     const auto identity = QUrl::fromLocalFile(QFileInfo(textBook).absoluteFilePath()).toString();
     host.progress = std::make_shared<test::HostProgress>();
@@ -192,6 +260,24 @@ void ReaderLifecycleTests::retryFailedSaveAfterWake()
     if (autoSucceeds || !newSave.isEmpty()) {
         QVERIFY(!retryButton());
         QCOMPARE(host.progress->saveRetries, newSave == "original" ? 0 : 1);
+    } else if (progressDuringError) {
+        QTRY_VERIFY(panelVisible(host.window(), "sleepSaveError"));
+        QCOMPARE(cancellations, 1); // Sleep cancelled the original exit.
+        QVERIFY(!host.window()->close());
+        QCOMPARE(cancellations, 2); // The wake prompt refused a new exit.
+        QVERIFY(panelVisible(host.window(), "sleepSaveError"));
+        host.progress->publish({ identity, "OEBPS/c3.xhtml#kobo.8.1:7", 200, 1, true });
+        host.window()->progressTick();
+        QVERIFY(host.progress->changed);
+        QVERIFY(!host.window()->findChild<QWidget *>("syncedPosition"));
+        QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("sleepSaveReturn")));
+        // Return must consume the notification before another page turn or clock tick.
+        QVERIFY(!host.progress->changed);
+        QVERIFY(!panelVisible(host.window(), "sleepSaveError"));
+        QTRY_VERIFY(panelVisible(host.window(), "syncedPosition"));
+        QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("keepPosition")));
+        QVERIFY(!host.book()->pendingProgress());
+        QCOMPARE(host.progress->saveRetries, 1);
     } else {
         QPointer<QPushButton> retry;
         QTRY_VERIFY_WITH_TIMEOUT((retry = retryButton()) && retry->isVisible(), 1500);
@@ -206,8 +292,14 @@ void ReaderLifecycleTests::retryFailedSaveAfterWake()
             QVERIFY(!retry->isEnabled());
             auto complete = std::move(host.progress->retryDone);
             complete(saved);
-            if (!saved)
+            if (!saved) {
                 QTRY_VERIFY(retry && retry->isVisible() && retry->isEnabled());
+                auto *notice = dynamic_cast<ui::ChoiceModal *>(
+                        host.window()->findChild<QWidget *>("sleepSaveError"));
+                QVERIFY(notice);
+                QCOMPARE(notice->descriptionLabel()->text(),
+                         strings::get("sleep.reading_time_retry_failed"));
+            }
         }
         QTRY_VERIFY(!retry || !retry->isVisible());
         QCOMPARE(host.progress->saveRetries, 3);
@@ -227,7 +319,7 @@ void ReaderLifecycleTests::retryFailedSaveAfterWake()
 void ReaderLifecycleTests::hybridTurnPreparationDuringExit_data()
 {
     QTest::addColumn<QString>("exit");
-    for (const auto *exit : { "reading", "closed", "cancelled", "failed" })
+    for (const auto *exit : { "reading", "closed", "cancelled", "sleep", "failed", "layout" })
         QTest::newRow(exit) << QString::fromLatin1(exit);
 }
 
@@ -247,7 +339,7 @@ void ReaderLifecycleTests::hybridTurnPreparationDuringExit()
     QVERIFY(book.isValid());
     QVERIFY(test::writeBook(book.path(), "songs.epub", test::songbook(200)));
     const auto paths = testPaths();
-    bool syncing = exit == "cancelled";
+    bool syncing = exit == "cancelled" || exit == "sleep" || exit == "layout";
     ReaderFixture host(paths, testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     host.configureServices = [&](ReaderHostServices &services) {
@@ -272,14 +364,14 @@ void ReaderLifecycleTests::hybridTurnPreparationDuringExit()
     const auto prep = std::make_shared<Preparation>();
     initializeDiagnostics(paths.directory + "/diagnostics", false);
     pauseDiagnostics(false);
-    setDiagnosticObserver([prep, syncing](const QJsonObject &event) {
+    setDiagnosticObserver([prep, syncing, exit](const QJsonObject &event) {
         const auto work = event.value("work").toString();
         const auto name = event.value("event").toString();
         // Interrupt the opening estimate with the explicit pagination request.
         if (syncing && work == "Page estimates" && name == "engine-work-start"
             && !prep->estimating.exchange(true) && !prep->paginationRequested.tryAcquire(1, 20000))
             prep->gateTimedOut = true;
-        if (work != "Whole-book turn")
+        if (work != (exit == "layout" ? "Full document" : "Whole-book turn"))
             return;
         if (name == "engine-work-start") {
             if (++prep->starts == 1 && !prep->release.tryAcquire(1, 20000))
@@ -290,7 +382,7 @@ void ReaderLifecycleTests::hybridTurnPreparationDuringExit()
                 prep->gatedTurnCompleted = completed;
             if (completed)
                 ++prep->completed;
-            // Leave the opening retry queued until the UI has resumed reading.
+            // Hold the opening retry until the sync choice has been dismissed.
             if (++prep->finished == 1 && syncing && !prep->closeCancelled.tryAcquire(1, 20000))
                 prep->gateTimedOut = true;
         }
@@ -338,7 +430,31 @@ void ReaderLifecycleTests::hybridTurnPreparationDuringExit()
         return;
     }
 
-    if (syncing) {
+    // Let queued retries pass through the GUI and worker without announcing new engine work.
+    const auto checkQueue = [prep] {
+        prep->queueChecked = false;
+        qt::invoke(
+                qApp,
+                [prep] {
+                    qt::invoke(
+                            engineWorkerForIdle(), [prep] { prep->queueChecked = true; },
+                            Qt::QueuedConnection);
+                },
+                Qt::QueuedConnection);
+        return QTest::qWaitFor([prep] { return prep->queueChecked.load(); });
+    };
+    if (exit == "sleep") {
+        host.window()->sleepReader();
+        host.window()->sleepViewReady();
+        syncing = false;
+        prep->closeCancelled.release();
+        // A premature resume would queue neighbours, then a second job for the turn.
+        QVERIFY(checkQueue());
+        QVERIFY(checkQueue());
+        QCOMPARE(prep->starts.load(), 1);
+        QVERIFY(host.book() && !host.book()->readingActive());
+        host.window()->wakeReader();
+    } else if (syncing) {
         QVERIFY(clickAt(canvas, QPoint(12, 12)));
         syncing = false;
         prep->closeCancelled.release();
@@ -350,18 +466,9 @@ void ReaderLifecycleTests::hybridTurnPreparationDuringExit()
         QVERIFY(click(canvas, stay));
     }
     // Resuming reading restarts preparation without another page turn.
+    QTRY_VERIFY(host.book() && host.book()->readingActive());
     QTRY_VERIFY(prep->completed.load() >= 1);
-    // A retry goes through the GUI before returning to the worker. Check
-    // the count after that work, without announcing a new engine request.
-    qt::invoke(
-            qApp,
-            [prep] {
-                qt::invoke(
-                        engineWorkerForIdle(), [prep] { prep->queueChecked = true; },
-                        Qt::QueuedConnection);
-            },
-            Qt::QueuedConnection);
-    QTRY_VERIFY(prep->queueChecked.load());
+    QVERIFY(checkQueue());
     QVERIFY(!prep->gateTimedOut.load());
     QCOMPARE(prep->completed.load(), 1);
     QCOMPARE(closed.count(), 0);
@@ -456,12 +563,14 @@ void ReaderLifecycleTests::sleepWritesPositionBeforeNativeTime_data()
     QTest::addColumn<bool>("held");
     QTest::addColumn<bool>("saved");
     QTest::addColumn<int>("contention");
-    QTest::newRow("immediate") << false << true << 0;
-    QTest::newRow("failed") << false << false << 0;
-    QTest::newRow("held") << true << true << 0;
-    QTest::newRow("held-failed") << true << false << 0;
-    QTest::newRow("busy-before-write") << false << false << 150;
-    QTest::newRow("persistent-busy") << false << false << 2800;
+    QTest::addColumn<bool>("wakeDuringRetry");
+    QTest::newRow("immediate") << false << true << 0 << false;
+    QTest::newRow("failed") << false << false << 0 << false;
+    QTest::newRow("held") << true << true << 0 << false;
+    QTest::newRow("held-failed") << true << false << 0 << false;
+    QTest::newRow("busy-before-write") << false << false << 150 << false;
+    QTest::newRow("persistent-busy") << false << false << 2800 << false;
+    QTest::newRow("wake-during-retry") << false << true << 0 << true;
 }
 
 void ReaderLifecycleTests::sleepWritesPositionBeforeNativeTime()
@@ -469,6 +578,7 @@ void ReaderLifecycleTests::sleepWritesPositionBeforeNativeTime()
     QFETCH(bool, held);
     QFETCH(bool, saved);
     QFETCH(int, contention);
+    QFETCH(bool, wakeDuringRetry);
     ReaderFixture host(testPaths(), testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     const auto identity = QUrl::fromLocalFile(QFileInfo(textBook).absoluteFilePath()).toString();
@@ -493,16 +603,32 @@ void ReaderLifecycleTests::sleepWritesPositionBeforeNativeTime()
     const auto position = host.session()->state().value("position").toString();
     host.progress->holdFinish = held;
     host.progress->failFinish = !saved;
-    if (contention) {
+    if (contention || wakeDuringRetry) {
         host.progress->failWrite = true;
         host.progress->busyBeforeWrite = true;
         host.progress->writeError = "A different message for a typed busy result.";
-        QTimer::singleShot(contention, host.window(),
-                           [progress = host.progress] { progress->failWrite = false; });
+        // The retry loop is the first point where sleep processes queued events.
+        QTimer::singleShot(contention, host.window(), [&host, wakeDuringRetry] {
+            host.progress->failWrite = false;
+            if (wakeDuringRetry)
+                host.window()->wakeReader();
+        });
     }
     QElapsedTimer elapsed;
     elapsed.start();
     host.window()->sleepReader();
+    if (wakeDuringRetry) {
+        QVERIFY(!host.window()->asleep());
+        QCOMPARE(host.progress->writeAttempts, 1);
+        QCOMPARE(host.progress->finishAttempts, 0);
+        // The interrupted sleep must not suppress the next position save.
+        host.window()->sleepReader();
+        QCOMPARE(host.progress->writeAttempts, 2);
+        QCOMPARE(host.progress->writes, 1);
+        QCOMPARE(host.progress->finishAttempts, 1);
+        host.window()->wakeReader();
+        return;
+    }
     QCOMPARE(storage::readBookState(testPaths(), identity).object.value("position").toString(),
              position);
     QCOMPARE(host.progress->finishAttempts, 1);
@@ -824,4 +950,61 @@ void ReaderLifecycleTests::nativeProgressWaitsForSleep()
         QCOMPARE(host.progress->writes, writes + 2);
         QCOMPARE(host.progress->current.location, expected);
     }
+}
+
+// Leaving the book and then the app saves the place, and the book closes when the app returns.
+void ReaderLifecycleTests::exitResumesWithTheApp()
+{
+    const auto paths = testPaths();
+    bool suspended = false;
+    ReaderFixture host(paths, testFonts, testPlaceholder);
+    host.configureServices = [&suspended](ReaderHostServices &services) {
+        services.lifecycle.suspended = [&suspended] { return suspended; };
+    };
+    CloseHost cleanup{ host };
+    const auto active = qScopeGuard([&suspended] { suspended = false; });
+    QSignalSpy opened(&host, &ReaderFixture::opened), closed(&host, &ReaderFixture::closed);
+    host.open(textBook, nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    const auto identity = host.book()->identity();
+    const auto stored = [&] {
+        return storage::readBookState(paths, identity).object.value("position").toString();
+    };
+    const auto position = [&] { return host.session()->state().value("position").toString(); };
+    // The first paint queues a checkpoint. Wait for it before turning so it
+    // cannot capture the position that the exit checkpoint must save.
+    QTRY_VERIFY(!position().isEmpty() && !host.window()->pendingStorageSave()
+                && stored() == position());
+    const auto opening = position();
+    const int first = host.session()->page();
+    for (int page = first + 1; page <= first + 2; ++page) {
+        test::skipPageTurnWindow();
+        host.window()->pageButton(1);
+        QTRY_VERIFY(!host.session()->busy() && host.session()->page() == page);
+        QTRY_VERIFY(!host.window()->pendingStorageSave());
+    }
+    const auto read = position();
+    QVERIFY(!read.isEmpty());
+    QVERIFY(read != opening);
+    QCOMPARE(stored(), opening);
+
+    // The exit waits for a page that is still being prepared.
+    QVERIFY(host.session()->goToFraction(0.5));
+    QVERIFY(host.session()->busy());
+    QVERIFY(!host.window()->close());
+    suspended = true;
+    qApp->applicationStateChanged(Qt::ApplicationInactive);
+    host.window()->checkpoint();
+    QCOMPARE(stored(), read);
+    QTRY_VERIFY(!host.session()->busy());
+    QCOMPARE(closed.count(), 0);
+
+    suspended = false;
+    qApp->applicationStateChanged(Qt::ApplicationActive);
+    QTRY_COMPARE(closed.count(), 1);
 }

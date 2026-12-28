@@ -1,3 +1,6 @@
+#include "ui/dialogs/choice_modal.h"
+#include "ui/dialogs/notice_modal.h"
+#include "ui/controls/page_scrubber.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -204,6 +207,21 @@ void DesktopTests::annotations()
                          .toString(),
                  QString("dotted"));
     QTRY_VERIFY(!fixture.visible("annotationPopover"));
+    const QString note = "Compare <this> & that\nSecond line";
+    if (!pickerExport) {
+        const auto later = fixture.wordPoint(6);
+        QVERIFY(later.x() >= 0);
+        QVERIFY(fixture.selectWord(page, later));
+        QTRY_VERIFY(fixture.visible("annotationAddNote"));
+        QVERIFY(fixture.press("annotationAddNote"));
+        QTRY_VERIFY(fixture.visible("noteEditor"));
+        auto *editor = qobject_cast<QTextEdit *>(fixture.widget("noteText"));
+        QVERIFY(editor);
+        editor->setPlainText(note);
+        QVERIFY(fixture.press("noteSave"));
+        QTRY_VERIFY(!fixture.visible("noteEditor"));
+        QTRY_COMPARE(fixture.stored("highlights.json", "highlights").size(), 2);
+    }
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(fixture.visible("readingMenuControlsTop"));
     QVERIFY(fixture.press("readingMenuAnnotate"));
@@ -323,6 +341,34 @@ void DesktopTests::annotations()
         QVERIFY(!fixture.visible("annotationExportDone"));
     }
     QVERIFY(!QDir(fixture.paths.directory + "/Kobalt/Annotations").exists());
+    const auto exportNotice = [&]() -> const ui::NoticeModal * {
+        for (auto *parent = fixture.widget("annotationExportDone")->parentWidget(); parent;
+             parent = parent->parentWidget())
+            if (auto *notice = dynamic_cast<ui::NoticeModal *>(parent))
+                return notice;
+        return nullptr;
+    };
+    if (!pickerExport) {
+        // A file in place of the destination directory blocks writing after confirmation.
+        QVERIFY(fixture.pressAnnotationExport(exportAction));
+        QTRY_VERIFY(fixture.visible("annotationExportConfirm"));
+        QVERIFY(QDir().mkpath(fixture.paths.directory + "/Kobalt"));
+        QFile blocker(fixture.paths.directory + "/Kobalt/Annotations");
+        QVERIFY(blocker.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(blocker.write("keep"), qint64(4));
+        blocker.close();
+        QVERIFY(fixture.press("annotationExportConfirm"));
+        QTRY_VERIFY(fixture.visible("annotationExportDone"));
+        const auto *notice = exportNotice();
+        QVERIFY(notice);
+        QCOMPARE(notice->descriptionLabel()->text(), strings::get("annotations.export_failed"));
+        QVERIFY(fixture.press("annotationExportDone"));
+        QTRY_VERIFY(!fixture.widget("annotationExportDone"));
+        QVERIFY(blocker.open(QIODevice::ReadOnly));
+        QCOMPARE(blocker.readAll(), QByteArray("keep"));
+        blocker.close();
+        QVERIFY(blocker.remove());
+    }
     QVERIFY(fixture.pressAnnotationExport(exportAction));
     QTRY_VERIFY(fixture.visible("annotationExportConfirm"));
     if (!pickerExport) {
@@ -357,10 +403,7 @@ void DesktopTests::annotations()
         const auto exportedFiles = exportFolder.entryList({ "*.zip" }, QDir::Files);
         QCOMPARE(exportedFiles.size(), 1);
         exportedPath = exportFolder.filePath(exportedFiles.first());
-        const ui::NoticeModal *notice = nullptr;
-        for (auto *parent = fixture.widget("annotationExportDone")->parentWidget();
-             parent && !notice; parent = parent->parentWidget())
-            notice = dynamic_cast<ui::NoticeModal *>(parent);
+        const auto *notice = exportNotice();
         QVERIFY(notice);
         QCOMPARE(notice->descriptionLabel()->text(),
                  strings::get("annotations.export_saved")
@@ -386,6 +429,25 @@ void DesktopTests::annotations()
     } else {
         QVERIFY(exportedMarkup.contains("data:font/ttf;base64,"));
         QVERIFY(exportedMarkup.contains(">#1</a>"));
+    }
+    if (!pickerExport) {
+        const auto rows = fixture.stored("highlights.json", "highlights");
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows.last().toObject().value("note").toString(), note);
+        const auto first =
+                exportedMarkup.indexOf(markdownExport ? "### Annotation 001" : ">#1</a>");
+        const auto second =
+                exportedMarkup.indexOf(markdownExport ? "### Annotation 002" : ">#2</a>");
+        QVERIFY(first >= 0 && second > first);
+        const auto firstText = rows.first().toObject().value("text").toString().toUtf8();
+        const auto secondText = rows.last().toObject().value("text").toString().toUtf8();
+        QVERIFY(!firstText.isEmpty() && !secondText.isEmpty() && firstText != secondText);
+        QVERIFY(exportedMarkup.mid(first, second - first).contains(firstText));
+        const auto passage = exportedMarkup.indexOf(secondText, second);
+        QVERIFY(passage > second);
+        const QByteArray escaped = "Compare &lt;this&gt; &amp; that\nSecond line";
+        QCOMPARE(exportedMarkup.count(escaped), 1);
+        QVERIFY(exportedMarkup.indexOf(escaped) > passage);
     }
     QVERIFY(fixture.press("annotationExportDone"));
     if (!pickerExport) {
@@ -434,6 +496,10 @@ void DesktopTests::annotations()
         QTRY_VERIFY(!fixture.widget("annotationExportReplaceDialog"));
         QVERIFY(appeared.open(QIODevice::ReadOnly));
         QCOMPARE(appeared.readAll(), QByteArray("keep this existing file"));
+        QVERIFY(fixture.press("annotationRemove1"));
+        QTRY_VERIFY(fixture.visible("confirmRemoveAnnotation"));
+        QVERIFY(fixture.press("confirmRemoveAnnotation"));
+        QTRY_COMPARE(fixture.stored("highlights.json", "highlights").size(), 1);
     }
     QVERIFY(fixture.press("marksSort"));
     for (const auto *name : { "bookmarkList", "marksSortPopup", "modalCard", "marksSort_newest" }) {
@@ -450,8 +516,7 @@ void DesktopTests::annotations()
                  QString("newest"));
     QTRY_VERIFY(!fixture.widget("marksSortPopup"));
     if (!dark && !pickerExport) {
-        // A newer choice fails. The lists must return to the last
-        // persisted order, and the unsupported file must stay intact.
+        // The new order stays active without replacing an unsupported file.
         const auto path = fixture.paths.preferences();
         const auto saved = storage::readJson(path);
         const QJsonObject unsupported{ { "schema", 999 } };
@@ -469,8 +534,11 @@ void DesktopTests::annotations()
     QVERIFY(fixture.press("readingMenuBookmarks"));
     QVERIFY(bookmarksTab->isChecked());
     QVERIFY(fixture.press("marksSort"));
-    QVERIFY(qobject_cast<QAbstractButton *>(fixture.widget("marksSort_newest"))->isChecked());
+    const auto selectedSort = !dark && !pickerExport ? "marksSort_oldest" : "marksSort_newest";
+    QVERIFY(qobject_cast<QAbstractButton *>(fixture.widget(selectedSort))->isChecked());
     QVERIFY(fixture.press("marksSort_newest"));
+    QTRY_COMPARE(storage::readJson(fixture.paths.preferences()).value("marks_sort").toString(),
+                 QString("newest"));
     QVERIFY(fixture.press("annotationsTab"));
     QTRY_VERIFY(fixture.visible("annotationRemove0"));
     QVERIFY(fixture.press("annotationRemove0"));
@@ -483,6 +551,16 @@ void DesktopTests::annotations()
     auto *removeDetail = qobject_cast<QLabel *>(fixture.widget("removeAnnotationDetail"));
     QVERIFY(removeDetail);
     QVERIFY(removeDetail->text().contains(savedPassage.left(40)));
+    // The list and the dialog count from the main text, which starts on the fourth page.
+    const auto shown = fixture.state();
+    const auto savedPage =
+            strings::get("search_panel.page_number")
+                    .arg((shown.contains("book_fraction") ? shown.value("rough_page").toInt()
+                                                          : shown.value("page").toInt() + 1)
+                         - 3);
+    QVERIFY2(removeDetail->text().startsWith(savedPage + " "), qPrintable(removeDetail->text()));
+    QVERIFY2(fixture.widget("annotation0")->accessibleName().startsWith(savedPage + ","),
+             qPrintable(fixture.widget("annotation0")->accessibleName()));
     QVERIFY(!removeDetail->text().contains("will be removed"));
     QVERIFY(fixture.press("keepAnnotation"));
     QTRY_VERIFY(!fixture.visible("removeAnnotation"));

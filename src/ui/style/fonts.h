@@ -5,19 +5,14 @@
 #include <memory>
 
 class QWidget;
-class QLineEdit;
 
 namespace kobalt {
 class AssetBundle;
 }
 
 namespace kobalt::ui {
-bool registerEditorFont(const QFont &font, const QString &word = {});
-// Load native-editor script fallbacks only when their characters are displayed.
-void prepareNativeEditor(QLineEdit *editor);
 // Consume verified bytes on the GUI thread before constructing reading controls.
-// Loaded faces own their bytes. Script fallback readers stay deferred until
-// a native editor needs their characters.
+// Loaded faces own their bytes.
 // `changed` reports replaced interface faces, which widgets drawn before
 // this call must apply again.
 bool initializeInterfaceFonts(const AssetBundle &assets, bool *changed = nullptr);
@@ -27,6 +22,9 @@ bool initializeInterfaceFonts(const AssetBundle &assets, bool *changed = nullptr
 bool initializeOpeningFonts(const AssetBundle &assets);
 struct OpeningFontData;
 using OpeningFonts = std::shared_ptr<const OpeningFontData>;
+// Read just the splash faces against the manifest before full verification.
+// Does not register fonts with Qt or change any files.
+OpeningFonts readSplashFonts(const AssetBundle &assets);
 // Read and check the interface faces on the storage worker after bundle verification.
 // A superseded storage operation stops before reading the next face.
 OpeningFonts readOpeningFonts(const AssetBundle &assets, const std::function<bool()> &current = {});

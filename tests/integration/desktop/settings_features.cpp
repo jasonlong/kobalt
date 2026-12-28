@@ -1,5 +1,9 @@
+#include "ui/controls/text.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/options/described_option.h"
 #include "suite.h"
-#include "app/reader/settings/zen_page.h"
+#include "app/reader/settings/pages/zen_page.h"
 
 #include "fixture.h"
 #include "platform/api/reader_refresh.h"
@@ -11,6 +15,10 @@ void DesktopTests::settingsDebugMode()
 {
     Fixture fixture;
     QVERIFY(fixture.prepared);
+    auto options = storage::readJson(fixture.paths.preferences());
+    options[renderingMode::preferenceKey] = "fast";
+    options["debug_mode"] = false;
+    QVERIFY(storage::writeJson(fixture.paths.preferences(), options));
     QVERIFY(writeBook(fixture.directory.path(), "links.epub", test::linkBook()));
     const auto path = fixture.directory.path() + "/links.epub";
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
@@ -71,10 +79,34 @@ void DesktopTests::settingsDebugMode()
     QVERIFY2(fields.contains("headerFooterField_time"), qPrintable(fields.join(", ")));
     QVERIFY2(!debugFields(fields), qPrintable(fields.join(", ")));
 
+    // A saved Faster opens as Hybrid. Visiting Settings must not overwrite it.
+    QVERIFY(openSettings());
+    QVERIFY(fixture.press("settingsSystem"));
+    QVERIFY(revealSettingsOption(fixture, "settingsRendering"));
+    auto *row = dynamic_cast<ui::CaptionButton *>(fixture.widget("settingsRendering"));
+    QVERIFY(row);
+    QCOMPARE(row->caption(), strings::get("settings.rendering_hybrid").toUpper());
+    QVERIFY(closeSettings());
+    QTRY_VERIFY(!fixture.window.readerWindow()->pendingStorageSave());
+    QCOMPARE(storage::readJson(fixture.paths.preferences()).value(renderingMode::preferenceKey),
+             QJsonValue("fast"));
+    QVERIFY(openSettings());
+    QVERIFY(setDebugMode(true));
+    QVERIFY(revealSettingsOption(fixture, "settingsRendering"));
+    row = dynamic_cast<ui::CaptionButton *>(fixture.widget("settingsRendering"));
+    QVERIFY(row);
+    QCOMPARE(row->caption(), strings::get("settings.rendering_fast").toUpper());
+    QVERIFY(setDebugMode(false));
+    QCOMPARE(row->caption(), strings::get("settings.rendering_hybrid").toUpper());
+    QVERIFY(closeSettings());
+    QTRY_COMPARE(storage::readJson(fixture.paths.preferences()).value(renderingMode::preferenceKey),
+                 QJsonValue("hybrid"));
+
     // Debug mode is off: no Debug tab, and Faster is not an engine choice.
     QVERIFY(openSettings());
     QVERIFY(fixture.widget("settingsDebug")->isHidden());
     QVERIFY(fixture.press("settingsSystem"));
+    QVERIFY(!fixture.widget("settingsBatteryInformation"));
     QVERIFY(revealSettingsOption(fixture, "settingsRendering"));
     QVERIFY(fixture.press("settingsRendering"));
     QTRY_VERIFY(fixture.visible("settingsRendering_hybrid"));
@@ -115,6 +147,45 @@ void DesktopTests::settingsDebugMode()
     QTRY_VERIFY(!static_cast<ui::CaptionButton *>(fixture.widget("settingsDebugStorage"))
                          ->caption()
                          .isEmpty());
+
+    // The desktop host simulates firmware 4 turning Wi-Fi on before Bluetooth.
+    const auto chooseHost = [&](SimulatedRadios host) {
+        const auto row = QByteArray("settingsDebugRadioHost") + QByteArray::number(int(host));
+        return revealSettingsOption(fixture, "settingsDebugRadioHost")
+                && fixture.press("settingsDebugRadioHost")
+                && QTest::qWaitFor([&] { return fixture.widget(row.constData()); })
+                && fixture.reveal(fixture.widget(row.constData())) && fixture.press(row.constData())
+                && QTest::qWaitFor([&] { return !fixture.visible("settingsDebugRadioHosts"); });
+    };
+    QVERIFY(!fixture.visible("settingsConnections"));
+    QVERIFY(chooseHost(SimulatedRadios::Kobo4));
+    QTRY_VERIFY(fixture.visible("settingsConnections"));
+    QVERIFY(fixture.press("settingsConnections"));
+    QTRY_VERIFY(fixture.visible("connectionsBluetooth"));
+    auto *wifi = dynamic_cast<ui::DescribedOption *>(fixture.widget("connectionsWifi"));
+    auto *bluetooth = dynamic_cast<ui::DescribedOption *>(fixture.widget("connectionsBluetooth"));
+    QVERIFY(wifi && wifi->isChecked() && bluetooth && !bluetooth->isChecked());
+    QVERIFY(fixture.click(wifi));
+    QVERIFY(wifi->busy() && !wifi->isChecked());
+    QVERIFY(fixture.click(wifi));
+    QTRY_VERIFY(!wifi->busy() && !wifi->isChecked());
+    QCOMPARE(bluetooth->descriptionText(), strings::get("connections.bluetooth_turns_on_wifi"));
+    QVERIFY(fixture.click(bluetooth));
+    QVERIFY(wifi->busy() && bluetooth->busy());
+    QTRY_VERIFY(!wifi->busy() && wifi->isChecked());
+    QTRY_VERIFY(!bluetooth->busy() && bluetooth->isChecked());
+    QCOMPARE(wifi->descriptionText(), strings::get("connections.wifi_connected"));
+    QCOMPARE(bluetooth->descriptionText(), strings::get("connections.bluetooth_not_connected"));
+    QVERIFY(fixture.press("connectionsClose"));
+    QTRY_VERIFY(!fixture.widget("connectionsSheet"));
+    QVERIFY(chooseHost(SimulatedRadios::Kobo4WithoutBluetooth));
+    QVERIFY(fixture.press("settingsConnections"));
+    QTRY_VERIFY(fixture.visible("connectionsWifi"));
+    QVERIFY(!fixture.visible("connectionsBluetooth"));
+    QVERIFY(fixture.press("connectionsClose"));
+    QTRY_VERIFY(!fixture.widget("connectionsSheet"));
+    QVERIFY(chooseHost(SimulatedRadios::None));
+    QTRY_VERIFY(!fixture.visible("settingsConnections"));
     QVERIFY(closeSettings());
     QTRY_VERIFY(storage::readJson(fixture.paths.preferences()).value("debug_mode").toBool(false));
     QCOMPARE(storage::readJson(fixture.paths.preferences())
@@ -128,7 +199,15 @@ void DesktopTests::settingsDebugMode()
                      && fields.contains("headerFooterField_page_turn_time"),
              qPrintable(fields.join(", ")));
 
-    // Evicting the book cache asks first, then closes the book.
+    // Cancelling and evicting one book must both spare the other preview.
+    const auto preview = fixture.paths.previews() + "/" + QString(64, 'a') + ".preview";
+    const auto unrelated = fixture.paths.previews() + "/keep.preview";
+    QVERIFY(QDir().mkpath(fixture.paths.previews()));
+    for (const auto &file : { preview, unrelated }) {
+        QFile tile(file);
+        QVERIFY(tile.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(tile.write("tile"), qint64(4));
+    }
     QVERIFY(openSettings());
     QVERIFY(fixture.press("settingsDebug"));
     QTRY_VERIFY(fixture.visible("settingsDebugEvictCache"));
@@ -140,6 +219,7 @@ void DesktopTests::settingsDebugMode()
     QVERIFY(fixture.press("cacheEvictionCancel"));
     QTRY_VERIFY(!fixture.widget("cacheEviction"));
     QVERIFY(fixture.window.readerWindow());
+    QVERIFY(QFileInfo::exists(preview));
     QVERIFY(fixture.press("settingsDebugEvictCache"));
     QTRY_VERIFY(fixture.visible("cacheEviction"));
     auto *thisBook = qobject_cast<QLabel *>(fixture.widget("cacheEvictionPrompt"));
@@ -152,6 +232,31 @@ void DesktopTests::settingsDebugMode()
     QTRY_VERIFY(fixture.visible("cacheEviction"));
     QVERIFY(fixture.press("cacheEvictionConfirm"));
     QTRY_VERIFY_WITH_TIMEOUT(!fixture.window.readerWindow(), 30000);
+    QTRY_VERIFY(fixture.window.idle());
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.readingReady());
+    QVERIFY(QFileInfo::exists(preview));
+    openPrologueBody(fixture);
+    const auto position = fixture.state().value("position");
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(page && fixture.click(page, page->bookmarkCorner().center()));
+    QTRY_VERIFY(fixture.state().value("bookmarked").toBool());
+    QVERIFY(openSettings());
+    QVERIFY(fixture.press("settingsDebug"));
+    QTRY_VERIFY(fixture.visible("settingsDebugClearCaches"));
+    QVERIFY(fixture.press("settingsDebugClearCaches"));
+    QTRY_VERIFY(fixture.visible("cacheEvictionConfirm"));
+    QVERIFY(fixture.press("cacheEvictionConfirm"));
+    QTRY_VERIFY(fixture.window.idle());
+    QTRY_VERIFY(!QFileInfo::exists(preview));
+    QVERIFY(QFileInfo::exists(unrelated));
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 3);
+    QTRY_VERIFY(fixture.readingReady());
+    QCOMPARE(fixture.state().value("position"), position);
+    QTRY_VERIFY(fixture.state().value("bookmarked").toBool());
+    QVERIFY(storage::readJson(fixture.paths.preferences()).value("debug_mode").toBool());
 }
 
 void DesktopTests::settingsFeatures()
@@ -165,16 +270,18 @@ void DesktopTests::settingsFeatures()
     saved["dense_stats_chart"] = true;
     saved["navigation_bar_buttons"] = "pages";
     QVERIFY(storage::writeJson(fixture.paths.preferences(), saved));
-    const char *keys[] = { "disable_navigate",           "disable_stats",
-                           "disable_menu_book_progress", "disable_kosync",
-                           "disable_annotations",        "disable_bookmarks",
-                           "disable_highlight_links",    "disable_words" };
+    const char *keys[] = { "disable_recent_books", "disable_navigate",
+                           "disable_stats",        "disable_menu_book_progress",
+                           "disable_kosync",       "disable_annotations",
+                           "disable_bookmarks",    "disable_highlight_links",
+                           "disable_words" };
     for (int pass = 0; pass < 2; ++pass) {
         QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
         fixture.window.openBook(path);
         QTRY_COMPARE(opened.count(), 1);
         QTRY_VERIFY(!fixture.state().value("busy").toBool());
         QVERIFY(fixture.press("readingPage"));
+        QCOMPARE(fixture.visible("readingMenuRecentBooks"), pass == 0);
         if (pass) {
             QVERIFY(!fixture.visible("navigationSeek"));
             QVERIFY(!fixture.visible("navigationStats"));
@@ -188,19 +295,25 @@ void DesktopTests::settingsFeatures()
         QVERIFY(revealSettingsOption(fixture, "settingsDisabledFeatures"));
         auto *featuresButton =
                 static_cast<ui::CaptionButton *>(fixture.widget("settingsDisabledFeatures"));
-        const auto allHidden =
-                QStringList{
-                    strings::get("features.navigate"),  strings::get("features.stats"),
-                    strings::get("features.activity"),  strings::get("features.menu_book_progress"),
-                    strings::get("features.kosync"),    strings::get("features.annotations"),
-                    strings::get("features.bookmarks"), strings::get("features.highlight_links"),
-                    strings::get("features.words")
-                }
-                        .join(", ");
+        const auto allHidden = QStringList{ strings::get("features.recent_books"),
+                                            strings::get("features.navigate"),
+                                            strings::get("features.stats"),
+                                            strings::get("features.activity"),
+                                            strings::get("features.menu_book_progress"),
+                                            strings::get("features.kosync"),
+                                            strings::get("features.annotations"),
+                                            strings::get("features.bookmarks"),
+                                            strings::get("features.highlight_links"),
+                                            strings::get("features.words") }
+                                       .join(", ");
         QCOMPARE(featuresButton->caption(),
                  pass ? allHidden : strings::get("settings.hidden_features_none"));
         QVERIFY(fixture.press("settingsDisabledFeatures"));
         QTRY_VERIFY(fixture.visible("settingsDisabledFeaturesPopup"));
+        auto *recent = fixture.widget("settingsDisableFeature_disable_recent_books");
+        auto *navigate = fixture.widget("settingsDisableFeature_disable_navigate");
+        QVERIFY(recent && navigate && recent->isVisible());
+        QVERIFY(recent->y() < navigate->y());
         if (!pass) {
             auto *activity = qobject_cast<QCheckBox *>(
                     fixture.widget("settingsDisableFeature_disable_activity"));
@@ -245,7 +358,8 @@ void DesktopTests::settingsFeatures()
             QVERIFY(QDir().mkpath(output));
             QVERIFY(fixture.window.readerWindow()->grab().save(output + "/controls.png"));
         }
-        QCOMPARE(fixture.widget("settingsControlsNavigationBarHeading")->isHidden(), pass == 0);
+        QVERIFY(!fixture.widget("settingsControlsNavigationBarHeading"));
+        QVERIFY(!fixture.widget("settingsNavigationBarButtons"));
         QVERIFY(!fixture.widget("settingsControlsMenuHeading")->isHidden());
         QVERIFY(fixture.press("settingsClose"));
         QTRY_VERIFY(!fixture.visible("settingsPanel"));
@@ -256,6 +370,7 @@ void DesktopTests::settingsFeatures()
         QVERIFY(!storage::readJson(fixture.paths.preferences()).value("disable_activity").toBool());
         QVERIFY(!fixture.visible("readingMenuControlsTop"));
         QVERIFY(fixture.press("readingPage"));
+        QCOMPARE(fixture.visible("readingMenuRecentBooks"), pass == 1);
         QCOMPARE(fixture.visible("navigationSeek"), pass == 1);
         QCOMPARE(fixture.visible("navigationStats"), pass == 1);
         QCOMPARE(fixture.visible("readingMenuAnnotate"), pass == 1);
@@ -335,14 +450,32 @@ void DesktopTests::settingsZenMode()
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QTRY_VERIFY(storage::readJson(fixture.paths.preferences()).value("zen_mode").toBool());
     QVERIFY(!fixture.visible("readingMenuControlsTop"));
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    const auto ribbon = page->ribbonRect();
+    auto tips = ribbon;
+    tips.setTop(page->topHeight());
+    QImage plain, marked, sleeping;
+    if (marks && !annotationsOnly) {
+        QVERIFY(!tips.isEmpty());
+        plain = page->grab(tips).toImage();
+        QVERIFY(fixture.click(page, page->bookmarkCorner().center()));
+        QTRY_VERIFY(page->bookmarked);
+        marked = page->grab(tips).toImage();
+        QVERIFY(marked != plain);
+        sleeping = page->snapshot(true).copy(ribbon);
+    }
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(fixture.visible("bottomNavigation"));
     QTRY_VERIFY(platform::screenCleanupPending(reader));
 
-    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
     // The header and footer hide. The groups lie over the rest of the page,
     // clipped to their rounded shape.
     QVERIFY(page->stripsHidden());
+    if (!plain.isNull()) {
+        // The ribbon extends into the body. Only sleep keeps the bookmark visible.
+        QCOMPARE(page->grab(tips).toImage(), plain);
+        QCOMPARE(page->snapshot(true).copy(ribbon), sleeping);
+    }
     QVERIFY(!fixture.widget("bottomNavigation")->mask().isEmpty());
     for (const char *name :
          { "navigationChapters", "navigationSearch", "readingMenuReturn", "readingMenuSettings" })
@@ -364,10 +497,13 @@ void DesktopTests::settingsZenMode()
     auto *exit = fixture.widget("readingMenuReturn");
     const auto *settings = fixture.widget("readingMenuSettings");
     const auto *stats = fixture.widget("zenStats");
-    // Three equal cells: the back arrow, reading stats and Settings.
+    const auto *recent = fixture.widget("readingMenuRecentBooks");
+    QVERIFY(recent && recent->isVisible());
+    QCOMPARE(recent->width(), settings->width());
     QCOMPARE(exit->width(), settings->width());
     QCOMPARE(stats->width(), settings->width());
-    QCOMPARE(exit->x() + exit->width(), stats->x());
+    QCOMPARE(exit->geometry().right() + 1, recent->x());
+    QCOMPARE(recent->geometry().right() + 1, stats->x());
     QCOMPARE(stats->x() + stats->width(), settings->x());
     QVERIFY(qAbs((exit->x() + settings->geometry().right() + 1) / 2 - width / 2) <= 1);
     QVERIFY(!fixture.visible("readingMenuReturnTitle"));
@@ -474,6 +610,8 @@ void DesktopTests::settingsZenMode()
     QTRY_VERIFY(!fixture.visible("bottomNavigation"));
     QVERIFY(!page->stripsHidden());
     QCOMPARE(fixture.state().value("position"), position);
+    if (!marked.isNull())
+        QCOMPARE(page->grab(tips).toImage(), marked);
     // Every way out of the Zen menu clears the panel, also a chapter jump.
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(fixture.visible("navigationChapters"));
@@ -748,4 +886,55 @@ void DesktopTests::settingsFeatureLists()
     const auto *list = static_cast<BookmarkList *>(fixture.widget("bookmarkList"));
     QCOMPARE(list->annotationsShown(), !bookmarks);
     QVERIFY(fixture.press("bookmarkListClose"));
+}
+
+void DesktopTests::settingsDebugLog()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(fixture.readingReady());
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QVERIFY(fixture.press("settingsSystem"));
+
+    QTemporaryDir logs;
+    QVERIFY(logs.isValid());
+    // Keep a background event from recreating the active log after the clear.
+    const bool writes = setDiagnosticFileWrites(false);
+    initializeDiagnostics(logs.path());
+    pauseDiagnostics(false);
+    const auto drainLog = qScopeGuard([writes] {
+        pauseDiagnostics(true);
+        setDiagnosticFileWrites(writes);
+    });
+    const auto path = diagnosticLogPath();
+    QCOMPARE(path, logs.filePath("events.jsonl"));
+    const QStringList generations{ path, path + ".previous", path + ".previous.2" };
+    for (const auto &name : generations) {
+        QFile file(name);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.resize(333333));
+    }
+    QFile unrelated(path + ".notes");
+    QVERIFY(unrelated.open(QIODevice::WriteOnly));
+    QCOMPARE(unrelated.write("keep"), 4);
+    unrelated.close();
+
+    QVERIFY(revealSettingsOption(fixture, "settingsDebugMode"));
+    QVERIFY(fixture.press("settingsDebugMode"));
+    QTRY_VERIFY(!fixture.widget("settingsDebug")->isHidden());
+    QVERIFY(fixture.press("settingsDebug"));
+    QVERIFY(revealSettingsOption(fixture, "settingsDebugClearLog"));
+    auto *log = static_cast<ui::CaptionButton *>(fixture.widget("settingsDebugClearLog"));
+    QVERIFY(log);
+    QTRY_COMPARE(log->caption(), QString("1.0 MB"));
+    QVERIFY(fixture.press("settingsDebugClearLog"));
+    QTRY_COMPARE(log->caption(), QString("0.0 MB"));
+    for (const auto &name : generations)
+        QVERIFY(!QFile::exists(name));
+    QVERIFY(unrelated.open(QIODevice::ReadOnly));
+    QCOMPARE(unrelated.readAll(), QByteArray("keep"));
 }

@@ -1,5 +1,6 @@
 #pragma once
-#include "platform/api/reader_update.h"
+#include "reader_update.h"
+#include "battery_usage.h"
 #include "page_animation_support.h"
 #include "reader_panel_events.h"
 #include "reader_brand.h"
@@ -50,6 +51,10 @@ enum class SimulatedRadios { None, Kobo4, Kobo4WithoutBluetooth, Kobo6 };
 struct ReaderNotice
 {
     QString title, message, name;
+    // With `accepted`, the notice has a second button with this label. It
+    // closes the notice and then calls `accepted`.
+    QString action = {};
+    std::function<void()> accepted = {};
 };
 
 enum class ProgressSimulation { NewPosition, Duplicate, OlderPosition, Finished, SaveFailure };
@@ -74,6 +79,9 @@ struct ReaderDevelopment
     }
 #endif
     bool continuousStateReports = false, detailedStateReports = false;
+    std::function<BatteryReport()> batteryReport;
+    // Reply on the GUI thread. Sleep and USB can discard the request.
+    BatteryHistoryReader batteryHistory;
     QString progressDescription;
     std::function<bool(const QString &identity)> progressAvailable;
     std::function<bool(ProgressSimulation, const ReadingProgress &)> simulateProgress;
@@ -88,7 +96,7 @@ struct ReaderDevelopment
 struct ReaderDisplay
 {
     std::shared_ptr<reader::PreparedControls> preparedControls;
-    // Standalone hosts return to their Library; Kobo uses the default exit label.
+    // Application hosts return to their Library; Kobo uses the default exit label.
     QString backButtonLabel;
     // Desktop-only presentation preferences; fixtures retain device chrome.
     bool desktopUi = false;
@@ -100,6 +108,8 @@ struct ReaderDisplay
     // Missing capability means monochrome; independent of theme and animation preferences.
     std::function<bool()> colorDisplay;
     bool colorSchemes = false;
+    // Optional host capability. Covers the native interface as well as the reader.
+    std::function<void(bool)> setSystemGrayscale;
     // Optional desktop query. Device previews retain simulated status chrome.
     std::function<bool()> devicePreview;
     bool systemRotation = false;
@@ -109,6 +119,8 @@ struct ReaderDisplay
     std::function<QFont()> uiFont;
     std::function<PageAnimationSupport()> animationSupport;
     std::function<bool()> screenRefreshSupported, strongPageTurnRefreshSupported;
+    // Minutes to keep the reading page awake. Zero restores the system timeout.
+    std::function<void(int)> setReadingTimeout;
 
     bool canScheduleScreenRefresh() const
     {
@@ -150,6 +162,9 @@ struct ReaderHardware
     // A secondary pointer click can open annotation mode on desktop hosts.
     bool rightClickAnnotations = false;
     std::function<BatteryStatus()> battery;
+    // Read-only hosts without radio notifications can sample the status strip
+    // on the same occasions as the battery, without a separate polling timer.
+    std::function<MenuRadioStatus()> menuRadios;
     // Optional native notifications. The subscription ends with context.
     std::function<void(QObject *context, std::function<void()> changed)> observeBattery;
     // Optional on unsupported hosts. The host owns the subscription under
@@ -186,26 +201,20 @@ struct ReaderHardware
     std::function<int(QKeyEvent *)> pageButtonDirection;
     std::function<bool()> lightAvailable;
     std::function<std::unique_ptr<LightControls>(QWidget *)> light;
-    // Optional: turns Wi-Fi off for the Wi-Fi power saver, while an opened
-    // book waits to be presented or while the device goes to sleep. Both come
-    // before the reader takes input. The host leaves Wi-Fi alone unless it is
-    // on, Bluetooth is known to be off and the host's own sync is idle, then
+    // At sleep only. The host leaves Wi-Fi alone unless it is still asleep,
+    // Wi-Fi is on, Bluetooth is known to be off and the host's own sync is idle, then
     // calls done with whether it turned Wi-Fi off. Deleting the context drops
-    // the request. Turning Wi-Fi off can wait for child processes on the main
-    // thread; the host declares that wait with `reason`, a string literal.
-    std::function<void(QObject *context, const char *reason, std::function<void(bool)> done)>
-            turnOffWifi;
-    // Optional: lets the reader keep the host's own background Wi-Fi requests,
-    // such as the connection Nickel starts after every wake, from turning
-    // Wi-Fi on. The host calls `holding` on the GUI thread before such a
-    // request and skips the request when it answers true. Connections that
-    // the reader asks for itself are not affected. Deleting the owner ends
-    // the hold.
+    // the request.
+    std::function<void(QObject *context, std::function<void(bool)> done)> turnOffWifi;
+    // Optional: the host can skip its automatic reconnect after wake when
+    // the current or returning reader agrees. Call `holding` on the GUI thread. Other
+    // connection requests pass through. Deleting the owner ends the hold.
     std::function<void(QObject *owner, std::function<bool()> holding)> holdWifiOff;
 };
 
 struct ReaderLifecycle
 {
+    std::function<void(bool visible, bool pageVisible)> readerVisible;
     std::function<void(const QString &, bool)> sleepPrivacyChanged;
     // The host asks flushBeforeStandby before suspending an active reader,
     // or previews a device that does.
@@ -240,8 +249,13 @@ struct ReaderLifecycle
     // replace it so captures keep their dates.
     std::function<qint64()> activityMilliseconds;
     std::function<bool()> suspended;
-    // Publish a saved close to the firmware Library. The host queues the write.
-    std::function<void(int page, int pages, bool finished, const QString &position)> bookClosed;
+    // Forget a pending destination such as Home when the reader stays open.
+    std::function<void()> exitCancelled;
+    // Publish after a background checkpoint or a final close. Acknowledge the
+    // committed native row on the profile writer, even if the window is gone.
+    using Acknowledge = std::function<void(const ReadingProgress &)>;
+    std::function<void(int page, int pages, bool finished, const QString &position, Acknowledge)>
+            publishProgress;
     // Optional notice the reader shows once its first page has painted, for
     // example after profile preparation reset unusable saved data.
     ReaderNotice startupNotice;
@@ -259,14 +273,12 @@ struct ReaderIntegrations
     // together; a successful write affects future book openings.
     std::function<bool()> automaticBookOpening;
     std::function<void(bool, std::function<void(bool)>)> setAutomaticBookOpening;
-    // Optional Kobo Standalone Mode. standaloneModeActive tells whether this
-    // start runs in it; standaloneMode reports the saved choice. Both
-    // callbacks are supplied together. setStandaloneMode saves off the main
-    // thread and reports on it whether the choice was saved; a saved choice
-    // restarts the device, because the mode applies from the next start.
-    bool standaloneModeActive = false;
-    std::function<bool()> standaloneMode;
-    std::function<void(bool, std::function<void(bool)>)> setStandaloneMode;
+    // Optional Library entry and reader Back destination. Read the current
+    // applied choice without I/O, independently of how the book was opened.
+    // Both callbacks are supplied together. The setter saves in the background
+    // and reports the result on the main thread.
+    std::function<bool()> showKobaltLibrary;
+    std::function<void(bool, std::function<void(bool)>)> setShowKobaltLibrary;
     std::function<std::unique_ptr<DictionaryService>()> dictionary;
     KeyboardFactory keyboard;
     // Optional on hosts whose operating system already supplies connectivity.
@@ -274,8 +286,9 @@ struct ReaderIntegrations
     SyncNetworkFactory syncNetwork;
     // Try the regular download route (including USB), then offer Wi-Fi after a connection failure.
     SyncNetworkFactory dictionaryWifiFallback;
-    // Optional durable handoff after a successful local checkpoint on app pause.
-    std::function<void(const QJsonObject &)> deferKosync;
+    // After a successful pause checkpoint, return true if the host accepted the job.
+    // A rejection lets a later checkpoint in the same pause try again.
+    std::function<bool(const QJsonObject &)> deferKosync;
     // Optional HTTP access for KOSync requests; tests replace it. Hosts leave
     // it empty, and the KOSync client then uses its own.
     std::function<std::unique_ptr<QNetworkAccessManager>()> kosyncHttp;
@@ -284,7 +297,9 @@ struct ReaderIntegrations
     bool kosyncSleepWake = false, kosyncWifiControl = false;
     std::function<bool()> browserAvailable;
     std::function<bool(const QUrl &, QWidget *, BrowserMode)> openBrowser;
+    QStringList providerIds;
     CheckForUpdate checkForUpdate;
+    bool otaTrial = false;
     std::function<bool()> updateWifiConnected;
 };
 
@@ -302,7 +317,7 @@ struct ReaderHostServices
     bool complete() const
     {
         return bool(integrations.automaticBookOpening) == bool(integrations.setAutomaticBookOpening)
-                && bool(integrations.standaloneMode) == bool(integrations.setStandaloneMode)
+                && bool(integrations.showKobaltLibrary) == bool(integrations.setShowKobaltLibrary)
                 && lifecycle.clock && hardware.battery && hardware.pageButtons
                 && hardware.reverseLandscapeButtons && hardware.pageButtonDirection
                 && display.fontFamilies && display.uiFont && lifecycle.suspended

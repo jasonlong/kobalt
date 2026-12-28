@@ -1,5 +1,5 @@
 #include "support/qt_compat.h"
-#include "hosts/kobo/nickel-qt5/native_types.h"
+#include "native_types.h"
 #include "hosts/kobo/common/native_lifecycle.h"
 #include "hosts/kobo/common/native_database_wait.h"
 #include "hosts/kobo/common/publication_source.h"
@@ -76,11 +76,11 @@ struct Api
             "_ZN10Repository12refreshCacheI6VolumeEEP5CacheIT_ERK7QString");
     // The size check validates Volume, but exports do not validate the
     // inspected PluginState offset on a different firmware build.
-    bool archiveAvailable = native::publicationSource().available();
+    bool initializedOnGuiThread = native::onPublicationThread();
 
     bool ready() const
     {
-        return archiveAvailable
+        return initializedOnGuiThread
                 && QMetaType::sizeOf(QMetaType::type("Volume")) == int(sizeof(Volume)) && get
                 && percent && bookmark && values && device && dbName && tolino && connection
                 && engine && sessions.ready() && fire && time && setTime && begin && commit

@@ -11,7 +11,6 @@
 #include "support/main_thread.h"
 #include "support/qt_compat.h"
 #include <QDateTime>
-#include <chrono>
 #include <cmath>
 
 namespace kobalt {
@@ -127,8 +126,7 @@ ReadingBook::ReadingBook(std::unique_ptr<ReaderSession> session, QString statePa
                    { { "previous", preservedState.value("position").toString() },
                      { "position", session_->state().value("position").toString() } },
                    DiagnosticSeverity::Warning);
-        QJsonObject snapshot;
-        checkpoint(&snapshot, true);
+        queueCheckpoint();
     }
 }
 
@@ -392,30 +390,29 @@ QString ReadingBook::readingOpeningId() const
 void ReadingBook::loadTodayReading()
 {
     const auto day = readingDay();
-    if (todayReading.valid()) {
-        if (todayReading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-            if (todayReadingDate != day)
-                todayReadingFinished = -1;
-            return;
-        }
-        todayReadingFinished = todayReading.get();
-    }
     if (todayReadingDate == day)
         return;
+
+    // dayTotal uses the profile worker. Queue the read there directly so a
+    // book can open even when there is no room for another thread stack.
+    // Each request owns its result. A late read cannot overwrite a new day.
+    static storage::RecordWriter totals(storage::RecordWriter::Delivery::All);
     todayReadingDate = day;
-    todayReadingFinished = -1;
-    const auto directory = paths_.directory;
-    const auto opening = readingOpeningId();
-    todayReading = std::async(std::launch::async, [directory, day, opening] {
-        return ReadingHistory::dayTotal(directory, day, opening);
-    });
+    todayReading = std::make_shared<std::atomic<qint64>>(0);
+    if (!totals.tryPost([result = todayReading, directory = paths_.directory, day,
+                         opening = readingOpeningId()] {
+            const auto value = ReadingHistory::dayTotal(directory, day, opening);
+            if (value >= 0)
+                result->store(value);
+            return value >= 0;
+        })) {
+        todayReading.reset();
+    }
 }
 
 void ReadingBook::reloadTodayReading()
 {
-    // Let any in-flight read finish. Its date no longer matches, so its result is discarded.
     todayReadingDate.clear();
-    todayReadingFinished = -1;
     loadTodayReading();
 }
 
@@ -425,7 +422,7 @@ qint64 ReadingBook::readingDayMilliseconds()
     if (history && activeReading.isValid())
         history->update(readingMilliseconds(), session_->state().value("position").toString(),
                         historyFraction());
-    return qMax<qint64>(0, todayReadingFinished)
+    return (todayReading ? todayReading->load() : 0)
             + (history ? history->dayMilliseconds(readingDay()) : 0);
 }
 
@@ -526,6 +523,12 @@ void ReadingBook::pollProgress()
         baseline = reconciliation.baseline();
 }
 
+void ReadingBook::acceptHostProgress(const ReadingProgress &row)
+{
+    reconciliation.reset(row);
+    acknowledge(row, true);
+}
+
 void ReadingBook::acknowledge(const ReadingProgress &shown, bool moved, bool importFailed)
 {
     unresolvedNativeImport = importFailed;
@@ -533,6 +536,13 @@ void ReadingBook::acknowledge(const ReadingProgress &shown, bool moved, bool imp
     baseline = reconciliation.baseline();
     acceptedFinishedAnchor =
             moved && shown.status == 2 ? session_->state().value("position").toString() : QString();
+}
+
+void ReadingBook::requestBookmark()
+{
+    if (bridge && usesNativeCloudSync() && !deviceTransition() && !reconciliation.pending())
+        bridge->requestBookmark(
+                [this](const ReadingProgress &reply) { reconciliation.offerBookmark(reply); });
 }
 
 void ReadingBook::markNativeReading()

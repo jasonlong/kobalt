@@ -1,9 +1,9 @@
 #include "readwise_book_picker.h"
 #include "support/strings.h"
 #include "ui/dialogs/choice_sheet.h"
-#include "ui/controls/options.h"
-#include "ui/controls/buttons.h"
-#include "ui/controls/query_edit.h"
+#include "ui/controls/options/radio_list.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/text_field.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
 #include "platform/api/keyboard_state.h"
@@ -138,7 +138,7 @@ void ReadwiseBookPicker::search()
     dialog->setObjectName("readwiseSearchDialog");
     dialog->setGeometry(host_->rect());
     dialog->setDimmed(true);
-    auto *input = new ui::QueryEdit(dialog->card());
+    auto *input = new ui::TextField(dialog->card());
     input->setObjectName("readwiseSearchInput");
     input->setText(query_);
     input->setMaxLength(256);

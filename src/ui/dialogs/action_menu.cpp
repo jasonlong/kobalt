@@ -1,5 +1,9 @@
+#include "ui/style/private_text.h"
+#include "ui/controls/text.h"
 #include "action_menu.h"
-#include "ui/controls/buttons.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/buttons/cell_button.h"
 #include "ui/style/fonts.h"
 #include "ui/style/metrics.h"
 #include "ui/style/look.h"
@@ -64,7 +68,11 @@ protected:
         }
         const auto title = elideInterfaceText(text(), painter.font(), available);
         if (item.description.isEmpty()) {
-            drawOpticalText(painter, QRect(textLeft, 0, available, height()), title);
+            const QRect label(textLeft, 0, available, height());
+            if (needsPrivateText(title, painter.font()))
+                drawSegmentPrivateText(painter, label, title, Qt::AlignLeft);
+            else
+                drawOpticalText(painter, label, title);
         } else {
             const auto detailFont = interfaceFont(metrics::chrome::descriptionText);
             const auto detail = elideInterfaceText(item.description, detailFont, available);

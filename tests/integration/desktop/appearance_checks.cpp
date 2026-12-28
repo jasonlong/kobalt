@@ -1,3 +1,6 @@
+#include "ui/controls/text.h"
+#include "app/reader/panels/choice.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "fixture.h"
 
 namespace desktop_tests {
@@ -247,6 +250,61 @@ void textPreviewPages()
 {
     Fixture fixture;
     selectPreview(fixture, 1);
+    {
+        reader::AppearancePreview preview(&fixture.window);
+        preview.resize(400, 300);
+        reader::AppearancePreview::Content text;
+        text.text = true;
+        text.cropTop = 20;
+        text.body = QImage(400, 600, QImage::Format_RGB32);
+        text.body.fill(Qt::white);
+        PreviewPaints paints;
+        preview.installEventFilter(&paints);
+        preview.setContent(text);
+        preview.show();
+        QTRY_VERIFY(paints.count > 0);
+        paints.count = 0;
+        // A new layout can change the page outside the visible lines only.
+        text.body.setPixel(10, 5, qRgb(0, 0, 0));
+        text.body.setPixel(10, 500, qRgb(0, 0, 0));
+        preview.setContent(text);
+        QApplication::processEvents();
+        QCOMPARE(paints.count, 0);
+        text.body.setPixel(10, 30, qRgb(0, 0, 0));
+        preview.setContent(text);
+        QTRY_VERIFY(paints.count > 0);
+
+        // Only the first line has a full paper row beneath it. The next lines
+        // touch vertically, but the ink above and below each break is disjoint.
+        const auto *header = preview.findChild<QWidget *>("textPreviewHeader");
+        QVERIFY(header);
+        const int top = header->height();
+        text.lineHeight = 24;
+        for (bool dark : { false, true }) {
+            const QRgb paper = dark ? qRgb(0, 0, 0) : qRgb(255, 255, 255);
+            const QRgb ink = dark ? qRgb(255, 255, 255) : qRgb(0, 0, 0);
+            preview.resize(400, top + 214);
+            text.body.fill(paper);
+            {
+                QPainter painter(&text.body);
+                painter.fillRect(20, text.cropTop, 120, 20, QColor(ink));
+                for (int line = 0; line < 10; ++line)
+                    painter.fillRect(line % 2 ? 200 : 20, text.cropTop + 24 + 20 * line, 120, 20,
+                                     QColor(ink));
+            }
+            QVERIFY(preview.fillsTextCrop(text.body, text.cropTop));
+            preview.setContent(text);
+            const auto rendered = preview.grab().toImage();
+            const auto ratio = rendered.devicePixelRatio();
+            QCOMPARE(rendered.pixel(qRound(50 * ratio), qRound((top + 202) * ratio)), ink);
+            QCOMPARE(rendered.pixel(qRound(220 * ratio), qRound((top + 208) * ratio)), paper);
+
+            // The final whole line can end exactly at the preview edge.
+            preview.resize(400, top + 204);
+            const auto exact = preview.grab().toImage();
+            QCOMPARE(exact.pixel(qRound(50 * ratio), qRound((top + 203) * ratio)), ink);
+        }
+    }
     const QByteArray image = "<img src='art.svg' width='64' height='64'/>";
     const QByteArray tallImage =
             "<img src='tall.svg' width='260' height='270' style='display:block'/>";
@@ -432,6 +490,8 @@ void grabThemeViews(Fixture &fixture, QVector<ThemeView> *views)
     // The Activity caption arrives from the profile writer after Stats opens.
     if (auto *row = fixture.widget("graphActivity"); row && row->isVisible())
         QTRY_VERIFY_WITH_TIMEOUT(!row->accessibleDescription().isEmpty(), 10000);
+    // Stats shows page lengths until the background word count arrives.
+    QTRY_VERIFY_WITH_TIMEOUT(!labelText(fixture, "graphBookWords").isEmpty(), 10000);
     grab("stats");
     QVERIFY(fixture.press("navigationStats"));
     QTRY_VERIFY(!fixture.visible("chapterGraph"));
@@ -510,43 +570,52 @@ QString themeViewDifferences(const QVector<ThemeView> &expected, const QVector<T
 
 void marginPreviewTour(Fixture &fixture, const std::function<bool(const QString &)> &scene)
 {
-    const auto settled = [&] { return previewSettled(fixture); };
+    const auto waitForPreview = [&] {
+        return QTest::qWaitFor([&] { return previewSettled(fixture); }, 5000);
+    };
     // A short space keeps the panel as it is, without an unreadable page.
     // The saved state follows the panel's geometry a moment after the tab opens.
     QTRY_COMPARE(fixture.visible("appearancePreview"),
                  fixture.state().value("appearance_preview_fits").toBool());
     const bool fits = fixture.visible("appearancePreview");
     QVERIFY(fixture.press("appearanceWider"));
-    QTRY_VERIFY(settled());
+    QVERIFY(waitForPreview());
     QCOMPARE(fixture.visible("appearancePreview"), fits);
     QVERIFY(scene("margin-preview-horizontal"));
     QVERIFY(fixture.press("appearanceNarrower"));
-    QTRY_VERIFY(settled());
+    QVERIFY(waitForPreview());
     // A drag only moves the slider. The page lays out again after the release.
     auto *slider = qobject_cast<QSlider *>(fixture.widget("appearanceMargins"));
     QVERIFY(slider);
     const int restored = slider->value();
     const int y = slider->height() / 2;
-    QVERIFY(fixture.holdDrag(slider, { slider->width() / 2, y }, { slider->width() * 3 / 4, y },
-                             [&] {
-                                 return slider->value() != restored && slider->value() % 12 == 0
-                                         && fixture.visible("appearancePreview") == fits
-                                         && !fixture.state().value("preview_busy").toBool();
-                             }));
-    QTRY_VERIFY(settled());
-    while (slider->value() > restored) {
-        QVERIFY(fixture.press("appearanceNarrower"));
-        QTRY_VERIFY(settled());
+    QVERIFY(fixture.holdDrag(
+            slider, { slider->width() / 2, y }, { slider->width() * 3 / 4, y }, [&] {
+                return slider->value() != restored && slider->value() % marginDragStep == 0
+                        && fixture.visible("appearancePreview") == fits
+                        && !fixture.state().value("preview_busy").toBool();
+            }));
+    QVERIFY(waitForPreview());
+    // A click snaps to a drag stop. Use the finer button steps for the remainder.
+    const int stop = restored - restored % marginDragStep;
+    const int inset = ui::metrics::control::sliderInset;
+    const int x = inset + qRound(double(slider->width() - 2 * inset) * stop / slider->maximum());
+    QVERIFY(fixture.click(slider, { x, y }));
+    QVERIFY(waitForPreview());
+    QCOMPARE(slider->value(), stop);
+    for (int value = stop; value < restored; value += slider->singleStep()) {
+        QVERIFY(fixture.press("appearanceWider"));
+        QVERIFY(waitForPreview());
     }
     QCOMPARE(slider->value(), restored);
     for (int step = 0; step < 4; ++step) {
         QVERIFY(fixture.press("verticalMarginsMore"));
-        QTRY_VERIFY(settled());
+        QVERIFY(waitForPreview());
     }
     QVERIFY(scene("margin-preview-vertical"));
     for (int step = 0; step < 4; ++step) {
         QVERIFY(fixture.press("verticalMarginsLess"));
-        QTRY_VERIFY(settled());
+        QVERIFY(waitForPreview());
     }
     // The Text tab shows the same space with text at its true size.
     QVERIFY(fixture.press("navigationText"));
@@ -555,15 +624,18 @@ void marginPreviewTour(Fixture &fixture, const std::function<bool(const QString 
                  fixture.state().value("appearance_preview_fits").toBool());
     QVERIFY(fixture.press("navigationStats"));
     QTRY_VERIFY(fixture.visible("chapterGraph") && !fixture.visible("appearancePreview"));
-    // Each paint is a visible e-ink update, so the preview adds none to opening the tab.
+    // Each paint is a visible e-ink update, so the preview adds none to opening the tab. On a
+    // phone, the toolbar's second row goes with the Recent books button, and the preview moves once.
+    const int toolbarHeight = fixture.widget("readingMenuControlsTop")->height();
     PreviewPaints paints, panelPaints;
     fixture.widget("appearancePreview")->installEventFilter(&paints);
     fixture.widget("headerFooter")->installEventFilter(&panelPaints);
     QVERIFY(fixture.press("navigationLayout"));
     QTRY_VERIFY(fixture.visible("headerFooter"));
-    QTRY_VERIFY(settled() && fixture.visible("appearancePreview") == fits);
+    QTRY_VERIFY(previewSettled(fixture) && fixture.visible("appearancePreview") == fits);
     QTest::qWait(50);
-    QVERIFY2(paints.count <= panelPaints.count,
+    const int moves = fixture.widget("readingMenuControlsTop")->height() != toolbarHeight;
+    QVERIFY2(paints.count <= panelPaints.count + moves,
              qPrintable(QString("%1 > %2").arg(paints.count).arg(panelPaints.count)));
     fixture.widget("appearancePreview")->removeEventFilter(&paints);
     fixture.widget("headerFooter")->removeEventFilter(&panelPaints);

@@ -1,6 +1,7 @@
 #pragma once
 #include "reader_session.h"
-#include "publication/publication.h"
+#include "publication/local_resources.h"
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
 
@@ -19,9 +20,11 @@ struct OpeningJob
     bool needPackagePath = false;
     std::shared_ptr<SourceLease> lease;
     ResourceFactory factory;
+    std::shared_ptr<const InspectedSource> inspected;
     PositionCodec positions;
     QString systemFont, documentCachePath, userStyleSheetPath;
     bool captureThumbnail = false;
+    bool waitForFirstPaint = false;
     QString customPinsPath, dictionariesPath;
     QJsonObject pinnedAppearance, appearanceDefaults;
     bool restartAtStart = false, keepPosition = false;
@@ -40,8 +43,6 @@ struct OpeningJob
     OpeningProgress progress;
     std::function<void()> notifyReuse;
     std::function<void(QImage)> coverReady;
-    // False once a newer request replaced this one or the source is gone.
-    std::function<bool()> current;
 
     bool cancelled() const { return !lease || lease->revoked(); }
 
@@ -70,6 +71,7 @@ struct OpeningState
     QElapsedTimer timer;
     OpeningResult outcome;
     ReaderFrame frame;
+    QJsonObject captureTimes;
     QFile file;
     Publication publication;
     QByteArray digest, syncDigest;
@@ -77,6 +79,7 @@ struct OpeningState
     // Set by mergeSavedState. `initial` is the host position to open at, if any.
     bool restart = false;
     QString initial;
+    const char *positionSource = "start";
     std::shared_ptr<ResourceCache> resources;
     std::shared_ptr<std::atomic_bool> contentRejected = std::make_shared<std::atomic_bool>(false);
     // The first readable text resource. Reading it checks that the host still serves the book.

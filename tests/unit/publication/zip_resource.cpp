@@ -80,7 +80,7 @@ void checkZip64EndMetadata()
 
 void checkZip64MemberDisk()
 {
-    // A standalone central member header and its optional disk field. No archive is built.
+    // An isolated central member header and its optional disk field. No archive is built.
     QByteArray header(46, '\0');
     replace16(header, 34, 0xffff);
     for (int diskBytes = 0; diskBytes <= 4; ++diskBytes) {
@@ -426,6 +426,11 @@ int main(int argc, char **argv)
             || !stream.finished() || !stream.valid())
             qFatal("Empty resource at a zero limit rejected");
     }
+    // Some downloads and copies leave extra bytes after the archive.
+    save(path, makeZip("payload", true) + QByteArray(8192, '\0'));
+    if (ZipResource padded;
+        !padded.open(path, "image.png", index) || padded.next() != "payload" || !padded.valid())
+        qFatal("Extra bytes after the archive made it unreadable");
     // A stream can finish its original file after its path is replaced. The
     // next stream must use the replacement's directory, even at the same size.
     save(path, makeZip("before", false));

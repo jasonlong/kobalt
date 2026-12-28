@@ -1,3 +1,7 @@
+#include "support/dictionary_fixture.h"
+#include "dictionaries/stardict.h"
+#include "app/reader/navigation/link_panel.h"
+#include "ui/controls/paged_text.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -38,8 +42,58 @@ void DesktopTests::dictionaryReadingCards()
     LinkDetails note;
     note.kind = LinkKind::Footnote;
     note.html = QStringLiteral("<p>A footnote.</p>");
-    // A selection filling the reading area leaves no room for an anchored card.
+    // Short definitions shrink away from the selection. The chooser can still use the full card.
     const auto area = surface.rect();
+    surface.show();
+    dictionary.setCardMode(true, false);
+    dictionary.setChoices({ { "first", "First" }, { "second", "Second" } });
+    DictionaryResult result;
+    result.received = true;
+    result.dictionaryId = "first";
+    const auto anchor = QRect(ui::px(100), ui::px(100), ui::px(60), ui::px(40));
+    result.html = QStringLiteral("<p>A short definition.</p>").repeated(50);
+    dictionary.open("word", result, anchor, false, 0, {}, area);
+    const auto full = dictionary.geometry();
+    auto *body =
+            static_cast<ui::PagedText *>(dictionary.findChild<QWidget *>("dictionaryDefinition"));
+    QVERIFY(body->pages() > 1);
+    result.html = "<p>A short definition.</p>";
+    dictionary.open("word", result, anchor, false, 0, {}, area);
+    const auto compact = dictionary.geometry();
+    QCOMPARE(compact.topLeft(), full.topLeft());
+    QVERIFY(compact.height() < full.height());
+    QCOMPARE(body->height(), body->contentHeight());
+    const auto image = body->grab().toImage();
+    // Include antialiased edges, even when they are lighter than mid-gray.
+    QRect ink;
+    const auto paper = image.pixel(0, 0);
+    for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < image.width(); ++x)
+            if (image.pixel(x, y) != paper)
+                ink |= QRect(x, y, 1, 1);
+    QVERIFY(!ink.isEmpty());
+    QCOMPARE(ink.top(), image.height() - ink.bottom() - 1);
+    auto *selector = dictionary.findChild<QPushButton *>("dictionarySelect");
+    selector->click();
+    QVERIFY(dictionary.rect().contains(
+            dictionary.findChild<QWidget *>("dictionaryChoices")->geometry()));
+    selector->click();
+    QCOMPARE(dictionary.geometry(), compact);
+    dictionary.reposition(anchor.translated(0, ui::px(1200)), area, false);
+    QCOMPARE(dictionary.size(), compact.size());
+    QVERIFY(dictionary.geometry().bottom() < anchor.top() + ui::px(1200));
+
+    dictionary.setChoices({});
+    DictionaryResult missing;
+    missing.error = QStringLiteral("No dictionary installed.");
+    dictionary.open("word", missing, anchor, false, 0, {}, area);
+    QVERIFY(dictionary.height() < full.height());
+    QCOMPARE(body->height(), body->contentHeight());
+    dictionary.open("word", {}, anchor, false, 0, {}, area);
+    QVERIFY(dictionary.height() < full.height());
+    QCOMPARE(body->height(), body->contentHeight());
+
+    // A selection filling the reading area leaves no room for an anchored card.
     for (const bool expanded : { false, true }) {
         dictionary.setCardMode(true, expanded);
         dictionary.open(QStringLiteral("Selection"), {}, area, false, 0, {}, area);
@@ -231,8 +285,30 @@ void DesktopTests::dictionaryNestedLookup()
     QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, at);
     QCOMPARE(provider->queries.size(), 1);
     QCOMPARE(definition->grab().toImage(), unmarked);
+    // A nested lookup offers Save again if the automatic insert fails.
+    const auto sql = [&](const QString &statement) {
+        return storage::profileTransaction(fixture.paths.directory, [&](QSqlDatabase &db) {
+            return QSqlQuery(db).exec(statement);
+        });
+    };
+    QVERIFY(sql("CREATE TRIGGER refuse_word BEFORE INSERT ON saved_words WHEN NEW.word='quartz' "
+                "BEGIN SELECT RAISE(ABORT,'word'); END"));
+    const auto cleanup = qScopeGuard([&] { sql("DROP TRIGGER IF EXISTS refuse_word"); });
     QVERIFY(hold(linked, "quartz"));
     QVERIFY(fixture.visible("dictionaryBack"));
+    auto *save = qobject_cast<QPushButton *>(fixture.widget("dictionarySave"));
+    QVERIFY(save);
+    QTRY_VERIFY(!save->isChecked());
+    QTRY_VERIFY(fixture.visible("wordNotice"));
+    auto *feedback = fixture.widget("wordNotice")->findChild<QLabel *>("buttonFeedbackText");
+    QVERIFY(feedback && feedback->isVisible());
+    QCOMPARE(feedback->text(), strings::get("words.update_failed"));
+    QVERIFY(sql("DROP TRIGGER refuse_word"));
+    QVERIFY(fixture.lookupAction("dictionarySave", "dictionaryMenuSave"));
+    QTRY_COMPARE(feedback->text(), strings::get("words.added"));
+    QVERIFY(feedback->isVisible());
+    QVERIFY(save->isChecked());
+    QTRY_VERIFY(!fixture.visible("wordNotice"));
     QVERIFY(!pointFor(QStringLiteral("漢")).isNull());
     const auto missing = pointFor("missing");
     QVERIFY(!missing.isNull());
@@ -241,6 +317,7 @@ void DesktopTests::dictionaryNestedLookup()
 
     QVERIFY(fixture.press("dictionaryBack"));
     QCOMPARE(headword->text(), QStringLiteral("quartz"));
+    QTRY_VERIFY(save->isChecked());
     QVERIFY(fixture.press("dictionaryBack"));
     QCOMPARE(headword->text(), original);
     QCOMPARE(definition->page(), 1);
@@ -260,12 +337,28 @@ void DesktopTests::dictionaryNestedLookup()
     // Native lookup can cover and uncover the reader before returning a result.
     // The reader is visible again, but the dismissed visit must stay closed.
     QTRY_VERIFY(!reader->automation().closeGuardActive());
-    provider->duringLookup = [reader] {
+    const auto cover = [reader] {
         reader->hide();
         reader->show();
     };
+    provider->duringLookup = cover;
     QVERIFY(fixture.selectWord(page, fixture.wordPoint()));
     QTRY_COMPARE(provider->queries.size(), 4);
+    QVERIFY(reader->isVisible());
+    QVERIFY(!fixture.visible("dictionary"));
+
+    // Editing an open definition can also reenter the reader during lookup.
+    provider->duringLookup = {};
+    QVERIFY(fixture.selectWord(page, fixture.wordPoint()));
+    QTRY_VERIFY(fixture.visible("dictionary"));
+    QVERIFY(fixture.editDictionary());
+    auto *query = qobject_cast<QLineEdit *>(fixture.widget("dictionaryQuery"));
+    QVERIFY(query && query->isVisible());
+    query->setText("quartz");
+    provider->duringLookup = cover;
+    QTest::keyClick(query, Qt::Key_Return);
+    QCOMPARE(provider->queries.size(), 6);
+    QCOMPARE(provider->queries.last(), QString("quartz"));
     QVERIFY(reader->isVisible());
     QVERIFY(!fixture.visible("dictionary"));
 }
@@ -452,15 +545,94 @@ void DesktopTests::dictionaryBookSearch()
     }
 }
 
-// Checks dictionary book search for accented, astral, multiword and long terms, and no search while suspended or hidden.
+// Search from the second chapter for a passage in the first, then return and reopen.
+static void searchLiteraryBook(bool dark, const QString &language, const QString &term)
+{
+    Fixture fixture(dark);
+    QVERIFY(fixture.prepared);
+    const auto root = QStringLiteral(KOBALT_TEST_CORPUS);
+    QFile catalog(root + "/screenshot-catalog.json");
+    QVERIFY(catalog.open(QIODevice::ReadOnly));
+    const auto entries = QJsonDocument::fromJson(catalog.readAll()).array();
+    QJsonObject entry, metadata;
+    for (const auto &value : entries)
+        if (value.toObject().value("language").toString() == language)
+            entry = value.toObject();
+    QVERIFY(!entry.isEmpty());
+    const auto files = test::literaryBook(root, entry, false, metadata);
+    QVERIFY(!files.isEmpty());
+    QVERIFY(writeBook(fixture.directory.path(), "literary.epub", files));
+    const auto path = fixture.directory.filePath("literary.epub");
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(path);
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(fixture.readingReady());
+    const auto beginning = fixture.state().value("position");
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("navigationChapters"));
+    QVERIFY(fixture.press("navigationChapters"));
+    QTRY_VERIFY(fixture.visible("chapter1"));
+    QVERIFY(fixture.press("chapter1"));
+    QTRY_VERIFY(fixture.readingReady() && fixture.state().value("position") != beginning);
+    const auto origin = fixture.state().value("position");
+    const auto originPage = fixture.state().value("page").toInt();
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("readingMenuSearchOpen"));
+    QVERIFY(fixture.press("readingMenuSearchOpen"));
+    QTRY_VERIFY(fixture.visible("searchQuery"));
+    auto *query = qobject_cast<QLineEdit *>(fixture.widget("searchQuery"));
+    QVERIFY(query);
+    query->setText(term);
+    QVERIFY(fixture.press("searchSubmit"));
+    QTRY_VERIFY(fixture.visible("searchResult0") && fixture.searchResultsReady());
+    const auto excerpt = fixture.widget("searchResult0")->accessibleName();
+    QVERIFY(excerpt.contains(term));
+    QVERIFY(fixture.press("searchResult0"));
+    QTRY_VERIFY(fixture.readingReady() && fixture.state().value("page").toInt() < originPage);
+    const auto hit = fixture.coordinateQuery(path, QRect(), [term](EngineDocument &model) {
+        const auto hits = model.searchPage(term, model.page()).hits;
+        if (hits.isEmpty())
+            return QRect();
+        return model.rangeRects(hits.first().start, hits.first().end).value(0);
+    });
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(page && !hit.isEmpty() && page->image.rect().intersects(hit));
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("scrubberReturn"));
+    QVERIFY(fixture.press("scrubberReturn"));
+    QTRY_VERIFY(fixture.visible("searchOriginal") && fixture.searchResultsReady());
+    QCOMPARE(query->text(), term);
+    QCOMPARE(fixture.widget("searchResult0")->accessibleName(), excerpt);
+    QVERIFY(fixture.press("searchOriginal"));
+    QTRY_VERIFY(fixture.readingReady() && fixture.state().value("position") == origin);
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+    fixture.window.openBook(path);
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.readingReady());
+    QCOMPARE(fixture.state().value("position"), origin);
+}
+
+// Check dictionary queries and following matches in pinned Cyrillic and Hebrew books.
 void DesktopTests::dictionaryBookSearchUnicode_data()
 {
-    bookmarks_data();
+    QTest::addColumn<bool>("dark");
+    QTest::addColumn<QString>("language");
+    QTest::addColumn<QString>("term");
+    QTest::newRow("light") << false << QString() << QString();
+    QTest::newRow("dark") << true << QString() << QString();
+    QTest::newRow("russian") << false << QString("ru") << QStringLiteral("репейника");
+    QTest::newRow("hebrew") << true << QString("he") << QStringLiteral("תֹהוּ");
 }
 
 void DesktopTests::dictionaryBookSearchUnicode()
 {
     QFETCH(bool, dark);
+    QFETCH(QString, language);
+    if (!language.isEmpty()) {
+        QFETCH(QString, term);
+        return searchLiteraryBook(dark, language, term);
+    }
     bool suspended = false;
     Fixture fixture(dark, false, false, true, false, false, [&](ReaderHostServices &services) {
         services.lifecycle.suspended = [&] { return suspended; };
@@ -504,8 +676,27 @@ void DesktopTests::dictionaryBookSearchUnicode()
     QTRY_VERIFY(fixture.widget("searchResult0")->isEnabled());
     QVERIFY(fixture.widget("searchResult0")->accessibleName().contains(longTerm));
     QVERIFY(fixture.press("searchBack"));
-    panel->open("Hello", {}, { 100, 100, 40, 40 });
+
+    // A lookup from a long highlight must not search a truncated phrase or split a character.
+    const auto prefix = QString(255, 'a');
+    const auto letter = QString::fromUtf8("𐐀");
+    panel->open(prefix + letter, {}, { 100, 100, 40, 40 });
     QVERIFY(fixture.lookupAction("dictionarySearch", "dictionaryMenuSearch"));
+    QCOMPARE(query->text(), prefix);
+    QCOMPARE(status->text(), strings::get("search_panel.search_this_book"));
+    auto *keyboard = fixture.widget("search")->findChild<QWidget *>("widgetKeyboard");
+    QVERIFY(keyboard && keyboard->isVisible());
+    QVERIFY(fixture.visible("searchPreviousResults"));
+    query->setText("Hello");
+    QVERIFY(fixture.press("searchSubmit"));
+    QTRY_VERIFY(fixture.visible("searchResult0"));
+    QVERIFY(fixture.press("searchBack"));
+
+    const auto atLimit = prefix.left(254) + letter;
+    panel->open(atLimit, {}, { 100, 100, 40, 40 });
+    QVERIFY(fixture.lookupAction("dictionarySearch", "dictionaryMenuSearch"));
+    QCOMPARE(query->text(), atLimit);
+    QVERIFY(!keyboard->isVisible());
     // Closing immediately must reject late batches and keep the keyboard hidden.
     QVERIFY(fixture.press("searchBack"));
     panel->open("Hello", {}, { 100, 100, 40, 40 });
@@ -637,16 +828,17 @@ void DesktopTests::dictionaryEditing()
             assets->file("fonts/ebook-supplemental/NV_Bitter-Regular.ttf"), family));
     panel->setBookFont(family);
     panel->open("Reading", {}, QRect(10, 10, 10, 10));
-    QCOMPARE(QFontInfo(headword->font()).family(), family);
+    // The private library draws both, so Qt itself never gets the book's font.
+    QCOMPARE(headword->font().family(), family);
     QVERIFY(fixture.editDictionary());
-    QCOMPARE(QFontInfo(query->font()).family(), family);
+    QCOMPARE(query->font().family(), family);
 }
 
 void DesktopTests::dictionaryDismissal_data()
 {
     QTest::addColumn<bool>("dark");
     QTest::addColumn<int>("action");
-    const QStringList actions{ "left", "centre", "right", "close", "hide-reader" };
+    const QStringList actions{ "left", "centre", "right", "close", "hide-reader", "late-right" };
     for (bool dark : { false, true })
         for (int action = 0; action < actions.size(); ++action)
             QTest::newRow(
@@ -695,10 +887,13 @@ void DesktopTests::dictionaryDismissal()
         const int y = dictionary->y() > 0 ? dictionary->y() - ui::px(24)
                                           : dictionary->geometry().bottom() + ui::px(24);
         const auto point =
-                page->mapFrom(reader, QPoint((1 + 4 * action) * reader->width() / 10, y));
+                page->mapFrom(reader, QPoint((1 + 4 * qMin(action, 2)) * reader->width() / 10, y));
         QVERIFY(!page->annotationContains(point - QPoint(0, page->topHeight())));
         QCOMPARE(reader->childAt(page->mapTo(reader, point)), page);
-        QVERIFY(fixture.click(page, point));
+        if (action == 5)
+            latePageTap(page, point);
+        else
+            QVERIFY(fixture.click(page, point));
     }
     QTRY_VERIFY(!fixture.visible("dictionary"));
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
@@ -711,4 +906,143 @@ void DesktopTests::dictionaryDismissal()
     const QRegion damage(page->rect());
     QVERIFY(android::takeRefreshFrame(reader, canvas->viewport(), damage).clean);
     QVERIFY(!android::takeRefreshFrame(reader, canvas->viewport(), damage).clean);
+}
+
+// Checks that a dictionary download names its failure when Wi-Fi does not connect.
+void DesktopTests::dictionaryDownloadWithoutWifi()
+{
+    class Offline final : public SyncNetwork
+    {
+    public:
+        bool connected() const override { return false; }
+
+        void prepare(bool, std::function<void(bool)> done) override { done(false); }
+
+        void cancel() override { }
+
+        void release() override { }
+    };
+
+    Fixture fixture(false, false, false, true, false, true, [](ReaderHostServices &services) {
+        services.integrations.downloadableDictionaries = true;
+        services.integrations.syncNetwork = [] { return std::make_unique<Offline>(); };
+        services.integrations.dictionaryWifiFallback = {};
+    });
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QVERIFY(fixture.press("settingsDictionaries"));
+    QTRY_VERIFY(fixture.visible("dictionaryAction0"));
+    QVERIFY(fixture.press("dictionaryAction0"));
+    QTRY_VERIFY(fixture.visible("dictionaryDownloadConfirm"));
+    QVERIFY(fixture.press("dictionaryDownloadConfirm"));
+    const auto failed = [&] {
+        for (const auto *label : fixture.widget("dictionaries")->findChildren<QLabel *>())
+            if (label->isVisible() && label->text() == strings::get("dictionaries.download_failed"))
+                return true;
+        return false;
+    };
+    QTRY_VERIFY(failed());
+}
+
+void DesktopTests::dictionaryRemoval()
+{
+    Fixture fixture(false, false, false, true, false, true, [](ReaderHostServices &services) {
+        defineEveryWord(services);
+        services.integrations.downloadableDictionaries = true;
+    });
+    QVERIFY(fixture.prepared);
+    // Seed a real installed dictionary for another language so the book starts on English.
+    const auto folder = fixture.paths.directory + "/dictionaries/fr-fr";
+    test::dictionary::singleEntry(folder, "fr-fr", "quartz", "<p>Mineral</p>");
+    QString error;
+    QVERIFY2(StarDict::prepare(folder, "fr-fr", &error), qPrintable(error));
+    QVERIFY(storage::writeJson(folder + "/installed.json", { { "id", "fr-fr" } }));
+    test::EpubPackage package("Dictionary removal", "en");
+    package.spine = { "chapter.xhtml", "end.xhtml" };
+    const QByteArray chapter =
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Clear quartz crystal.</p></body></html>";
+    QVERIFY(writeBook(fixture.directory.path(), "lookup.epub",
+                      test::epub({ { "chapter.xhtml", chapter },
+                                   { "end.xhtml", "<html><body><p>End.</p></body></html>" } },
+                                 package)));
+    const auto path = fixture.directory.filePath("lookup.epub");
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    const auto lookUp = [&] {
+        if (!QTest::qWaitFor([&] { return fixture.readingReady(); }))
+            return false;
+        auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+        if (!page)
+            return false;
+        const auto point = fixture.coordinateQuery(path, QPoint(-1, -1), [](EngineDocument &model) {
+            const auto hits = model.searchPage("quartz", model.page()).hits;
+            if (hits.size() != 1)
+                return QPoint(-1, -1);
+            const auto rects = model.rangeRects(hits.first().start, hits.first().end);
+            return rects.size() == 1 ? rects.first().center() : QPoint(-1, -1);
+        });
+        return point.x() >= 0 && fixture.selectWord(page, point + QPoint(0, page->topHeight()))
+                && QTest::qWaitFor([&] { return fixture.visible("dictionary"); });
+    };
+    const auto shows = [&](const QString &id, const QString &word) {
+        auto *panel = static_cast<DictionaryPanel *>(fixture.widget("dictionary"));
+        auto *definition = static_cast<ui::PagedText *>(fixture.widget("dictionaryDefinition"));
+        if (!panel || panel->shownDictionary() != id || !definition)
+            return false;
+        for (int y = 4; y < definition->height(); y += 8)
+            for (int x = 4; x < definition->width(); x += 8)
+                if (definition->wordAt({ x, y }) == word)
+                    return true;
+        return false;
+    };
+    fixture.window.openBook(path);
+    QTRY_COMPARE(opened.count(), 1);
+    QVERIFY(lookUp());
+    QTRY_VERIFY(shows("fixture", "test"));
+    QVERIFY(fixture.widget("dictionarySelect")->isEnabled());
+    QVERIFY(fixture.press("dictionarySelect"));
+    QTRY_VERIFY(fixture.visible("dictionaryChoice1"));
+    QVERIFY(fixture.press("dictionaryChoice1"));
+    QTRY_VERIFY(shows("downloaded:fr-fr", "Mineral"));
+    QVERIFY(fixture.dismissDictionary());
+    QTRY_VERIFY(!fixture.visible("dictionary"));
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+
+    // A fresh reader must recover the saved choice from the book checkpoint.
+    fixture.window.openBook(path);
+    QTRY_COMPARE(opened.count(), 2);
+    QVERIFY(lookUp());
+    QTRY_VERIFY(shows("downloaded:fr-fr", "Mineral"));
+    QVERIFY(fixture.dismissDictionary());
+    QTRY_VERIFY(!fixture.visible("dictionary"));
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QVERIFY(fixture.press("settingsDictionaries"));
+    QTRY_VERIFY(fixture.visible("dictionaryAction0"));
+    QVERIFY(fixture.press("dictionaryAction0"));
+    QTRY_VERIFY(fixture.visible("dictionaryRemoveCancel"));
+    QVERIFY(fixture.press("dictionaryRemoveCancel"));
+    QTRY_VERIFY(!fixture.visible("dictionaryRemove"));
+    QVERIFY(QFile::exists(folder + "/fr-fr.dict.dz"));
+    QVERIFY(fixture.press("dictionaryAction0"));
+    QTRY_VERIFY(fixture.visible("dictionaryRemoveConfirm"));
+    QVERIFY(fixture.press("dictionaryRemoveConfirm"));
+    QTRY_VERIFY(!QDir(folder).exists());
+    QVERIFY(fixture.press("settingsClose"));
+    QVERIFY(lookUp());
+    QTRY_VERIFY(shows("fixture", "test"));
+    QVERIFY(!fixture.widget("dictionarySelect")->isEnabled());
+    QVERIFY(fixture.dismissDictionary());
+    QTRY_VERIFY(!fixture.visible("dictionary"));
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+    fixture.window.openBook(path);
+    QTRY_COMPARE(opened.count(), 3);
+    QVERIFY(lookUp());
+    QTRY_VERIFY(shows("fixture", "test"));
+    QVERIFY(!fixture.widget("dictionarySelect")->isEnabled());
 }

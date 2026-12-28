@@ -168,40 +168,36 @@ void ReaderLifecycleTests::readerStandbySetting()
     QTRY_VERIFY(host.idle());
 }
 
-// Checks when opening a book asks the host to turn Wi-Fi off: each account and schedule, the saver setting and Bluetooth.
+// Opening never turns Wi-Fi off. Check which books suppress the wake reconnect.
 void ReaderLifecycleTests::wifiPowerSaver_data()
 {
     QTest::addColumn<QString>("account");
-    QTest::addColumn<bool>("enabled");
+    QTest::addColumn<QJsonValue>("setting");
     QTest::addColumn<bool>("bluetooth");
     QTest::addColumn<bool>("expected");
-    // Until beta 7 a saved setting is removed, so the saver never applies.
-    QTest::newRow("no-account") << "none" << true << false << false;
-    QTest::newRow("manual-sync") << "manual" << true << false << false;
-    QTest::newRow("automatic") << "default" << true << false << false;
-    QTest::newRow("automatic-never-while-reading") << "never" << true << false << false;
-    QTest::newRow("automatic-turn-on-wifi") << "wake" << true << false << false;
-    QTest::newRow("setting-default") << "none" << false << false << false;
-    QTest::newRow("bluetooth-on") << "none" << true << true << false;
+    const QJsonValue on(true);
+    QTest::newRow("no-account") << "none" << on << false << true;
+    QTest::newRow("manual-sync") << "manual" << on << false << true;
+    QTest::newRow("automatic") << "default" << on << false << false;
+    QTest::newRow("automatic-never-while-reading") << "never" << on << false << false;
+    QTest::newRow("automatic-turn-on-wifi") << "wake" << on << false << false;
+    QTest::newRow("setting-default") << "none" << QJsonValue() << false << true;
+    QTest::newRow("setting-off") << "none" << QJsonValue(false) << false << false;
+    QTest::newRow("bluetooth-on") << "none" << on << true << false;
 }
 
-// The saver asks the host to turn Wi-Fi off only when automatic KOSync is
-// off or not set up, whatever the schedule, and the book is presented only
-// after the host answers.
 void ReaderLifecycleTests::wifiPowerSaver()
 {
     QFETCH(QString, account);
-    QFETCH(bool, enabled);
+    QFETCH(QJsonValue, setting);
     QFETCH(bool, bluetooth);
     QFETCH(bool, expected);
     QTcpServer stalled;
     QVERIFY(stalled.listen(QHostAddress::LocalHost));
     auto paths = testPaths();
-    // Until beta 7 Kobalt removes a saved setting and the saver stays off,
-    // so the fixture writes the file directly.
-    if (enabled)
-        QVERIFY(storage::writeJson(paths.preferences(),
-                                   { { "schema", 1 }, { "turn_off_wifi_on_open", true } }));
+    if (setting.isBool())
+        QVERIFY(storage::writePreferences(paths.preferences(),
+                                          { { "turn_off_wifi_on_open", setting } }));
     if (account != "none") {
         QJsonObject saved{ { "schema", 1 },
                            { "server", QString("https://127.0.0.1:%1").arg(stalled.serverPort()) },
@@ -220,10 +216,11 @@ void ReaderLifecycleTests::wifiPowerSaver()
     }
     auto network = std::make_shared<SyncNetworkState>();
     int requests = 0;
-    QByteArray reason;
-    std::function<void(bool)> answer;
     QPointer<QObject> holdOwner;
     std::function<bool()> holding;
+    QList<bool> switches;
+    bool accept = false;
+    std::function<void(WifiStatus)> report;
     ReaderFixture host(paths, testFonts, testPlaceholder);
     host.configureServices = [&](ReaderHostServices &services) {
         services.integrations.syncNetwork = [network] {
@@ -235,39 +232,84 @@ void ReaderLifecycleTests::wifiPowerSaver()
                     if (bluetooth)
                         changed({ true, false });
                 };
-        services.hardware.turnOffWifi = [&](QObject *, const char *why,
-                                            std::function<void(bool)> done) {
+        services.hardware.turnOffWifi = [&](QObject *, std::function<void(bool)> done) {
             ++requests;
-            reason = why;
-            answer = std::move(done);
+            done(true);
         };
         services.hardware.holdWifiOff = [&](QObject *owner, std::function<bool()> decision) {
             holdOwner = owner;
             holding = std::move(decision);
+        };
+        services.hardware.radios = [] { return RadioCapabilities{ true, false, false }; };
+        services.hardware.observeWifi = [&](QObject *, std::function<void(WifiStatus)> changed) {
+            report = std::move(changed);
+            report({});
+        };
+        services.hardware.setWifi = [&](bool on) {
+            switches.append(on);
+            return accept;
         };
     };
     CloseHost cleanup{ host };
     QSignalSpy opened(&host, &ReaderFixture::opened);
     host.open(textBook, nativeSize);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
-    // The same rules keep the host's own background requests from turning
-    // Wi-Fi back on while the book is open, for example after a wake.
+    // The same rules apply to the host's automatic wake reconnect.
     QCOMPARE(holdOwner.data(), static_cast<QObject *>(host.window()));
     QVERIFY(holding);
-    QCOMPARE(holding(), expected);
+    QVERIFY(!holding());
     bool presented = false, ready = false;
     host.window()->preparePresentation([&](bool value) {
         presented = true;
         ready = value;
     });
-    QCOMPARE(requests, expected ? 1 : 0);
-    if (expected) {
-        QVERIFY(!presented);
-        QCOMPARE(reason, QByteArray("wifi-off before reader input"));
-        answer(true);
-    }
+    QCOMPARE(requests, 0);
     QVERIFY(presented && ready);
     QCOMPARE(network->requests, 0);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    QCOMPARE(holding(), expected);
+    if (setting.isNull())
+        QVERIFY(!QTest::qWaitFor([&] { return requests != 0; }, 1200));
+    QCOMPARE(requests, 0);
+    QVERIFY(host.window()->readyForPresentation());
+    if (setting.isNull()) {
+        auto *panel = openSettings(host);
+        QVERIFY(panel);
+        auto *connections = panel->findChild<QPushButton *>("settingsConnections");
+        QVERIFY(connections);
+        connections->click();
+        auto *wifi = host.window()->findChild<QCheckBox *>("connectionsWifi");
+        QVERIFY(wifi);
+        wifi->click();
+        QTRY_COMPARE(switches.size(), 1);
+        QVERIFY(holding());
+        accept = true;
+        wifi->click();
+        QTRY_COMPARE(switches.size(), 2);
+        QVERIFY(!holding());
+        WifiStatus on;
+        on.enabled = true;
+        report(on);
+        wifi->click();
+        QTRY_COMPARE(switches, QList<bool>({ true, true, false }));
+        QVERIFY(holding());
+    }
+    if (account == "none") {
+        host.window()->sleepReader();
+        host.window()->sleepViewReady();
+        QCOMPARE(holding(), expected);
+        host.window()->cancelWake();
+        QVERIFY(!holding());
+        host.window()->wakeReader();
+        QTRY_COMPARE(holding(), expected);
+    }
+    // Hiding the graphics view alone leaves its proxy widget visible.
+    host.window()->hide();
+    QVERIFY(!holding());
 }
 
 // A periodic sync may turn on Wi-Fi only when the schedule allows it. Three
@@ -373,11 +415,11 @@ void ReaderLifecycleTests::kosyncBackgroundWifi()
     QTRY_COMPARE(network->releases, 2 + kosync::backgroundConnectionLimit);
     network->connected = false;
     // Without permission to turn on Wi-Fi, a periodic sync stays local.
-    host.window()->findChild<QPushButton *>("kosyncAutomatic")->click();
+    host.window()->findChild<QPushButton *>("kosyncScheduleRow")->click();
     auto *sheet = host.window()->findChild<QWidget *>("kosyncAutomaticPopup");
     QVERIFY(sheet);
     sheet->findChild<QPushButton *>("kosyncWifiWait")->click();
-    sheet->findChild<QPushButton *>("kosyncAutomaticClose")->click();
+    sheet->findChild<QPushButton *>("kosyncScheduleClose")->click();
     QCOMPARE(kosync::Client(paths.syncAccount()).schedule().wakeWifi, false);
     const auto requests = network->requests;
     auto *status = host.window()->findChild<QLabel *>("kosyncStatus");
@@ -394,14 +436,14 @@ void ReaderLifecycleTests::kosyncBackgroundWifi()
     QCoreApplication::processEvents();
     QCOMPARE(status->text(), QString("unchanged"));
     // Every page: a turn syncs only when 30 seconds have passed since the last sync.
-    host.window()->findChild<QPushButton *>("kosyncAutomatic")->click();
+    host.window()->findChild<QPushButton *>("kosyncScheduleRow")->click();
     sheet = host.window()->findChild<QWidget *>("kosyncAutomaticPopup");
     QVERIFY(sheet);
     sheet->findChild<QPushButton *>("kosyncInterval")->click();
     auto *intervals = host.window()->findChild<QWidget *>("kosyncIntervalPopup");
     QVERIFY(intervals);
     intervals->findChild<QAbstractButton *>("kosyncInterval_0")->click();
-    sheet->findChild<QPushButton *>("kosyncAutomaticClose")->click();
+    sheet->findChild<QPushButton *>("kosyncScheduleClose")->click();
     QCOMPARE(kosync::Client(paths.syncAccount()).schedule().minutes, 0);
     readOn(1);
     QCOMPARE(status->text(), strings::get("kosync.no_connection"));
@@ -553,9 +595,11 @@ void ReaderLifecycleTests::kosyncWifiRelease()
 // Checks that the Wi-Fi power saver turns Wi-Fi off only after the sleep sync, and that wake drops the request.
 void ReaderLifecycleTests::wifiPowerSaverAtSleep_data()
 {
-    QTest::addColumn<bool>("enabled");
-    QTest::newRow("saver-on") << true;
-    QTest::newRow("saver-default") << false;
+    QTest::addColumn<QJsonValue>("setting");
+    QTest::addColumn<bool>("expected");
+    QTest::newRow("saver-on") << QJsonValue(true) << true;
+    QTest::newRow("saver-default") << QJsonValue() << true;
+    QTest::newRow("saver-off") << QJsonValue(false) << false;
 }
 
 // At sleep the power saver asks the host to turn Wi-Fi off as soon as the
@@ -563,15 +607,14 @@ void ReaderLifecycleTests::wifiPowerSaverAtSleep_data()
 // a connection it did not open alone. Wake drops an unanswered request.
 void ReaderLifecycleTests::wifiPowerSaverAtSleep()
 {
-    QFETCH(bool, enabled);
+    QFETCH(QJsonValue, setting);
+    QFETCH(bool, expected);
     QTcpServer stalled;
     QVERIFY(stalled.listen(QHostAddress::LocalHost));
     auto paths = testPaths();
-    // Until beta 7 Kobalt removes a saved setting and the saver stays off,
-    // so the fixture writes the file directly.
-    if (enabled)
-        QVERIFY(storage::writeJson(paths.preferences(),
-                                   { { "schema", 1 }, { "turn_off_wifi_on_open", true } }));
+    if (setting.isBool())
+        QVERIFY(storage::writePreferences(paths.preferences(),
+                                          { { "turn_off_wifi_on_open", setting } }));
     QVERIFY(storage::writeJson(
             paths.syncAccount(),
             { { "schema", 1 },
@@ -588,7 +631,6 @@ void ReaderLifecycleTests::wifiPowerSaverAtSleep()
     auto network = std::make_shared<SyncNetworkState>();
     network->connected = true;
     int requests = 0;
-    QByteArray reason;
     QPointer<QObject> context;
     ReaderFixture host(paths, testFonts, testPlaceholder);
     host.configureServices = [&](ReaderHostServices &services) {
@@ -596,10 +638,8 @@ void ReaderLifecycleTests::wifiPowerSaverAtSleep()
             return std::make_unique<TestSyncNetwork>(network);
         };
         services.integrations.kosyncSleepWake = services.integrations.kosyncWifiControl = true;
-        services.hardware.turnOffWifi = [&](QObject *request, const char *why,
-                                            std::function<void(bool)>) {
+        services.hardware.turnOffWifi = [&](QObject *request, std::function<void(bool)>) {
             ++requests;
-            reason = why;
             context = request;
         };
     };
@@ -628,7 +668,9 @@ void ReaderLifecycleTests::wifiPowerSaverAtSleep()
     QVERIFY(host.window()->pendingNetworkSync());
     QCOMPARE(requests, 0);
     QTRY_COMPARE_WITH_TIMEOUT(status->text(), strings::get("kosync.timeout_error"), 3000);
-    QCOMPARE(requests, 0);
+    QCOMPARE(requests, expected ? 1 : 0);
+    if (expected)
+        QVERIFY(context);
     QCOMPARE(network->requests, 0);
     QCOMPARE(network->releases, 0);
     host.window()->wakeReader();

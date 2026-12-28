@@ -1,5 +1,7 @@
 #include "suite.h"
 #include "fixture.h"
+#include "app/reader/settings/pages/zen_page.h"
+#include <cstdlib>
 
 using namespace lifecycle;
 
@@ -133,6 +135,75 @@ void ReaderLifecycleTests::wifiStatus()
     QTRY_VERIFY(!wifi->isVisible() && !bluetooth->isVisible());
 }
 
+void ReaderLifecycleTests::menuRadioStatus_data()
+{
+    QTest::addColumn<bool>("zen");
+    QTest::newRow("normal") << false;
+    QTest::newRow("zen") << true;
+}
+
+void ReaderLifecycleTests::menuRadioStatus()
+{
+    QFETCH(bool, zen);
+    auto now = testLocalTime(9 * 3600000);
+    MenuRadioStatus status;
+    const auto paths = testPaths();
+    QVERIFY(storage::writePreferences(paths.preferences(), QJsonObject{ { "zen_mode", zen } }));
+    ReaderFixture host(paths, testFonts, testPlaceholder);
+    CloseHost cleanup{ host };
+    host.configureServices = [&](ReaderHostServices &services) {
+        services.lifecycle.localDateTime = [&] { return now; };
+        services.hardware.menuRadios = [&] { return status; };
+    };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(fixture(), nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(!host.session()->busy());
+    auto *wifi = host.window()->findChild<QWidget *>("menuWifi");
+    auto *bluetooth = host.window()->findChild<QWidget *>("menuBluetooth");
+    auto *clock = host.window()->findChild<QTimer *>("clockTimer");
+    QVERIFY(wifi && bluetooth && clock);
+    status = { { true, true, 3 }, { true, false } };
+    QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
+    if (zen) {
+        QVERIFY(!wifi->isVisible() && !bluetooth->isVisible());
+        QVERIFY(openSettings(host));
+        qApp->applicationStateChanged(Qt::ApplicationActive);
+        QVERIFY(!wifi->isVisible() && !bluetooth->isVisible());
+        auto *leave = host.window()->findChild<QPushButton *>("settingsZenLeave");
+        QVERIFY(leave && reader::ZenPage::setHoldInterval(leave, 10));
+        QTest::mousePress(leave, Qt::LeftButton);
+        QTRY_VERIFY(!leave->isVisible());
+        QTest::mouseRelease(leave, Qt::LeftButton);
+        QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsClose")));
+        QTRY_VERIFY(!host.window()->findChild<QWidget *>("settingsPanel")->isVisible());
+        QTRY_VERIFY(!storage::readJson(paths.preferences()).value("zen_mode").toBool(true));
+        QVERIFY(wifi->accessibleName().contains("3 of 4"));
+        QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
+        QTRY_VERIFY(wifi->isVisible() && bluetooth->isVisible());
+        return;
+    }
+    QTRY_VERIFY(wifi->isVisible() && bluetooth->isVisible());
+    QVERIFY(wifi->geometry().right() < bluetooth->x());
+    QVERIFY(wifi->accessibleName().contains("3 of 4"));
+    QCOMPARE(bluetooth->accessibleName(), strings::get("components.bluetooth_enabled"));
+    QVERIFY(openSettings(host));
+    QVERIFY(wifi->isVisible() && bluetooth->isVisible());
+    status = { {}, { true, true } };
+    now = now.addSecs(60);
+    QVERIFY(QMetaObject::invokeMethod(clock, "timeout", Qt::DirectConnection));
+    QVERIFY(!wifi->isVisible() && bluetooth->isVisible());
+    QCOMPARE(bluetooth->accessibleName(), strings::get("components.bluetooth_connected"));
+    status = { { true, false, -1 }, {} };
+    qApp->applicationStateChanged(Qt::ApplicationActive);
+    QVERIFY(wifi->isVisible() && !bluetooth->isVisible());
+    QCOMPARE(wifi->accessibleName(), strings::get("components.wifi_disconnected"));
+}
+
 // Uses the real reading clock and Settings checklist to hide session text without stopping time collection.
 void ReaderLifecycleTests::readingTimeStatsVisibility_data()
 {
@@ -150,6 +221,7 @@ void ReaderLifecycleTests::readingTimeStatsVisibility_data()
 
 void ReaderLifecycleTests::readingTimeStatsVisibility()
 {
+    const auto restoreQuiet = skipPaginationQuietPeriod();
     QFETCH(bool, hidden);
     QFETCH(QSize, size);
     QFETCH(QString, mode);
@@ -306,17 +378,18 @@ void ReaderLifecycleTests::readingTimeStatsVisibility()
         return;
 
     // Removing the first book's activity must also remove its 13 minutes from Today.
-    const auto visible = [&](const char *name) {
+    const auto ready = [&](const char *name) {
         auto *widget = host.window()->findChild<QWidget *>(name);
-        return widget && widget->isVisible();
+        // The activity tabs stay disabled until their data has loaded.
+        return widget && widget->isVisible() && widget->isEnabled();
     };
     for (const auto *name :
          { "navigationStats", "graphActivity", "activityWelcomeClose", "activityBooksTab",
            "activityBook2", "activityDeleteBook", "activityConfirmDelete" }) {
-        QTRY_VERIFY2(visible(name), name);
+        QTRY_VERIFY2(ready(name), name);
         QVERIFY2(click(reopened, host.window()->findChild<QWidget *>(name)), name);
     }
-    QTRY_VERIFY(visible("activityBooks"));
+    QTRY_VERIFY(ready("activityBooks"));
     QVERIFY(click(reopened, host.window()->findChild<QWidget *>("activityClose")));
     QVERIFY(click(reopened, host.window()->findChild<QWidget *>("navigationStats")));
     QTRY_COMPARE(message->text(), expected(12));
@@ -344,6 +417,7 @@ void ReaderLifecycleTests::readingTimeStatus_data()
 
 void ReaderLifecycleTests::readingTimeStatus()
 {
+    const auto restoreQuiet = skipPaginationQuietPeriod();
     QFETCH(bool, dark);
     QFETCH(int, ppi);
     QFETCH(qreal, textScale);
@@ -561,22 +635,25 @@ void ReaderLifecycleTests::remoteKeyActivityRequiresActiveReading()
     QCOMPARE(reports, 2);
 }
 
-// Checks both finish-dialog choices, with and without "Don't ask again": ignored while suspended, kept through sleep and close requests.
+// Sleep preserves a page-turn prompt and cancels an exit prompt, including any late choice.
 void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader_data()
 {
     QTest::addColumn<bool>("markFinished");
     QTest::addColumn<bool>("exitRequested");
     QTest::addColumn<bool>("suppress");
     QTest::addColumn<bool>("closeFirst");
-    QTest::newRow("suppress-still-reading") << false << false << true << false;
-    QTest::newRow("suppress-mark-finished") << true << false << true << false;
-    QTest::newRow("suppress-exit-still-reading") << false << true << true << false;
-    QTest::newRow("suppress-exit-mark-finished") << true << true << true << false;
-    QTest::newRow("still-reading") << false << false << false << false;
-    QTest::newRow("mark-finished") << true << false << false << false;
-    QTest::newRow("exit-still-reading") << false << true << false << false;
-    QTest::newRow("exit-mark-finished") << true << true << false << false;
-    QTest::newRow("exit-opens-prompt") << false << true << false << true;
+    QTest::addColumn<bool>("neverAsk");
+    QTest::newRow("never-ask") << false << true << false << false << true;
+    QTest::newRow("suppress-still-reading") << false << false << true << false << false;
+    QTest::newRow("suppress-mark-finished") << true << false << true << false << false;
+    QTest::newRow("suppress-exit-still-reading") << false << true << true << false << false;
+    QTest::newRow("suppress-exit-mark-finished") << true << true << true << false << false;
+    QTest::newRow("still-reading") << false << false << false << false << false;
+    QTest::newRow("mark-finished") << true << false << false << false << false;
+    QTest::newRow("exit-still-reading") << false << true << false << false << false;
+    QTest::newRow("exit-mark-finished") << true << true << false << false << false;
+    QTest::newRow("exit-opens-prompt") << false << true << false << true << false;
+    QTest::newRow("retired-exit-prompt") << true << true << true << true << false;
 }
 
 void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader()
@@ -585,11 +662,14 @@ void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader()
     QFETCH(bool, exitRequested);
     QFETCH(bool, suppress);
     QFETCH(bool, closeFirst);
+    QFETCH(bool, neverAsk);
     QTemporaryDir root;
     QVERIFY(root.isValid());
     auto paths = testPaths();
     paths.directory = root.path();
     bool suspended = false;
+    if (neverAsk)
+        QVERIFY(storage::writeJson(paths.preferences(), { { "never_ask_to_finish", true } }));
     ReaderFixture host(paths, testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     host.configureServices = [&](ReaderHostServices &services) {
@@ -611,6 +691,19 @@ void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader()
     QTRY_VERIFY(!host.session()->busy());
     QVERIFY(!host.session()->continuesAfter());
     QCOMPARE(host.session()->nextPage(), host.session()->page());
+    if (neverAsk) {
+        const auto position = host.session()->state().value("position");
+        host.window()->pageButton(1);
+        QVERIFY(!host.window()->findChild<QWidget *>("finishBook"));
+        QVERIFY(!host.window()->close());
+        QTRY_VERIFY_WITH_TIMEOUT(host.idle(), 10000);
+        QCOMPARE(host.progress->current.status, 1);
+        const auto saved = storage::readBookState(paths, identity).object;
+        QCOMPARE(saved.value("position"), position);
+        QVERIFY(!saved.value("suppress_finish_prompt").toBool());
+        QVERIFY(saved.value("finished_position").toString().isEmpty());
+        return;
+    }
     if (closeFirst)
         QVERIFY(!host.window()->close());
     else
@@ -618,6 +711,14 @@ void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader()
     QPointer<QWidget> dialog;
     QTRY_VERIFY((dialog = host.window()->findChild<QWidget *>("finishBook"))
                 && dialog->isVisible());
+    // Losing the process while the prompt is open must leave the current
+    // passage on disk, without answering the question for the reader.
+    const auto saved = storage::readBookState(paths, identity).object;
+    QCOMPARE(saved.value("position"), host.session()->state().value("position"));
+    QVERIFY(!storage::profileHasUnsyncedWrites());
+    QVERIFY(saved.value("finished_position").toString().isEmpty());
+    QVERIFY(!saved.value("suppress_finish_prompt").toBool());
+    QCOMPARE(host.progress->writes, 0);
     auto *choice = dialog->findChild<QPushButton *>(markFinished ? "markFinished" : "stillReading");
     QVERIFY(choice);
     auto *suppression = dialog->findChild<QCheckBox *>("suppressFinishPrompt");
@@ -641,6 +742,29 @@ void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader()
     QVERIFY(!dialog || dialog->isHidden());
     host.window()->sleepViewReady();
     host.window()->wakeReader();
+    if (closeFirst && markFinished) {
+        // Keep the retired prompt alive across the asynchronous checkpoint.
+        QVERIFY(dialog && dialog->isHidden());
+        QCoreApplication::removePostedEvents(dialog.data(), QEvent::DeferredDelete);
+        QVERIFY(!host.window()->close());
+        const auto visibleChoice = [&]() -> QPushButton * {
+            for (auto *button : host.window()->findChildren<QPushButton *>("stillReading"))
+                if (button->isVisible())
+                    return button;
+            return nullptr;
+        };
+        QPointer<QPushButton> replacement;
+        QTRY_VERIFY((replacement = visibleChoice()) && replacement->isEnabled());
+        QVERIFY(dialog && dialog->isHidden() && choice->isEnabled());
+        choice->click();
+        QVERIFY(replacement && replacement->isVisible());
+        QVERIFY(!host.book()->finishedHere());
+        QVERIFY(host.book()->offerFinish());
+        replacement->click();
+        QTRY_VERIFY_WITH_TIMEOUT(host.idle(), 10000);
+        QCOMPARE(host.progress->current.status, 1);
+        return;
+    }
     if (closeFirst) {
         QTRY_VERIFY(host.window()->readyForPresentation());
         // Hybrid can still be counting whole-book pages when the reader wakes.
@@ -674,7 +798,8 @@ void ReaderLifecycleTests::finishChoiceSurvivesSleepAndRequiresActiveReader()
     }
 }
 
-// Checks that "Don't ask again" on the finish prompt survives reopening and a fresh process, and that other books still ask.
+// Check the saved passage after an interrupted exit, then check that the
+// per-book choice survives another restart without affecting other books.
 void ReaderLifecycleTests::finishPromptPersistence()
 {
     // A fresh process must restore the choice without any prior Reader state.
@@ -686,7 +811,41 @@ void ReaderLifecycleTests::finishPromptPersistence()
     const auto bookPath =
             inherited.isEmpty() ? textBook : qEnvironmentVariable("KOBALT_TEST_FINISH_BOOK");
     const auto identity = QUrl::fromLocalFile(QFileInfo(bookPath).absoluteFilePath()).toString();
+    const auto interrupt = qEnvironmentVariableIsSet("KOBALT_TEST_INTERRUPT_FINISH");
+    const QByteArray marker("KOBALT_FINISH_POSITION ");
+    QByteArray position;
+    const auto runChild = [&](bool stopAtPrompt) {
+        QProcess child;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("KOBALT_TEST_FINISH_PROFILE", paths.directory);
+        environment.insert("KOBALT_TEST_FINISH_BOOK", bookPath);
+        if (stopAtPrompt)
+            environment.insert("KOBALT_TEST_INTERRUPT_FINISH", "1");
+        environment.insert("TMPDIR", root.path());
+        child.setProcessEnvironment(environment);
+        child.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        child.start(QCoreApplication::applicationFilePath(), { "finishPromptPersistence" });
+        QVERIFY(child.waitForFinished(60000));
+        const auto output = child.readAll();
+        QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
+                 output.constData());
+        if (stopAtPrompt) {
+            for (const auto &line : output.split('\n'))
+                if (line.startsWith(marker))
+                    position = line.mid(marker.size());
+            QVERIFY2(!position.isEmpty(), output.constData());
+        }
+    };
     if (inherited.isEmpty()) {
+        runChild(true);
+        if (QTest::currentTestFailed())
+            return;
+        const auto recovered = storage::readBookState(paths, identity).object;
+        QCOMPARE(recovered.value("position").toString().toUtf8(), position);
+        QVERIFY(recovered.value("finished_position").toString().isEmpty());
+        QVERIFY(!recovered.value("suppress_finish_prompt").toBool());
+    }
+    if (inherited.isEmpty() || interrupt) {
         ReaderFixture host(paths, testFonts, testPlaceholder);
         CloseHost cleanup{ host };
         QSignalSpy opened(&host, &ReaderFixture::opened);
@@ -697,8 +856,27 @@ void ReaderLifecycleTests::finishPromptPersistence()
         canvas.show();
         QVERIFY(QTest::qWaitForWindowExposed(&canvas));
         QTRY_VERIFY(!host.session()->busy());
+        if (!interrupt)
+            QCOMPARE(host.session()->state().value("position").toString().toUtf8(), position);
         QVERIFY(host.session()->goToFraction(1.0));
         QTRY_VERIFY(!host.session()->busy());
+        if (interrupt) {
+            // Save a later passage first, then move back before closing.
+            host.window()->checkpoint();
+            const auto later = host.session()->state().value("position");
+            QCOMPARE(storage::readBookState(paths, identity).object.value("position"), later);
+            host.window()->pageButton(-1);
+            QTRY_VERIFY(!host.session()->busy()
+                        && host.session()->state().value("position") != later);
+            QVERIFY(!host.window()->close());
+            QPointer<QWidget> prompt;
+            QTRY_VERIFY(host.window()
+                        && (prompt = host.window()->findChild<QWidget *>("finishBook"))
+                        && prompt->isVisible());
+            const auto current = host.session()->state().value("position").toString();
+            QTextStream(stdout) << '\n' << marker << current << Qt::endl;
+            std::_Exit(0);
+        }
         host.window()->pageButton(1);
         QPointer<QWidget> dialog;
         QTRY_VERIFY((dialog = host.window()->findChild<QWidget *>("finishBook"))
@@ -749,17 +927,6 @@ void ReaderLifecycleTests::finishPromptPersistence()
         QTRY_VERIFY_WITH_TIMEOUT(host.idle(), 10000);
     }
     storage::closeProfile();
-    if (inherited.isEmpty()) {
-        QProcess child;
-        auto environment = QProcessEnvironment::systemEnvironment();
-        environment.insert("KOBALT_TEST_FINISH_PROFILE", paths.directory);
-        environment.insert("KOBALT_TEST_FINISH_BOOK", bookPath);
-        child.setProcessEnvironment(environment);
-        child.setProcessChannelMode(QProcess::MergedChannels);
-        child.start(QCoreApplication::applicationFilePath(), { "finishPromptPersistence" });
-        QVERIFY(child.waitForFinished(60000));
-        const auto output = child.readAll();
-        QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
-                 output.constData());
-    }
+    if (inherited.isEmpty())
+        runChild(false);
 }

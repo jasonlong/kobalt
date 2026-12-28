@@ -1,3 +1,5 @@
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/sliders/range_slider.h"
 #include "suite.h"
 #include "ui/style/widget_theme.h"
 
@@ -89,8 +91,16 @@ void DesktopTests::lightGestureFeedback()
     QCOMPARE(warmth ? light->savedWarmth : light->savedBrightness, save ? adjusted : -1);
     if (warmth)
         QCOMPARE(light->automatic, !save);
-    if (save && feedback != 0)
+    if (save && feedback != 0) {
         QTRY_COMPARE(value->text(), QString::number(adjusted) + '%');
+        // Check the scheduled hide here. The quick swipe below measures
+        // the actual time on screen for the same timer.
+        auto *hide = reader->findChild<QTimer *>("brightnessHideTimer");
+        QVERIFY(hide && hide->isActive() && hide->isSingleShot());
+        QCOMPARE(hide->interval(), 1500);
+        QCOMPARE(hide->timerType(), Qt::PreciseTimer);
+        QVERIFY(runLightTimers(reader));
+    }
     if (!save)
         QCOMPARE(platform::screenCleanupPending(reader), feedback != 0);
     QTRY_VERIFY(!notice->isVisible());
@@ -173,6 +183,17 @@ void DesktopTests::lightSwipeLimits()
     light->brightness = 40;
     QCOMPARE(swipe(false, -37.0 / 150.0), 4);
     QCOMPARE(swipe(false, -1), 0);
+    // One tap on a button of the Light panel reaches the next coarse level.
+    light->brightness = 40;
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("navigationLight"));
+    QTRY_VERIFY(fixture.visible("lightPanel"));
+    QVERIFY(fixture.press("brightnessMore"));
+    QCOMPARE(light->savedBrightness, 44);
+    QVERIFY(fixture.press("brightnessLess"));
+    QCOMPARE(light->savedBrightness, 40);
+    QVERIFY(fixture.press("navigationLight"));
+    QVERIFY(fixture.press("readingPage"));
     light->brightnessStep = 1;
     // Warmth, in steps of 10%, stops at its own lowest level and has no highest.
     QCOMPARE(swipe(true, -1), 10);
@@ -405,6 +426,8 @@ void DesktopTests::lightDarkModeShortcut()
                     QVERIFY(blocked.active());
                     QVERIFY(fixture.press("lightDarkMode"));
                     QTRY_VERIFY(fixture.visible("settingsWriteError"));
+                    // There is no Settings draft to drop here.
+                    QVERIFY(!fixture.widget("settingsWriteErrorDiscard"));
                     // A failed save keeps dark mode for this session.
                     QTRY_VERIFY(fixture.state().value("dark_mode").toBool());
                     QVERIFY(toggle->isChecked());
@@ -427,7 +450,7 @@ void DesktopTests::lightDarkModeShortcut()
         QTRY_VERIFY(dark->isEnabled());
         QVERIFY(dark->isChecked());
         QCOMPARE(qobject_cast<QCheckBox *>(fixture.widget("lightDarkMode"))->isChecked(), true);
-        QTRY_VERIFY(storage::readJson(fixture.paths.preferences()).value("dark_mode").toBool());
+        QVERIFY(!storage::readJson(fixture.paths.preferences()).value("dark_mode").toBool());
         QVERIFY(fixture.press("settingsDarkMode"));
         QTRY_VERIFY(!fixture.state().value("dark_mode").toBool());
         QTRY_VERIFY(dark->isEnabled());

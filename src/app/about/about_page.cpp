@@ -1,11 +1,14 @@
 #include "about_page.h"
+#include "ui/controls/options/radio_list.h"
+#include "ui/dialogs/notice_modal.h"
 #include <QJsonObject>
 #include "ui/controls/icons.h"
 #include "ui/dialogs/choice_sheet.h"
-#include "ui/controls/buttons.h"
-#include "ui/controls/panels.h"
-#include "ui/controls/options.h"
-#include "ui/controls/rows.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/brand_icon.h"
+#include "ui/controls/rows/row_layout.h"
+#include "ui/controls/labels/interface_label.h"
 #include "ui/controls/text.h"
 #include "ui/style/fonts.h"
 #include "ui/style/metrics.h"
@@ -109,11 +112,16 @@ QString AboutPage::versionText(Qt::TextFormat format)
     if (separator < 0)
         return display;
     auto stage = release.mid(separator + 1);
+    if (kobaltBuildNumber[0]
+        && stage == QStringLiteral("nightly.") + QString::fromLatin1(kobaltBuildNumber))
+        stage = QStringLiteral("nightly");
     stage.replace('.', ' ').replace('-', ' ');
     return strings::get("about.version_stage").arg(display, stage);
 }
 
-AboutPage::AboutPage(QWidget *parent, std::function<void()> manageUpdates) : QWidget(parent)
+AboutPage::AboutPage(QWidget *parent, std::function<void()> manageUpdates,
+                     const QStringList &providerIds, bool otaTrial)
+    : QWidget(parent)
 {
     setObjectName("about");
     auto *aboutLayout = new QGridLayout(this);
@@ -153,32 +161,83 @@ AboutPage::AboutPage(QWidget *parent, std::function<void()> manageUpdates) : QWi
     version->setObjectName("aboutVersion");
     version->setAlignment(Qt::AlignCenter);
     build->addWidget(version, 0, Qt::AlignHCenter);
+    if (otaTrial) {
+        auto *badge = new ui::InterfaceLabel(strings::get("about.ota_trial"), this);
+        badge->setObjectName("aboutOtaTrial");
+        badge->setAlignment(Qt::AlignCenter);
+        ui::setTreeLook(badge,
+                        ui::looks::font(metrics::about::buildNumberText, true)
+                                .filled(ui::Tone::Ink)
+                                .inked(ui::Tone::Paper)
+                                .padded(metrics::about::buildGap, metrics::about::sectionGap));
+        build->addWidget(badge, 0, Qt::AlignHCenter);
+    }
     auto *platform = new ui::InterfaceLabel(
             strings::get("about.platform").arg(QT_VERSION >> 16).arg(buildPlatform()), this);
     platform->setObjectName("aboutPlatform");
     platform->setAlignment(Qt::AlignCenter);
     ui::setTreeLook(platform, ui::looks::font(metrics::chrome::captionText));
     build->addWidget(platform);
-    const QString revision =
-            QString::fromLatin1(kobaltCommit) + (KOBALT_COMMIT_MODIFIED ? "*" : "");
-    auto *commit = new ui::InterfaceLabel(revision, this);
-    commit->setObjectName("aboutCommit");
-    commit->setAlignment(Qt::AlignCenter);
-    build->addWidget(commit);
-    commit->setVisible(kobaltCommit[0] != '\0');
-    if (kobaltBuildNumber[0]) {
-        auto *number = new ui::InterfaceLabel(
-                strings::get("about.build_number").arg(QString::fromLatin1(kobaltBuildNumber)),
-                this);
-        number->setObjectName("aboutBuildNumber");
-        number->setAlignment(Qt::AlignCenter);
-        number->setFont(ui::chromeFont(metrics::about::buildNumberText));
-        ui::setTreeLook(
-                number,
-                ui::looks::font(metrics::about::buildNumberText).typeface(ui::Face::Chrome));
-        build->addWidget(number);
-    }
+    const auto separator = QStringLiteral(" · ");
+    const auto monoLabel = [this](const QString &text, const char *name, int size) {
+        auto *label = new ui::InterfaceLabel(text, this);
+        label->setTextFormat(Qt::PlainText);
+        label->setObjectName(name);
+        label->setAlignment(Qt::AlignCenter);
+        label->setFont(ui::chromeFont(size));
+        ui::setTreeLook(label, ui::looks::font(size).typeface(ui::Face::Chrome));
+        return label;
+    };
+    QStringList details;
+    if (kobaltCommit[0])
+        details.append(QString::fromLatin1(kobaltCommit) + (KOBALT_COMMIT_MODIFIED ? "*" : ""));
+    if (kobaltBuildNumber[0])
+        details.append(
+                strings::get("about.build_number").arg(QString::fromLatin1(kobaltBuildNumber)));
+    if (!details.isEmpty())
+        build->addWidget(
+                monoLabel(details.join(separator), "aboutCommit", metrics::about::buildNumberText));
     buildRule("aboutBuildBottom");
+    if (!providerIds.isEmpty()) {
+        auto *section = new QVBoxLayout;
+        section->setSpacing(metrics::about::providersGap);
+        aboutRows->addLayout(section);
+        auto *title = new ui::InterfaceLabel(strings::get("about.providers"), this);
+        title->setObjectName("aboutProvidersHeading");
+        title->setAlignment(Qt::AlignCenter);
+        ui::setTreeLook(title, ui::looks::font(metrics::about::providersHeading, true));
+        section->addWidget(title);
+        providersHeading = title;
+
+        // Wrap between IDs so a separator never starts or ends a line.
+        const auto font = ui::chromeFont(metrics::about::providerText);
+        const auto addLine = [&](const QString &line) {
+            section->addWidget(monoLabel(line, "aboutProviderIds", metrics::about::providerText));
+        };
+        QString line;
+        for (const auto &id : providerIds) {
+            const auto joined = line.isEmpty() ? id : line + separator + id;
+            if (ui::interfaceTextWidth(joined, font) <= metrics::about::ruleWidth) {
+                line = joined;
+                continue;
+            }
+            if (!line.isEmpty())
+                addLine(line);
+            line = id;
+            while (ui::interfaceTextWidth(line, font) > metrics::about::ruleWidth
+                   && line.size() > 1) {
+                int length = line.size() - 1;
+                while (length > 1
+                       && ui::interfaceTextWidth(line.left(length), font)
+                               > metrics::about::ruleWidth)
+                    --length;
+                addLine(line.left(length));
+                line.remove(0, length);
+            }
+        }
+        addLine(line);
+        buildRule("aboutProvidersBottom");
+    }
     aboutRows->addSpacing(metrics::about::sectionGap);
     auto *aboutActions = kobalt::ui::horizontalRow();
     aboutRows->addLayout(aboutActions);
@@ -199,11 +258,9 @@ AboutPage::AboutPage(QWidget *parent, std::function<void()> manageUpdates) : QWi
     aboutRows->addSpacing(ui::px(12));
     auto *credit = new AuthorCredit(this);
     credit->setObjectName("aboutAuthorCredit");
-    ui::setTreeLook(credit, ui::looks::font(metrics::about::commitText));
+    ui::setTreeLook(credit, ui::looks::font(metrics::about::creditText));
     aboutRows->addWidget(credit, 0, Qt::AlignHCenter);
     ui::setTreeLook(version, ui::looks::font(chrome::labelText));
-    commit->setFont(ui::chromeFont(metrics::about::commitText));
-    ui::setTreeLook(commit, ui::looks::font(metrics::about::commitText).typeface(ui::Face::Chrome));
     ui::setLook(acknowledgmentsButton, ui::looks::outlined().size(chrome::labelText));
 }
 
@@ -212,210 +269,20 @@ QMetaObject::Connection AboutPage::onAcknowledgments(QObject *context, std::func
     return connect(acknowledgmentsButton, &QPushButton::clicked, context, std::move(open));
 }
 
-UpdateChannel updateChannelFromPreferences(const QJsonObject &preferences)
-{
-    const auto value = preferences.value("update_channel").toString();
-    if (value == "nightly")
-        return UpdateChannel::Nightly;
-    if (value == "stable" && UpdateSettingsModal::stableChannelAvailable())
-        return UpdateChannel::Stable;
-    return UpdateChannel::Beta;
-}
-
-UpdateChannelPreference updatePreferencesFor(std::function<QJsonObject()> read,
-                                             std::function<void(QString, QJsonValue)> write)
-{
-    return { [read] { return updateChannelFromPreferences(read()); },
-             [write](UpdateChannel channel) {
-                 write(QStringLiteral("update_channel"),
-                       channel == UpdateChannel::Nightly          ? QStringLiteral("nightly")
-                               : channel == UpdateChannel::Stable ? QStringLiteral("stable")
-                                                                  : QStringLiteral("beta"));
-             },
-             [read] { return read().value("automatic_update_checks").toBool(); },
-             [write](bool enabled) { write(QStringLiteral("automatic_update_checks"), enabled); } };
-}
-
-bool UpdateSettingsModal::stableChannelAvailable()
-{
-    const auto version = QStringLiteral(KOBALT_VERSION).mid(1);
-    const auto numbers = version.section('-', 0, 0).split('.');
-    return numbers.value(0).toInt() > 1
-            || (numbers.value(0).toInt() == 1
-                && (numbers.value(1).toInt() > 0 || numbers.value(2).toInt() > 0
-                    || !version.contains('-')));
-}
-
-ui::ChoiceModal *makeUpdateOffer(QWidget *parent, const QString &version)
-{
-    return new ui::ChoiceModal(parent, { version, strings::get("about.available_title"), {} },
-                               { strings::get("about.update_not_now"), "updateNotNow" },
-                               { strings::get("about.update_now"), "updateNow" });
-}
-
-void UpdateSettingsModal::showResult(ui::ModalOverlay *modal, QPushButton *focus)
-{
-    card()->hide();
-    modal->setPalette(card()->palette());
-    modal->setDimmed(false);
-    modal->dismissed = [this, modal] {
-        modal->hide();
-        modal->deleteLater();
-        card()->show();
-        setFocus();
-    };
-    modal->show();
-    modal->fitCard();
-    focus->setFocus();
-}
-
-UpdateSettingsModal::UpdateSettingsModal(QWidget *parent, CheckForUpdate check,
-                                         UpdateChannelPreference preference)
-    : ui::ModalOverlay(parent)
-{
-    setObjectName("updateSettings");
-    setDimmed(true);
-    setGeometry(parent->rect());
-    auto *panel = card();
-    panel->heading(strings::get("about.manage_updates"));
-    const auto addPickerRow = [this, panel](ui::ChoiceSheet picker, const char *name,
-                                            const QString &title, ui::ControlIcon icon) {
-        picker.overlay->setDimmed(false);
-        auto *row = ui::listAction(panel, panel->rows(), name, title, [this, picker] {
-            card()->hide();
-            ui::presentChoiceSheet(picker.overlay, picker.list);
-            picker.overlay->setFocus();
-        });
-        row->setIconVisible(true);
-        ui::buttonIcon(row, icon);
-        picker.overlay->dismissed = [this, picker] {
-            picker.overlay->hide();
-            card()->show();
-            setFocus();
-        };
-        return row;
-    };
-    const auto automaticTitle = strings::get("about.automatic_updates");
-    const auto schedule = ui::makeChoiceSheet(this, "automaticUpdateSchedule", automaticTitle);
-    auto *automatic =
-            addPickerRow(schedule, "automaticUpdateChecks", automaticTitle, ui::ControlIcon::Clock);
-    automatic->setRule(ui::Edges(Qt::TopEdge) | Qt::BottomEdge);
-    schedule.list->add("automaticUpdatesOff", strings::get("common.off"),
-                       strings::get("about.automatic_updates_off_detail"));
-    schedule.list->add("automaticUpdatesDaily", strings::get("about.daily"),
-                       strings::get("about.automatic_updates_detail"));
-    const bool enabled = preference.automatic && preference.automatic();
-    schedule.list->setCurrent(enabled ? 1 : 0);
-    automatic->setCaption(schedule.list->options().at(enabled ? 1 : 0)->text().toUpper());
-    schedule.list->chosen = [schedule, automatic, preference](int index) {
-        automatic->setCaption(schedule.list->options().at(index)->text().toUpper());
-        schedule.overlay->dismissed();
-        if (preference.setAutomatic
-            && (!preference.automatic || preference.automatic() != (index == 1)))
-            preference.setAutomatic(index == 1);
-    };
-    const auto channelTitle = strings::get("about.update_channel");
-    const auto picker = ui::makeChoiceSheet(this, "updateChannel", channelTitle);
-    auto *channelRow =
-            addPickerRow(picker, "updateChannels", channelTitle, ui::ControlIcon::Download);
-    auto *button = ui::listAction(panel, panel->rows(), "checkForUpdate",
-                                  strings::get("about.check_update_now"), [] { });
-    button->setIconVisible(true);
-    ui::buttonIcon(button, ui::ControlIcon::Refresh);
-    button->setChevron(false);
-    auto *done = ui::makeModalButton(panel, { strings::get("common.done"), "closeUpdateSettings" },
-                                     true);
-    panel->adaptiveActions({ done });
-    connect(done, &QPushButton::clicked, this, [this] {
-        if (dismissed)
-            dismissed();
-    });
-    selectedChannel = preference.read ? preference.read() : UpdateChannel::Beta;
-    const bool stableAvailable = stableChannelAvailable();
-    if (!stableAvailable && selectedChannel == UpdateChannel::Stable)
-        selectedChannel = UpdateChannel::Beta;
-    QVector<UpdateChannel> channels;
-    const auto addChannel = [&](UpdateChannel channel, const char *id, const char *key,
-                                const char *detail) {
-        const auto label = strings::get(key);
-        picker.list->add(id, label, strings::get(detail));
-        if (channel == selectedChannel) {
-            picker.list->setCurrent(channels.size());
-            channelRow->setCaption(label.toUpper());
-        }
-        channels.append(channel);
-    };
-    if (stableAvailable)
-        addChannel(UpdateChannel::Stable, "updateStable", "about.channel_stable",
-                   "about.channel_stable_detail");
-    addChannel(UpdateChannel::Beta, "updateBeta", "about.channel_beta",
-               "about.channel_beta_detail");
-    addChannel(UpdateChannel::Nightly, "updateNightly", "about.channel_nightly",
-               "about.channel_nightly_detail");
-    picker.list->chosen = [this, picker, channels, channelRow, preference](int index) {
-        picker.overlay->dismissed();
-        const auto channel = channels.at(index);
-        if (channel == selectedChannel)
-            return;
-        selectedChannel = channel;
-        channelRow->setCaption(picker.list->options().at(index)->text().toUpper());
-        fitCard();
-        if (preference.write)
-            preference.write(channel);
-    };
-    connect(button, &QPushButton::clicked, this, [this, check] {
-        const auto title = strings::get("about.check_update");
-        auto *checking =
-                new ui::NoticeModal(this, { strings::get("about.checking_update"), title, {} },
-                                    { strings::get("common.cancel"), "cancelUpdateCheck" });
-        showResult(checking, checking->primaryButton());
-        connect(checking->primaryButton(), &QPushButton::clicked, checking, checking->dismissed);
-        check(selectedChannel, UpdateCheckMode::Manual,
-              [guard = QPointer<UpdateSettingsModal>(this),
-               checking = QPointer<ui::NoticeModal>(checking),
-               title](QString label, std::function<void()> install) {
-                  if (!guard || !checking || !checking->isVisible())
-                      return;
-                  checking->hide();
-                  checking->deleteLater();
-                  if (!install) {
-                      auto *notice = new ui::NoticeModal(
-                              guard, { label, title, {} },
-                              { strings::get("common.ok"), "closeUpdateResult" });
-                      guard->showResult(notice, notice->primaryButton());
-                      connect(notice->primaryButton(), &QPushButton::clicked, notice,
-                              notice->dismissed);
-                      return;
-                  }
-                  auto *offer = makeUpdateOffer(guard, label);
-                  guard->showResult(offer, offer->secondaryButton());
-                  connect(offer->secondaryButton(), &QPushButton::clicked, offer, offer->dismissed);
-                  connect(offer->primaryButton(), &QPushButton::clicked, offer,
-                          [guard, offer, install] {
-                              offer->dismissed();
-                              if (guard && guard->dismissed)
-                                  guard->dismissed();
-                              install();
-                          });
-              });
-    });
-    fitCard();
-}
-
-int AboutPage::actionsTop() const
-{
-    return acknowledgmentsButton->mapTo(this, QPoint()).y();
-}
-
 QVector<int> AboutPage::pageStarts(int availableHeight) const
 {
     const int buildTop = buildStart->mapTo(this, QPoint()).y() - int(metrics::about::sectionGap);
-    const int actionsStart = actionsTop() - int(metrics::about::sectionGap);
+    const int actionsStart =
+            acknowledgmentsButton->mapTo(this, QPoint()).y() - int(metrics::about::sectionGap);
+    QVector<int> ends{ buildTop };
+    if (providersHeading)
+        ends.append(providersHeading->mapTo(this, QPoint()).y() - int(metrics::about::gap) / 2);
+    ends << actionsStart << height();
     QVector<int> starts{ 0 };
     int start = 0, previous = 0;
     // Keep the build lines together. The button and its credit also stay
     // together when they fit, just as they do in reader Settings.
-    for (int end : { buildTop, actionsStart, height() }) {
+    for (int end : ends) {
         if (end - start > availableHeight && previous > start) {
             start = previous;
             starts.append(start);
@@ -428,5 +295,4 @@ QVector<int> AboutPage::pageStarts(int availableHeight) const
     }
     return starts;
 }
-
 } // namespace kobalt

@@ -34,6 +34,7 @@
 #include "lvtypes.h"
 #include "lvplatform.h"
 #include "lvmemman.h"
+#include <limits.h>
 #include "lvstring.h"
 #include "lstridmap.h"
 #include "lvxml.h"
@@ -297,6 +298,8 @@ public:
     virtual void OnLoadFileStart( lString32 filename ) { CR_UNUSED(filename); }
     /// format detection finished
     virtual void OnLoadFileFormatDetected( doc_format_t /*fileFormat*/) { }
+    // Blaze: a reader that will repaginate the cached DOM can skip obsolete page records.
+    virtual bool CanReuseCachedPages( CRPropRef /*props*/ ) { return true; }
     /// file loading is finished successfully - drawCoveTo() may be called there
     virtual void OnLoadFileEnd() { }
     /// first page is loaded from file an can be formatted for preview
@@ -610,6 +613,12 @@ protected:
     int _styleIndex;
 
     LVStyleSheet  _ua_stylesheet; // user-agent stylesheet (set by frontend)
+    // Blaze: the text of _ua_stylesheet and all that its parsing depends on.
+    // Empty when the next setStyleSheet() has to parse.
+    lString8 _ua_stylesheet_key;
+public:
+    bool _media_size_checked = false; // set when a media condition reads a size
+protected:
     LVStyleSheet  _stylesheet;    // authors stylesheet, filled with document's stylesheet(s)
 
     LVHashTable<lUInt16, lUInt16> _fontMap; // style index to font index
@@ -1104,6 +1113,8 @@ public:
     void initNodeStyle(int docFragmentIdx=DOC_FRAGMENT_IDX_UNKNOWN);
     /// init render method for this node only (children should already have rend method set)
     void initNodeRendMethod();
+    // Blaze: -1 checks the ancestors at the time of the call.
+    void initNodeRendMethod(int hiddenParent);
     /// init render method for the whole subtree
     void initNodeRendMethodRecursive();
     /// init render method for the whole subtree
@@ -1326,6 +1337,13 @@ public:
     int renderFinalBlock( LFormattedTextRef & frmtext, RenderRectAccessor * fmt, int width,
                               BlockFloatFootprint * float_footprint=NULL,
                               int context_writing_mode=css_wm_inherit );
+    /// Blaze: like getAbsRect(), in the axes of the closest box with a crossing
+    /// writing mode. `box` is set to that box, or NULL when there is none.
+    void getBoxRect( lvRect & rect, bool inner, ldomNode *& box );
+    /// Blaze: converts a rectangle inside this node to absolute coordinates
+    void rectToAbs( lvRect & rect );
+    /// Blaze: converts an absolute point to coordinates inside this node
+    lvPoint pointFromAbs( lvPoint pt );
     /// formats final block again after change, returns true if size of block is changed
     bool refreshFinalBlock();
 #endif
@@ -1549,6 +1567,7 @@ public:
 
     /// sets user-agent style sheet, clears old content of css if arg replace is true
     void setStyleSheet( const char * css, bool replace );
+    lString8 stylesheetKey( const char * css );
 
 #if BUILD_LITE!=1
     /// apply document's stylesheet to element node
@@ -1858,25 +1877,45 @@ public:
 //#if BUILD_LITE!=1
     /// returns caret rectangle for pointer inside formatted document
     bool getRect(lvRect & rect, bool extended=false, bool adjusted=false, int * ctxFlags=NULL) const;
-    /// returns glyph rectangle for pointer inside formatted document considering paddings and borders
+    /// Blaze: like getRect(), in the axes of the closest box with a crossing writing mode
+    bool getBoxRect(lvRect & rect, bool extended, bool adjusted, int * ctxFlags, ldomNode *& box) const;
+    /// returns glyph rectangle for pointer inside formatted document
     /// (with adjusted=true, adjust for left and right side bearing of the glyph, for cleaner highlighting)
     /// (with ctxFlags, returns some context info about the char Bidi and edges)
     bool getRectEx(lvRect & rect, bool adjusted=false, int * ctxFlags=NULL) const { return getRect(rect, true, adjusted, ctxFlags); }
     /// returns coordinates of pointer inside formatted document
     lvPoint toPoint( bool extended=false ) const;
 //#endif
+    // Blaze: keep both counts when TOC targets alternate between two tags.
+    // The cursor belongs to one read-only walk of the document.
+    struct PathCursor {
+        struct Entry {
+            ldomNode * parent = NULL;
+            lUInt16 tag = 0;
+            int child = 0;
+            int before = 0;
+        };
+        Entry entries[2];
+        int last = 0;
+
+        Entry & forTag( ldomNode * parent, lUInt16 tag ) {
+            if ( entries[last].parent != parent || entries[last].tag != tag )
+                last = 1 - last;
+            return entries[last];
+        }
+    };
     /// converts to string
-    lString32 toString( XPointerMode mode = XPATH_USE_NAMES) {
+    lString32 toString( XPointerMode mode = XPATH_USE_NAMES, PathCursor * cursor = NULL ) {
         if( XPATH_USE_NAMES==mode ) {
             tinyNodeCollection* doc = (tinyNodeCollection*)_data->getDocument();
             if ( doc != NULL && doc->getDOMVersionRequested() >= DOM_VERSION_WITH_NORMALIZED_XPOINTERS )
-                return toStringV2();
+                return toStringV2(cursor);
             return toStringV1();
         }
         return toStringV2AsIndexes();
     }
     lString32 toStringV1(); // Using names, old, with boxing elements (non-normalized)
-    lString32 toStringV2(); // Using names, new, without boxing elements, so: normalized
+    lString32 toStringV2( PathCursor * cursor = NULL ); // Using names, new, without boxing elements, so: normalized
     lString32 toStringV2AsIndexes(); // Without element names, normalized (not used)
 
     /// returns XPath node text
@@ -2556,7 +2595,7 @@ public:
     /// we'll know the xpointer only later, mostly always the same xpointer as its first child)
     void setXPointer(ldomXPointer xp) { _position = xp; }
     /// returns position path
-    lString32 getPath();
+    lString32 getPath( ldomXPointer::PathCursor * cursor = NULL ); // Blaze: one cursor per TOC walk
     /// returns Y position
     int getY();
     /// returns page number
@@ -2816,6 +2855,9 @@ private:
     int _koblazeKeepEnd = -1;
     bool _koblazeKeepNext = false;
     bool _koblazeSliceKeepAfter = true;
+    // The lowest slice end that would let in a block that the last layout
+    // left out after its end. See koblazeSliceEndChangesLayout().
+    int _koblazeSliceNextEnd = INT_MAX;
     bool _koblazeDropEmptyPages = false;
     // Blaze: see setKoblazeDropBlankPages().
     bool _koblazeDropBlankPages = false;
@@ -2829,6 +2871,9 @@ private:
     // loaded document does not change, so each node is counted once.
     std::unordered_map<lUInt32, int> _koblazeTextLengths;
     std::unordered_map<lUInt32, std::vector<int> > _koblazeTextPrefixes;
+    // Blaze: the writing mode of each chapter in this layout, by data index.
+    // See koblazeChapterWritingMode().
+    std::unordered_map<lUInt32, int> _koblazeChapterWritingModes;
     // Blaze: original render method of each node changed by layout. An alternate
     // layout may have no record of these changes.
     std::unordered_map<lUInt32, lUInt8> _koblazeChangedMethods;
@@ -2876,7 +2921,8 @@ private:
         SerialBuf pages;
         DocFileHeader header;
         int elements, texts;
-        int sliceFirst, sliceLast, spineItemChars;
+        int sliceFirst, sliceLast, spineItemChars, sliceNextEnd;
+        bool sliceHasFloats;
         std::unordered_map<lUInt32, lUInt8> changedMethods;
         bool changedMethodsKnown;
         KoblazeSavedLayout(int pageBytes) : pages(pageBytes, false) {}
@@ -3000,6 +3046,10 @@ public:
         _koblazeSliceLast = last;
         _koblazeSliceKeepAfter = keepAfter;
     }
+    /// Blaze: false when a layout of the same slice up to `last` would lay
+    /// out the same blocks as the layout that was just made, because the
+    /// next block of the main flow starts after `last`.
+    bool koblazeSliceEndChangesLayout( int last ) const { return last >= _koblazeSliceNextEnd; }
     /// Blaze: leave out pages without height in the layouts that follow.
     /// See the comment in ldomDocument::render().
     void setKoblazeDropEmptyPages( bool drop ) { _koblazeDropEmptyPages = drop; }
@@ -3057,6 +3107,9 @@ public:
     bool koblazeTableEndsSliceAfter( ldomNode * node, int end );
     /// Blaze: for the layout only, true when the block is in the slice.
     bool koblazeEnterBlock( ldomNode * node, bool spineItem, bool container );
+    /// Blaze: blaze::chapterWritingMode(), found once in each layout. The layout
+    /// asks for it at the start of a chapter, before a slice hides any of its text.
+    int koblazeChapterWritingMode( ldomNode * chapter );
     lvdom_element_render_method koblazeSourceMethod( ldomNode * node, lvdom_element_render_method method ) const;
     /// Blaze: for the layout only, changes the layout method of a node and
     /// records the method it had, for koblazeRelayout().
@@ -3340,6 +3393,12 @@ class ldomElementWriter
     bool _bodyEnterCalled;
     int _pseudoElementAfterChildIndex;
     int _depth; // Blaze: 0 for the root writer
+#if BUILD_LITE!=1
+    // Scoped to this writer so neither a document nor a CSS scope shares a prior sibling.
+    lInt32 _paragraphIndex = 0;
+    unsigned long long _paragraphEpoch = 0;
+    css_style_ref_t _paragraphStyle;
+#endif
     lUInt32 _flags;
     lUInt32 getFlags();
     void updateTocItem();
@@ -3662,6 +3721,8 @@ public:
     static bool init( lString32 cacheDir, lvsize_t maxSize );
     /// close document cache manager
     static bool close();
+    /// Blaze: check the loaded index without touching the file or changing its access order.
+    static bool koblazeIndexed( lString32 filename, lUInt32 crc, lUInt32 docFlags );
     // Blaze: renameExisting() and removeObsolete() are not in upstream. They keep one
     // cache file per document.
     /// rename an already saved cache file when its checksum changes

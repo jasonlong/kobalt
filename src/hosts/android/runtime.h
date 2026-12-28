@@ -12,13 +12,18 @@ struct OpenRequest;
 }
 
 namespace kobalt::android {
+// With Open With, finish(true) transfers the copy to the Library. Until then
+// finish(false), Back or another picker request can discard the copy.
+using FinishImport = std::function<bool(bool accept)>;
+using BookOpened = std::function<void(QString, qint64, FinishImport)>;
 // Install on Qt's GUI thread. Delivery stops when owner is destroyed.
 // Book opens have a Library copy request ID, or zero for a document picked or shared externally.
-void setCallbacks(QObject *owner, std::function<void(QString, qint64)> openBook,
-                  std::function<void(int, int)> turnPage,
+void setCallbacks(QObject *owner, BookOpened openBook, std::function<void(int, int)> turnPage,
                   std::function<void(QString, QString)> folderChosen = {},
                   std::function<void(QSize, QMargins, int corner)> surfaceResized = {});
+QString syncFilename(const QString &path);
 void supersedeBookRequest();
+bool cancelPendingImport();
 void setPageButtonsAvailable(bool available);
 void setLibraryDark(bool dark);
 void activity(const char *method);
@@ -41,7 +46,6 @@ struct Battery
 };
 
 Battery battery();
-void showKeyboard();
 // Library folders are granted document trees, read through the activity.
 void releaseFolder(const QString &uri);
 QStringList resourceFolderLabels();
@@ -49,5 +53,4 @@ void chooseResourceFolder(int kind, bool clear);
 void configureOpeningResources(OpenRequest &request);
 void openLibraryBook(const QString &uri, const QString &destination, qint64 size, qint64 modified,
                      qint64 request);
-void hideKeyboard();
 } // namespace kobalt::android

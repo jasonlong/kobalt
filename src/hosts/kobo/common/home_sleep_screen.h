@@ -8,13 +8,15 @@
 #include "render/sleep_frame.h"
 #include "platform/api/window_presentation.h"
 #include <QObject>
+#include <QPointer>
+#include "battery_tracker.h"
 #include <functional>
 #include <memory>
 
 namespace kobalt::nickel {
 struct ReaderEnvironment;
 
-// Standalone Mode: Kobalt's own Library stands in for Nickel's last-read book.
+// While Kobalt Library is open, it supplies the last-read book.
 struct LibrarySleepSource
 {
     struct Book
@@ -39,6 +41,9 @@ class HomeSleepScreen final : public QObject
 {
 public:
     explicit HomeSleepScreen(storage::Paths paths, QObject *parent);
+    std::function<void(NativeBatteryStatus)> batteryChanged;
+    void observeActivity(std::function<void()> changed);
+    BatteryTracker::State activity() const;
     void remember(const sleep::Snapshot &, const QString &identity);
     void forget();
     void prepare(bool enabled, bool powerOff = false);
@@ -73,7 +78,7 @@ public:
     void present();
     // Drop the overlay while a sleep or tentative wake is in progress.
     void clearFrame();
-    // A completed wake or a different owner ends the current random status.
+    // A completed wake or a different owner ends the current status and orientation.
     void clear();
     // Waits for the background write of a remembered screen.
     void finishSave();
@@ -84,6 +89,9 @@ public:
 private:
     bool eventFilter(QObject *, QEvent *) override;
     void updateBattery();
+    void trackView(QWidget *widget, bool visible);
+    QPointer<QWidget> homeView, readerView, storeView;
+    std::function<void()> activityChanged;
     void privateFrame(bool powerOff, bool libraryLogo, const QJsonObject &bookState,
                       const QJsonObject &preferences, sleep::Snapshot source);
     QTimer bookChanges;
@@ -109,6 +117,7 @@ private:
     sleep::Design statusPick(const QJsonObject &preferences, bool powerOff);
     sleep::Design lastStatus = sleep::Design::Stock;
     bool statusChosen = false;
+    Qt::ScreenOrientation homeOrientation = Qt::PrimaryOrientation;
     void composeHome();
     void compose();
     std::unique_ptr<WindowPresentation> presentation;

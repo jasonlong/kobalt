@@ -1,5 +1,5 @@
 #include "support/diagnostics.h"
-#include "hosts/kobo/nickel-qt5/native_types.h"
+#include "native_types.h"
 #include "support/qt_compat.h"
 #include "reading/reading_bridge.h"
 #include "reading/word_estimates.h"
@@ -80,11 +80,11 @@ struct Api
             symbol<decltype(sendBookmark)>("_ZN19BookmarkSyncManager12sendBookmarkERK6Volume");
     // The size check validates Volume, but exports do not validate the
     // inspected calling conventions on a different firmware build.
-    bool archiveAvailable = native::publicationSource().available();
+    bool initializedOnGuiThread = native::onPublicationThread();
 
     bool ready() const
     {
-        return archiveAvailable
+        return initializedOnGuiThread
                 && QMetaType::sizeOf(QMetaType::type("Volume")) == int(sizeof(Volume)) && get
                 && values && device && dbName && tolino && connection && bookmark && status
                 && firstTime && percent && update && refresh && begin && end && manager
@@ -198,6 +198,45 @@ ReadingProgress NativeProgress::decode(const QVariantMap &row, QString *error) c
     return value;
 }
 
+void NativeProgress::requestBookmark(std::function<void(const ReadingProgress &)> receive)
+{
+    const auto &native = api();
+    const auto manager = symbol<QObject *(*)()>("_ZN13N3SyncManager14sharedInstanceEv");
+    const auto request = symbol<void (*)(QObject *, const Volume &)>(
+            "_ZN15SyncManagerBase11getBookmarkERK6Volume");
+    if (!manager || !request || !available() || deviceTransition()
+        || native.tolino(native.device()))
+        return;
+    auto *sync = manager();
+    auto *bookmarks = native.manager();
+    if (!sync || !bookmarks)
+        return;
+    const auto volume = native.get(book, native.dbName(native.device()));
+    if (native.values(&volume).value("ContentID").toString() != book
+        || !native.syncEligible(bookmarks, &volume))
+        return;
+    if (!bookmarkConnection)
+        bookmarkConnection = connect(sync, SIGNAL(bookmarkRequestSuccess(Volume)), this,
+                                     SLOT(receiveBookmark(Volume)));
+    if (!bookmarkConnection)
+        return;
+    bookmarkReply = std::move(receive);
+    request(sync, volume);
+}
+
+void NativeProgress::receiveBookmark(const Volume &volume)
+{
+    if (!bookmarkReply || deviceTransition())
+        return;
+    const auto reply = snapshot(api().values(&volume));
+    if (reply.book != book)
+        return;
+    // Opening and wake requests can overlap. Nickel labels replies by book only.
+    bookmarkReply(reply);
+    if (changeAvailable)
+        changeAvailable();
+}
+
 bool NativeProgress::markReading()
 {
     invalidatePoll();
@@ -215,7 +254,18 @@ bool NativeProgress::markReading()
                               { "FirstTimeReading", false },
                               { "ReadStateSynced", false },
                               { "HideFromHomePage", false } };
-    const bool saved = native.update(book, fields, { { "ContentID", book } }, db);
+    // updateFields sends volumeChanged even for identical values. Check the
+    // current row inside this transaction, since sync can run while we open.
+    bool unchanged = false;
+    if (!koboCloud && book.startsWith("file:///")) {
+        QSqlQuery query(native.connection(db, true));
+        query.prepare("SELECT 1 FROM content WHERE ContentID=? AND ContentType=6 "
+                      "AND ReadStatus=1 AND FirstTimeReading IN (0,'false') "
+                      "AND ReadStateSynced IN (0,'false') AND HideFromHomePage IN (0,'false')");
+        query.addBindValue(book);
+        unchanged = query.exec() && query.next();
+    }
+    const bool saved = unchanged || native.update(book, fields, { { "ContentID", book } }, db);
     if (!saved || !native.end(db, true)) {
         native.end(db, false);
         return false;

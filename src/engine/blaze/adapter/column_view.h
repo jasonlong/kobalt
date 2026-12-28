@@ -1,11 +1,21 @@
 #pragma once
 #include <lvdocview.h>
+#include "engine/blaze/extensions/page_spacing.h"
+#include <QRect>
 #include <QtGlobal>
 #include <algorithm>
 #include <memory>
 #include <vector>
 
 namespace kobalt {
+// CREngine gives (-1, -1) for a position without layout. A negative margin can
+// also place content above the first page, so the sign of y does not tell.
+inline bool hasLayout(const ldomXPointer &pointer)
+{
+    lvRect rect;
+    return !pointer.isNull() && pointer.getRect(rect);
+}
+
 // Keep CREngine's pagination at one column. Public page numbers refer to whole
 // screens, while source anchors remain the engine's original document positions.
 class ColumnView final : public LVDocView
@@ -40,16 +50,19 @@ public:
                 + (rightToLeft() ? columns - 1 - column : column) * (width + gutter);
     }
 
-    void setColumnSpacing(int pixels) { spacing = pixels; }
-
-    void setPageMargins(lvRect value)
+    // The area of the text, on the surface that drawColumn() draws to.
+    QRect textColumn() const
     {
-        margins = value;
-        Resize(viewportWidth, viewportHeight);
+        const int left = columns > 1 ? overflow : margins.left;
+        return { left, margins.top, columnWidth() - 2 * left,
+                 viewportHeight - margins.top - margins.bottom };
     }
 
-    void Resize(int w, int h)
+    void setColumnSpacing(int pixels) { spacing = pixels; }
+
+    void resizePage(int w, int h, lvRect value)
     {
+        margins = value;
         viewportWidth = w;
         viewportHeight = h;
         // Side margins belong to the screen; spacing separates the text columns.
@@ -78,9 +91,21 @@ public:
     void groupColumns(bool separateFlows, bool chapterStartsSpread)
     {
         screenStarts.clear();
+        auto *pages = getPageList();
+        // Check the finished layout once. For nonnegative heights and ordered
+        // page ends, the first end past y is FindNearestPage(y, 0).
+        orderedPageEnds = pages->length() > 0;
+        int previousEnd = 0;
+        for (int i = 0; i < pages->length(); ++i) {
+            const auto *page = pages->get(i);
+            if (page->height < 0 || page->start + page->height < previousEnd) {
+                orderedPageEnds = false;
+                break;
+            }
+            previousEnd = page->start + page->height;
+        }
         if (columns == 1 || (!separateFlows && !chapterStartsSpread))
             return;
-        auto *pages = getPageList();
         separateFlows = separateFlows && pages->hasNonLinearFlows();
         const auto startsChapter = chapterStartsSpread ? chapterColumns() : std::vector<bool>();
         if (!separateFlows && startsChapter.empty())
@@ -176,6 +201,22 @@ public:
         const int page = LVDocView::getBookmarkPage(pointer, true);
         return internal ? page : screenOfColumn(page);
     }
+
+    // On an existing layout, keep an unplaced anchor distinct from page zero.
+    // getBookmarkPage() would look up the same coordinates a second time.
+    int placedColumn(const ldomXPointer &pointer)
+    {
+        lvRect rect;
+        if (pointer.isNull() || !pointer.getRect(rect))
+            return -1;
+        const int y = qMax(0, rect.top);
+        auto *pages = getPageList();
+        if (!orderedPageEnds)
+            return pages->FindNearestPage(y, 0);
+        return qMin(pages->length() - 1, blaze::spacingPage(*pages, 0, y));
+    }
+
+    int placedPage(const ldomXPointer &pointer) { return screenOfColumn(placedColumn(pointer)); }
 
     int getPageFlow(int page) { return LVDocView::getPageFlow(firstColumn(page)); }
 
@@ -305,8 +346,7 @@ private:
         auto *pages = getPageList();
         std::vector<bool> starts(pages->length());
         auto mark = [&](const ldomXPointer &anchor) {
-            const int y = anchor.isNull() ? -1 : anchor.toPoint().y;
-            const int column = y < 0 ? -1 : pages->FindNearestPage(y, 0);
+            const int column = placedColumn(anchor);
             // Use the actual split chosen by the paginator. Ignore ordinary
             // page overflow, including headings that happen to wrap to the top.
             if (column <= 0 || column >= pages->length() || starts[column]
@@ -362,6 +402,7 @@ private:
     }
 
     std::vector<int> screenStarts;
+    bool orderedPageEnds = false;
     int columns = 1, width = 1, gutter = 0, spacing = 0, overflow = 0;
     bool hangingPunctuation = false;
     int viewportWidth = 1, viewportHeight = 1, sideMargin = 0;

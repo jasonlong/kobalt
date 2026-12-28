@@ -1,4 +1,6 @@
 #include "suite.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/options/described_option.h"
 #include "ui/style/widget_theme.h"
 
 #include "fixture.h"
@@ -120,6 +122,53 @@ void DesktopTests::searchScopeAfterNavigation()
     }
 }
 
+// Checks that reopened search results show the page numbers of a new layout.
+void DesktopTests::searchPagesFollowLayout()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    auto *reader = fixture.window.readerWindow();
+    fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(0);
+    QTRY_VERIFY(reader->readyForPresentation());
+    const auto openSearch = [&] {
+        if (!fixture.visible("readingMenuSearchOpen"))
+            QVERIFY(fixture.press("readingPage"));
+        QVERIFY(fixture.press("readingMenuSearchOpen"));
+        QTRY_VERIFY(fixture.visible("searchQuery"));
+    };
+    openSearch();
+    auto *query = qobject_cast<QLineEdit *>(fixture.widget("searchQuery"));
+    auto *status = qobject_cast<QLabel *>(fixture.widget("searchStatus"));
+    QVERIFY(query && status);
+    const auto search = [&] {
+        query->setText("direction");
+        QVERIFY(fixture.press("searchSubmit"));
+        QTRY_VERIFY(status->text() != strings::get("search_panel.searching"));
+        QTRY_VERIFY(fixture.visible("searchResult1") && fixture.searchResultsReady());
+    };
+    const auto shown = [&] { return fixture.widget("searchResult1")->accessibleName(); };
+    search();
+    const auto before = shown();
+    QVERIFY(fixture.press("searchBack"));
+    QTRY_VERIFY(!fixture.visible("search"));
+    openSearch();
+    QVERIFY(fixture.press("searchPreviousResults"));
+    QTRY_VERIFY(fixture.visible("searchResult1") && fixture.searchResultsReady());
+    QCOMPARE(shown(), before);
+    fixture.window.resize(700, 600);
+    QTRY_VERIFY(reader->readyForPresentation());
+    QTRY_VERIFY(fixture.searchResultsReady());
+    QTRY_VERIFY(shown() != before);
+    const auto updated = shown();
+    // A new search gives the same numbers.
+    query->setText({});
+    search();
+    QCOMPARE(shown(), updated);
+}
+
 // Checks held links: the selection menu, the footnote panel and its refresh, a passage jump and return, and the website prompt.
 void DesktopTests::links_data()
 {
@@ -129,9 +178,21 @@ void DesktopTests::links_data()
 void DesktopTests::links()
 {
     QFETCH(bool, dark);
-    Fixture fixture(dark);
+    QVector<QUrl> urls;
+    QVector<BrowserMode> modes;
+    Fixture fixture(dark, false, false, true, false, false, [&](ReaderHostServices &services) {
+        services.integrations.browserAvailable = [] { return true; };
+        services.integrations.openBrowser = [&](const QUrl &url, QWidget *, BrowserMode mode) {
+            urls.append(url);
+            modes.append(mode);
+            return urls.size() == 2;
+        };
+    });
     QVERIFY(fixture.prepared);
-    QVERIFY(writeBook(fixture.directory.path(), "links.epub", test::linkBook()));
+    auto content = test::linkBook();
+    content["OEBPS/first.xhtml"].replace("https://example.org/book",
+                                         "https://example.org/a%20book?name=A%26B&amp;part=2#note");
+    QVERIFY(writeBook(fixture.directory.path(), "links.epub", content));
     const auto path = fixture.directory.path() + "/links.epub";
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
     fixture.window.openBook(path);
@@ -200,8 +261,6 @@ void DesktopTests::links()
         QVERIFY(reference.x() >= 0);
         QVERIFY(fixture.hold(page, reference));
         QTRY_VERIFY(fixture.visible("linkPanel"));
-        if (!fixture.visible("linkOpen"))
-            QVERIFY(fixture.press("linkResize"));
         QVERIFY(fixture.press("linkOpen"));
         QTRY_VERIFY(!fixture.state().value("busy").toBool()
                     && fixture.state().value("position") != origin);
@@ -227,16 +286,117 @@ void DesktopTests::links()
     QCOMPARE(fixture.state().value("position"), origin);
     if (fixture.visible("readingMenuControlsTop"))
         QVERIFY(fixture.press("readingPage"));
+    // The same passage now opens in a card on both tap and Follow link.
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QVERIFY(fixture.press("settingsControls"));
+    QVERIFY(revealSettingsOption(fixture, "settingsFootnoteDetection"));
+    auto *detection =
+            dynamic_cast<ui::CaptionButton *>(fixture.widget("settingsFootnoteDetection"));
+    QVERIFY(detection);
+    auto *rows = detection->parentWidget()->layout();
+    QCOMPARE(rows->indexOf(detection), rows->indexOf(fixture.widget("settingsTappableLinks")) + 1);
+    QCOMPARE(detection->caption(), strings::get("settings.footnote_detection_standard").toUpper());
+    QVERIFY(fixture.press("settingsFootnoteDetection"));
+    QTRY_VERIFY(fixture.visible("settingsFootnoteDetection_more"));
+    const auto *standard = dynamic_cast<ui::DescribedOption *>(
+            fixture.widget("settingsFootnoteDetection_standard"));
+    const auto *more =
+            dynamic_cast<ui::DescribedOption *>(fixture.widget("settingsFootnoteDetection_more"));
+    QVERIFY(standard && more && standard->isChecked() && !more->isChecked());
+    for (const auto *option : { standard, more }) {
+        QVERIFY(option->presentation().indicator == ui::DescribedOption::Indicator::Radio);
+        QVERIFY(!option->descriptionText().isEmpty());
+    }
+    QVERIFY(fixture.press("settingsFootnoteDetection_more"));
+    QTRY_VERIFY(!fixture.visible("settingsFootnoteDetectionPopup"));
+    QCOMPARE(detection->caption(), strings::get("settings.footnote_detection_more").toUpper());
+    QVERIFY(fixture.press("settingsClose"));
+    QTRY_VERIFY(!fixture.visible("settingsPanel"));
+    QTRY_VERIFY(storage::readJson(fixture.paths.preferences())
+                        .value(appearance::moreFootnotesKey)
+                        .toBool());
+    if (fixture.visible("readingMenuControlsTop"))
+        QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.click(page, passage));
+    QTRY_VERIFY(fixture.visible("linkPanel"));
+    QCOMPARE(fixture.state().value("position"), origin);
+    QVERIFY(fixture.press("linkClose"));
+    QTRY_VERIFY(!fixture.visible("linkPanel"));
+    QVERIFY(fixture.hold(page, passage));
+    QTRY_VERIFY(fixture.visible("linkPanel"));
+    QCOMPARE(fixture.state().value("position"), origin);
+    QVERIFY(fixture.press("linkOpen"));
+    QTRY_VERIFY(!fixture.state().value("busy").toBool()
+                && fixture.state().value("position") != origin);
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("scrubberReturn"));
+    QVERIFY(fixture.press("scrubberReturn"));
+    QTRY_COMPARE(fixture.state().value("position"), origin);
+    if (!fixture.visible("readingMenuControlsTop"))
+        QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QVERIFY(fixture.press("settingsControls"));
+    QVERIFY(revealSettingsOption(fixture, "settingsFootnoteDetection"));
+    QVERIFY(fixture.press("settingsFootnoteDetection"));
+    QTRY_VERIFY(fixture.visible("settingsFootnoteDetection_more"));
+    QVERIFY(qobject_cast<QCheckBox *>(fixture.widget("settingsFootnoteDetection_more"))
+                    ->isChecked());
+    QVERIFY(fixture.press("settingsFootnoteDetection_standard"));
+    QTRY_VERIFY(!fixture.visible("settingsFootnoteDetectionPopup"));
+    QVERIFY(fixture.press("settingsClose"));
+    QTRY_VERIFY(!fixture.visible("settingsPanel"));
+    QTRY_VERIFY(!storage::readJson(fixture.paths.preferences())
+                         .value(appearance::moreFootnotesKey)
+                         .toBool());
+    if (fixture.visible("readingMenuControlsTop"))
+        QVERIFY(fixture.press("readingPage"));
+    const auto missing = fixture.linkPoint(path, "missing passage");
+    QVERIFY(missing.x() >= 0);
+    QVERIFY(fixture.hold(page, missing));
+    QTRY_VERIFY(fixture.visible("sectionConfirmation"));
+    QCOMPARE(fixture.state().value("position"), origin);
+    QVERIFY(fixture.press("sectionCancel"));
+    QTRY_VERIFY(!fixture.visible("sectionConfirmation"));
+    QCOMPARE(fixture.state().value("position"), origin);
+    QVERIFY(fixture.hold(page, missing));
+    QTRY_VERIFY(fixture.visible("sectionConfirmation"));
+    QVERIFY(fixture.press("sectionGo"));
+    QTRY_VERIFY(!fixture.visible("sectionConfirmation") && !fixture.state().value("busy").toBool()
+                && fixture.state().value("position") != origin);
+    QVERIFY(fixture.linkPoint(path, "Return through a link").x() >= 0);
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("scrubberReturn"));
+    QVERIFY(fixture.press("scrubberReturn"));
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(fixture.state().value("position"), origin);
+    if (fixture.visible("readingMenuControlsTop"))
+        QVERIFY(fixture.press("readingPage"));
     const auto website = fixture.linkPoint(path, "website");
     QVERIFY(website.x() >= 0);
     QVERIFY(fixture.hold(page, website));
     QTRY_VERIFY(fixture.visible("browserConfirmation"));
     QVERIFY(!fixture.widget("linkActions"));
     QCOMPARE(fixture.state().value("position"), origin);
-    // Cancel through the actual reader. External browser dispatch is
-    // checked separately by the component's controlled browser service.
+    // Cancel never calls the host. A failed launch leaves the confirmation available for retry.
     QVERIFY(fixture.press("linkNo"));
     QTRY_VERIFY(!fixture.visible("browserConfirmation"));
+    QCOMPARE(fixture.state().value("position"), origin);
+    QVERIFY(urls.isEmpty());
+    QVERIFY(fixture.hold(page, website));
+    QTRY_VERIFY(fixture.visible("browserConfirmation"));
+    // The hidden footnote panel also has a linkOpen button.
+    auto *confirm = fixture.widget("browserConfirmation")->findChild<QPushButton *>("linkOpen");
+    QVERIFY(confirm && fixture.click(confirm));
+    QTRY_VERIFY(fixture.visible("browserError"));
+    QCOMPARE(urls.size(), 1);
+    QCOMPARE(urls.first().toEncoded(),
+             QByteArray("https://example.org/a%20book?name=A%26B&part=2#note"));
+    QVERIFY(fixture.click(confirm));
+    QTRY_VERIFY(!fixture.visible("browserConfirmation"));
+    QCOMPARE(urls.size(), 2);
+    QCOMPARE(urls.last(), urls.first());
+    QCOMPARE(modes, (QVector<BrowserMode>{ BrowserMode::Modal, BrowserMode::Modal }));
     QCOMPARE(fixture.state().value("position"), origin);
 }
 
@@ -272,14 +432,20 @@ void DesktopTests::footnoteHighlightShapes()
 
 void DesktopTests::linkDiscoveryStrip_data()
 {
-    bookmarks_data();
+    QTest::addColumn<bool>("dark");
+    QTest::addColumn<int>("preset");
+    QTest::newRow("light") << false << 1;
+    QTest::newRow("dark") << true << 1;
+    QTest::newRow("phone") << false << 3;
 }
 
 void DesktopTests::linkDiscoveryStrip()
 {
     QFETCH(bool, dark);
+    QFETCH(int, preset);
     Fixture fixture(dark);
     QVERIFY(fixture.prepared);
+    selectPreview(fixture, preset);
     auto chrome = headerfooter::presetLayout(headerfooter::Preset::Default);
     chrome.headerEnabled = chrome.footerEnabled = chrome.progressBar = false;
     auto saved = storage::readJson(fixture.paths.preferences());
@@ -341,14 +507,22 @@ void DesktopTests::linkDiscoveryStrip()
         QVERIFY(fixture.press("scrubberLinks"));
         QTRY_VERIFY(fixture.visible("linkDiscovery"));
         auto *bar = fixture.widget("linkDiscovery");
-        auto *hint = fixture.widget("linkDiscoveryHint");
-        auto *exit = fixture.widget("linkDiscoveryExit");
+        auto *hint = qobject_cast<QLabel *>(fixture.widget("linkDiscoveryHint"));
+        auto *exit = qobject_cast<QLabel *>(fixture.widget("linkDiscoveryExit"));
         QVERIFY(hint && exit && hint->isVisible() && exit->isVisible());
         const auto bounds = bar->parentWidget()->rect();
         QCOMPARE(bar->geometry(),
                  QRect(0, top ? 0 : bounds.height() - height, bounds.width(), height));
         QCOMPARE(hint->font().pixelSize(), pixels);
         QCOMPARE(exit->font().pixelSize(), pixels);
+        QCOMPARE(exit->text(), strings::get("reader.tap_elsewhere_to_exit").toUpper());
+        QVERIFY(ui::interfaceTextWidth(exit->text(), exit->font()) <= exit->width());
+        QVERIFY(ui::interfaceTextWidth(hint->text(), hint->font()) <= hint->width());
+        if (!top) {
+            const auto key =
+                    preset == 3 ? "reader.tap_revealed_link_short" : "reader.tap_revealed_link";
+            QCOMPARE(hint->text(), strings::get(key).toUpper());
+        }
         QCOMPARE(hint->palette().color(QPalette::WindowText),
                  bar->parentWidget()->palette().color(QPalette::WindowText));
         QVERIFY(bar->testAttribute(Qt::WA_TransparentForMouseEvents));
@@ -460,8 +634,9 @@ void DesktopTests::revealedLinkPress()
     QCOMPARE(taps, 2);
     page.revealLinks({});
     QTest::mousePress(&page, Qt::LeftButton, Qt::NoModifier, at);
-    QTRY_COMPARE(holds, 1);
+    finishPageHold(&page);
     QTest::mouseRelease(&page, Qt::LeftButton, Qt::NoModifier, at);
+    QCOMPARE(holds, 1);
 }
 
 // Checks footnote hit targets: circular boundaries, overlapping targets, exact-link priority and disabled modes.
@@ -544,6 +719,9 @@ void DesktopTests::directLinkFeedback()
     });
     Fixture fixture(false);
     QVERIFY(fixture.prepared);
+    auto preferences = storage::readJson(fixture.paths.preferences());
+    preferences["annotation_interaction"] = "quick";
+    QVERIFY(storage::writeJson(fixture.paths.preferences(), preferences));
     auto files = test::linkBook();
     files["OEBPS/first.xhtml"].replace("<p>Visit a <a", "<p style='text-align:center'>Visit a <a");
     files["OEBPS/first.xhtml"].replace(" ops:type='noteref'", "");
@@ -576,6 +754,20 @@ void DesktopTests::directLinkFeedback()
     QCOMPARE(page->snapshot().pixel(note), beforeNote.pixel(note));
     QTRY_VERIFY(fixture.visible("linkPanel"));
     QVERIFY(page->snapshot().pixel(note) != beforeNote.pixel(note));
+    QVERIFY(fixture.press("linkClose"));
+    QTRY_VERIFY(!fixture.visible("linkPanel"));
+    latePageTap(page, note);
+    QTRY_VERIFY(fixture.visible("linkPanel"));
+
+    // The same delayed tap on exposed paper only dismisses the footnote.
+    auto *reader = fixture.window.readerWindow();
+    const QPoint outside(page->width() * 3 / 4, page->height() * 3 / 4);
+    QCOMPARE(reader->childAt(page->mapTo(reader, outside)), page);
+    latePageTap(page, outside);
+    QTRY_VERIFY(!fixture.visible("linkPanel"));
+    QVERIFY(!fixture.visible("readingMenuControlsTop"));
+    QVERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(fixture.state().value("position"), openedState.value("position"));
 }
 
 // Checks the direct link-tap choices: footnote and website routing, target sizes, page-tap priority and link reveal.

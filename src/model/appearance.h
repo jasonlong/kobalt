@@ -6,6 +6,10 @@
 namespace kobalt {
 inline constexpr auto defaultFontFace = "Libron";
 inline constexpr int defaultLineSpacing = 150;
+// Saved values can always use the full range. The Text panel offers less than
+// normalMinimumLineSpacing only with appearance::fineTypographyKey on.
+inline constexpr int minimumLineSpacing = 80;
+inline constexpr int normalMinimumLineSpacing = 100;
 inline constexpr int maximumLineSpacing = 300;
 inline constexpr int defaultVariableFontWeight = 450;
 inline constexpr int defaultColumnSpacingPercent = 150;
@@ -17,7 +21,7 @@ inline constexpr std::array<const char *, 3> fallbackFontKeys{ "serif_font_face"
 
 // The saved settings that decide how the book is laid out and drawn. A
 // retained layout is reused only when all of them match.
-inline constexpr std::array<const char *, 44> keys{ "line_spacing_version",
+inline constexpr std::array<const char *, 48> keys{ "line_spacing_version",
                                                     "font_pixels",
                                                     "line_spacing",
                                                     "paragraph_spacing",
@@ -60,6 +64,10 @@ inline constexpr std::array<const char *, 44> keys{ "line_spacing_version",
                                                     "word_spacing",
                                                     "justification_tracking",
                                                     "hanging_punctuation",
+                                                    "ruled_lines",
+                                                    "ruled_lines_shade",
+                                                    "ruled_lines_width",
+                                                    "ruled_lines_offset",
                                                     "widows_orphans" };
 
 // Copies every appearance key from `from` into `to`. A key that `from` does

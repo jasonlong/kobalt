@@ -5,6 +5,8 @@
 #include "lvtinydom.h"
 #include "fb2def.h"
 #include "lvpagesplitter.h"
+#include "vertical/vertical_boxes.h"
+#include <algorithm>
 
 lvdom_element_render_method ldomDocument::koblazeSourceMethod( ldomNode * node, lvdom_element_render_method method ) const
 {
@@ -60,6 +62,8 @@ bool ldomDocument::koblazeSaveLayout()
     saved->sliceFirst = _koblazeSliceFirst;
     saved->sliceLast = _koblazeSliceLast;
     saved->spineItemChars = _koblazeSpineItemChars;
+    saved->sliceNextEnd = _koblazeSliceNextEnd;
+    saved->sliceHasFloats = _koblazeSliceHasFloats;
     saved->changedMethods = _koblazeChangedMethods;
     saved->changedMethodsKnown = _koblazeChangedMethodsKnown;
     _koblazeSavedLayout = std::move(saved);
@@ -88,6 +92,8 @@ bool ldomDocument::koblazeRestoreLayout( LVRendPageList * pages )
     _koblazeSliceFirst = saved->sliceFirst;
     _koblazeSliceLast = saved->sliceLast;
     _koblazeSpineItemChars = saved->spineItemChars;
+    _koblazeSliceNextEnd = saved->sliceNextEnd;
+    _koblazeSliceHasFloats = saved->sliceHasFloats;
     _pagesData.swap(saved->pages);
     _hdr = saved->header;
     _nodeStyleHash = 0;
@@ -199,6 +205,16 @@ bool ldomDocument::koblazeTableEndsSliceAfter( ldomNode * node, int end )
             && end + koblazeTextLength(next) == _koblazeSliceFirst;
 }
 
+int ldomDocument::koblazeChapterWritingMode( ldomNode * chapter )
+{
+    const auto found = _koblazeChapterWritingModes.find( chapter->getDataIndex() );
+    if ( found != _koblazeChapterWritingModes.end() )
+        return found->second;
+    const int mode = blaze::chapterWritingMode( chapter );
+    _koblazeChapterWritingModes.emplace( chapter->getDataIndex(), mode );
+    return mode;
+}
+
 // lvrend.cpp: the page-break-after of a block, through the containers it
 // ends.
 css_page_break_t getPageBreakAfter( ldomNode * el );
@@ -236,6 +252,17 @@ bool ldomDocument::koblazeEnterBlock( ldomNode * node, bool spineItem, bool cont
             && start == _koblazeKeepEnd
             && ( _koblazeKeepNext || ( !node->getStyle().isNull()
                                        && node->getStyle()->page_break_before == css_pb_avoid ) );
+    // The end of the slice at which a block that is left out comes in: a
+    // block with text when the end is after its start, an empty one at it.
+    const auto leaveOut = [&] {
+        if ( start >= _koblazeSliceLast )
+            _koblazeSliceNextEnd = std::min( _koblazeSliceNextEnd, start + (length > 0 ? 1 : 0) );
+        return false;
+    };
+    // A block that is only here to keep the last one in place can bring in
+    // the block after it once the slice ends inside it.
+    if ( keptWithLast )
+        _koblazeSliceNextEnd = std::min( _koblazeSliceNextEnd, start + 1 );
     if ( container ) {
         if ( keptWithLast )
             return true;
@@ -260,7 +287,7 @@ bool ldomDocument::koblazeEnterBlock( ldomNode * node, bool spineItem, bool cont
             return true;
     }
     if ( container )
-        return false;
+        return leaveOut();
     const bool inside = keptWithLast
             || ( length > 0 ? start >= _koblazeSliceFirst && start < _koblazeSliceLast
                             : koblazeEmptyBlockInSlice(start) );
@@ -280,7 +307,7 @@ bool ldomDocument::koblazeEnterBlock( ldomNode * node, bool spineItem, bool cont
     if ( !inside && !_koblazeFirstBlock && _koblazeSliceFirst > 0 && length > 0
             && start + length < _koblazeSliceFirst && koblazeTableEndsSliceAfter(node, start + length) )
         return true;
-    return inside;
+    return inside || leaveOut();
 }
 
 // Layout snapshots live only as long as their document. They retain immutable

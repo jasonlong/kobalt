@@ -24,6 +24,11 @@
 #include "../include/lvrend.h"   // for -cr-only-if:
 #include "../../extensions/vertical/lvlogical.h"
 
+// A selector or declaration that inspects more than the element attributes
+// and ancestors invalidates sibling reuse even when its condition fails.
+thread_local unsigned long long blazeStyleHazard = 0;
+thread_local unsigned long long blazeIdHazard = 0;
+
 // define to dump all tokens
 //#define DUMP_CSS_PARSING
 
@@ -173,12 +178,19 @@ enum css_decl_code {
     cssd_writing_mode2, // -webkit-writing-mode (vendor-prefixed alias used by many EPUBs)
     cssd_writing_mode3, // -epub-writing-mode (legacy EPUB alias)
     cssd_text_orientation,
+    cssd_text_orientation2,
+    cssd_text_orientation3,
     cssd_text_combine_upright,
     cssd_text_combine_upright2,
     cssd_text_combine_upright3,
+    cssd_text_combine_upright4,
+    cssd_text_combine_upright5,
     cssd_text_emphasis,
     cssd_text_emphasis2,
     cssd_text_emphasis3,
+    cssd_text_emphasis_style,
+    cssd_text_emphasis_style2,
+    cssd_text_emphasis_style3,
     cssd_visibility,
     cssd_line_break,
     cssd_line_break2,
@@ -345,12 +357,19 @@ static const char * css_decl_name[] = {
     "-webkit-writing-mode",
     "-epub-writing-mode",
     "text-orientation",
+    "-webkit-text-orientation",
+    "-epub-text-orientation",
     "text-combine-upright",
     "-epub-text-combine",
     "-webkit-text-combine",
+    "-epub-text-combine-horizontal",
+    "-webkit-text-combine-upright",
     "text-emphasis",
     "-webkit-text-emphasis",
     "-epub-text-emphasis",
+    "text-emphasis-style",
+    "-webkit-text-emphasis-style",
+    "-epub-text-emphasis-style",
     "visibility",
     "line-break",
     "-epub-line-break",
@@ -2432,6 +2451,8 @@ protected:
             return;
         }
         // Property known, parse value and check
+        if ( doc && name <= css_atmedia_max_device_aspect_ratio )
+            doc->_media_size_checked = true; // Blaze: see lxmlDocBase::setStyleSheet()
         switch ( name ) {
             case css_atmedia_width:
             case css_atmedia_min_width:
@@ -5092,8 +5113,10 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                         accept_fit_content = true;
                     css_length_t len;
                     // -cr-special, only accepted with padding-left and padding-right
+                    // Blaze: and with their logical equivalents, which html5.css uses.
                     bool accept_cr_special = false;
-                    if ( prop_code==cssd_padding_left || prop_code==cssd_padding_right )
+                    if ( prop_code==cssd_padding_left || prop_code==cssd_padding_right ||
+                            prop_code==cssd_padding_inline_start || prop_code==cssd_padding_inline_end )
                         accept_cr_special = true;
                     if ( parse_number_value( decl, len, accept_percent, accept_negative, accept_auto, accept_none, accept_normal, accept_unspecified, false, accept_cr_special, accept_fit_content, is_font_size) ) {
                         buf<<(lUInt32) (prop_code | importance | parse_important(decl));
@@ -5775,12 +5798,17 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                     n = n == css_wm_horizontal_tb ? css_wmw_none : css_wmw_unsupported;
                 break;
             case cssd_text_orientation:
+            case cssd_text_orientation2: // -webkit-text-orientation
+            case cssd_text_orientation3: // -epub-text-orientation
+                prop_code = cssd_text_orientation;
                 IF_g_SET_n_AND_break(true, css_to_inherit, css_to_mixed);
                 n = parse_name( decl, css_to_names, -1 );
                 break;
             case cssd_text_combine_upright:
             case cssd_text_combine_upright2: // -epub-text-combine
             case cssd_text_combine_upright3: // -webkit-text-combine
+            case cssd_text_combine_upright4: // -epub-text-combine-horizontal
+            case cssd_text_combine_upright5: // -webkit-text-combine-upright
                 prop_code = cssd_text_combine_upright;
                 IF_g_SET_n_AND_break(false, css_tcu_none, css_tcu_none);
                 // -epub-text-combine / -webkit-text-combine: "horizontal" maps to "all".
@@ -5808,6 +5836,9 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
             case cssd_text_emphasis:
             case cssd_text_emphasis2: // -webkit-text-emphasis
             case cssd_text_emphasis3: // -epub-text-emphasis
+            case cssd_text_emphasis_style:
+            case cssd_text_emphasis_style2: // -webkit-text-emphasis-style
+            case cssd_text_emphasis_style3: // -epub-text-emphasis-style
                 // text-emphasis shorthand: parse style keywords, skip color
                 // Stores only the style (color support omitted for simplicity)
                 prop_code = cssd_text_emphasis;
@@ -5826,6 +5857,10 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                     }
                     int shape = parse_name( decl, css_tes_shape_names, -1 );
                     if ( shape >= 0 ) {
+                        // The modifier can also follow the shape.
+                        skip_spaces(decl);
+                        if ( substr_icompare("open", decl) )
+                            is_open = true;
                         // shape: 0=dot 1=circle 2=sesame 3=double-circle 4=triangle
                         // filled: css_tes_filled_dot=1, open: css_tes_open_dot=2
                         n = 1 + shape * 2 + (is_open ? 1 : 0);
@@ -6033,6 +6068,15 @@ static void apply_cr_apply_func( cr_apply_func_t apply_func, css_style_rec_t * s
                 // setting the element's 'font-family' property to the attribute's value"
                 // As our handling of font-family is a bit complex, just handle it as if
                 // we were parsing a style= content with it.
+                // Blaze: a legacy face hint can only set the family list.
+                for ( int i = 0; i < value.length(); i++ ) {
+                    if ( value[i] == ';' || value[i] == '{' || value[i] == '}' ) {
+                        value.limit(i);
+                        break;
+                    }
+                }
+                if ( value.empty() )
+                    break;
                 value = cs32("{font-family:") + value + "}";
                 lString8 value8 = UnicodeToUtf8(value);
                 const char * cvalue8 = value8.c_str();
@@ -6325,21 +6369,16 @@ static css_length_t read_length( int * &data )
     return len;
 }
 
-// Logical declarations are resolved while applying a rule.  The current
-// style may still carry the inherited marker, so look through the DOM just as
-// the renderer does before choosing the physical storage side.
+// Logical declarations are resolved while applying a rule.  The current style may
+// still carry the inherited marker. The finished style of the parent has its mode.
 static CSSLogical getLogicalAxes(const css_style_rec_t * style, const ldomNode * node)
 {
     css_writing_mode_t writing_mode = style->writing_mode;
-    if (writing_mode == css_wm_inherit) {
-        for (const ldomNode * parent = node ? node->getParentNode() : NULL;
-                parent && parent->isElement(); parent = parent->getParentNode()) {
-            css_style_ref_t parent_style = parent->getStyle();
-            if (!parent_style.isNull() && parent_style->writing_mode != css_wm_inherit) {
-                writing_mode = parent_style->writing_mode;
-                break;
-            }
-        }
+    const ldomNode * parent = writing_mode == css_wm_inherit && node ? node->getParentNode() : NULL;
+    if (parent) {
+        css_style_ref_t parent_style = parent->getStyle();
+        if (!parent_style.isNull())
+            writing_mode = parent_style->writing_mode;
     }
     return CSSLogical(writing_mode);
 }
@@ -7016,6 +7055,7 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
                 else if ( only_if == cr_only_if_following_inpage_footnote || only_if == cr_only_if_not_following_inpage_footnote ) {
                     // Immediately invoked anonymous function
                     // Will be inlined by any self-respecting compiler
+                    ++blazeStyleHazard;
                     bool does_follow_footnote = [&]() {
                         if ( STYLE_HAS_CR_HINT(style, FOOTNOTE_INPAGE)) {
                             return false;
@@ -7072,6 +7112,7 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
             }
             break;
         case cssd_cr_apply_func:
+            ++blazeStyleHazard;
             apply_cr_apply_func( (cr_apply_func_t) *p++, style, node, is_important );
             break;
         case cssd_content:
@@ -7406,6 +7447,13 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
         if ( curNodeId <= EL_BOXING_END && curNodeId >= EL_BOXING_START )
             exceptBoxingNodeId = curNodeId;
     }
+    // The local paragraph shortcut can reuse a rule outcome only if
+    // siblings with identical attributes must also have that outcome.
+    if (_type == cssrt_id || _attrid == attr_id)
+        ++blazeIdHazard;
+    if (_type == cssrt_pseudoclass || _type == cssrt_predecessor || _type == cssrt_predsibling
+            || _attrid == attr_InnerText)
+        ++blazeStyleHazard;
     switch (_type)
     {
     case cssrt_parent:        // E > F (child combinator)
@@ -8068,13 +8116,13 @@ bool LVCssSelector::check( const ldomNode * node, bool allow_cache ) const
     return true;
 }
 
-// Blaze: the class to look for comes from requiredClassHash(), which the class
+// Blaze: the class to look for comes from requiredHash(), which the class
 // index also uses. Upstream asks the first rule, LVCssSelectorRule::quickClassCheck(),
 // which Blaze removed. The result is the same: true without a class on the first
 // rule or with a pseudo-element, else true only when the node has that class.
 bool LVCssSelector::quickClassCheck(const lUInt32 *classHashes, size_t size) const {
     lUInt32 hash;
-    if ( !requiredClassHash(hash) )
+    if ( !requiredHash(cssrt_class, hash) )
         return true;
     for ( size_t i = 0; i < size; ++i ) {
         if ( classHashes[i] == hash )
@@ -8649,6 +8697,7 @@ static bool skip_until_end_of_rule( const char * &str )
 
 void LVCssSelector::applyToPseudoElement( const ldomNode * node, css_style_rec_t * style ) const
 {
+    ++blazeStyleHazard;
     // This might be called both on the node that match the selector (we should
     // not apply to the style of this node), and on the actual pseudo element
     // once it has been created as a child (to which we should apply).
@@ -8878,13 +8927,14 @@ void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style ) const
     LVArray<lUInt32> class_hash_array;
     const lString32 &v = node->getEffectiveAttributeValue(attr_class);
     appendCssClassHashes(v, class_hash_array);
+    const int classCount = class_hash_array.length();
 
     // Blaze: a cloneNode is checked as its source node, which has other
     // ancestors.
     LVCssAncestors ancestors( node );
     bool check_ancestors = node->getNodeId() != el_cloneNode;
     auto apply_selector = [&]( const LVCssSelector * selector ) {
-        if ( selector->quickClassCheck(class_hash_array.ptr(), class_hash_array.length())
+        if ( selector->quickClassCheck(class_hash_array.ptr(), classCount)
                 && ( !check_ancestors || selector->quickAncestorCheck(ancestors) ) )
             selector->apply( node, style );
     };
@@ -8904,7 +8954,22 @@ void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style ) const
             }
         }
     };
-    if ( _classIndex && _classIndex->hasClasses() ) {
+    if ( _classIndex && !_classIndex->empty() ) {
+        if ( _classIndex->hasIds() ) {
+            // Blaze: An ID selector for the next sibling can be absent from
+            // this node's indexed candidates. Count the index itself.
+            ++blazeIdHazard;
+            // Blaze: visit selectors for both forms of the ID. A collision with
+            // a class or another ID only adds a candidate for the full check.
+            const auto * source = check_ancestors ? node : node->getCloneNodeSource();
+            const auto & stored = source->getAttributeValue(attr_id);
+            if ( !stored.empty() ) {
+                class_hash_array.add(stored.getHash());
+                lString32 original;
+                if ( getOriginalFragmentAttributeValue(source, attr_id, original) )
+                    class_hash_array.add(original.getHash());
+            }
+        }
         LVCssClassIndex::Cursor cursor( *_classIndex, class_hash_array.ptr(), class_hash_array.length() );
         apply_chains( [&]() { return cursor.next(); } );
     }

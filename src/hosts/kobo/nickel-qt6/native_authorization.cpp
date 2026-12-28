@@ -1,5 +1,5 @@
 #include "support/qt_compat.h"
-#include "hosts/kobo/nickel-qt6/native_types.h"
+#include "native_types.h"
 #include "hosts/kobo/common/native_authorization.h"
 #include "support/diagnostics.h"
 #include <QCoreApplication>
@@ -129,6 +129,13 @@ NativeAuthorization::NativeAuthorization(QObject *parent) : QObject(parent)
 NativeAuthorization::~NativeAuthorization()
 {
     end();
+}
+
+QString NativeAuthorization::currentAccountKey() const
+{
+    if (!connected_ || !api().device() || !api().databaseOpen())
+        return {};
+    return QStringLiteral("user:") + api().account();
 }
 
 bool NativeAuthorization::begin(const QString &book)

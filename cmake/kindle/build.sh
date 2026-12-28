@@ -1,5 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 0 ]]; then echo 'Usage: bash cmake/kindle/build.sh' >&2; exit 2; fi
+variant=
+if [[ $# == 1 && $1 == eval ]]; then
+    variant=eval-device/
+elif [[ $# != 0 ]]; then
+    echo 'Usage: bash cmake/kindle/build.sh [eval]' >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
-exec cmake -DBUILD="$here/../../build/kindle" -DBUILD_RUNTIMES=ON -P "$here/archive.cmake"
+root=$(cd "$here/../.." && pwd)
+source "$root/cmake/kobuild.sh"
+if [[ -n ${KOBALT_READER_TRIAL_CA:-} && ( -n $variant || ${KOBALT_BUILD_BACKEND:-} != native ) ]]; then
+    echo 'Use KOBALT_BUILD_BACKEND=native without eval for a local reader trial.' >&2
+    exit 2
+fi
+if use_kobuild kindle; then
+    source "$root/cmake/build-container.sh"
+    load_build_config "$root" KOBALT_READER_UPDATE_URL
+    build_kobuild kindle "${variant:+eval}"
+    exit 0
+fi
+exec cmake -DBUILD="$here/../../build/${variant}kindle" -DEVAL="${variant:+ON}" -DBUILD_RUNTIMES=ON -P "$here/archive.cmake"

@@ -23,18 +23,24 @@ public:
     void setHtml(const QString &html);
     void setPlainText(const QString &text);
     void clear();
-    void setTextFont(const QFont &font);
+    // A negative weight uses the renderer's default for this family.
+    void setTextFont(const QFont &font, int weight = -1);
     void setTextAlignment(Qt::Alignment alignment);
     // Minimum leading relative to the font. Zero keeps the source formatting.
     void setMinimumLineHeight(int percent);
 
     QFont textFont() const { return document.font(); }
 
+    int textWeight() const { return weight; }
+
     void setMargins(const QMargins &value);
     // Layout waits until the page count or a paint needs it, so a panel can
     // set its text and font before it has its final size. The page is
     // clamped by that layout, so read pages() before relying on page().
     int pages() const;
+    int contentHeight() const;
+    // Balance the visible ink within a fitted page, including paragraph spacing.
+    int balanceVerticalMargins();
     // The pager takes space from the text only if it needs multiple pages.
     void fitWithPager(const QRect &available, int pagerHeight, int textPosition = -1);
     // A single page takes only the height of its content and margins.
@@ -62,6 +68,7 @@ protected:
 
 private:
     mutable PrivateRichText document;
+    int weight = -1;
     mutable int current = 0;
     mutable bool stale = true;
     mutable QSize layoutSize, fitSize;

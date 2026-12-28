@@ -1,15 +1,18 @@
-#include "ui/controls/buttons.h"
+#include "acknowledgments.h"
+#include "license_text.h"
+#include "ui/controls/buttons/cell_button.h"
 #include "ui/controls/icons.h"
 #include "ui/controls/page_heading.h"
+#include "ui/controls/labels/interface_label.h"
 #include "ui/controls/text.h"
-#include "ui/controls/rows.h"
+#include "ui/controls/rows/list_row.h"
+#include "ui/controls/rows/list_header.h"
 #include "ui/controls/paging.h"
 #include "ui/style/theme.h"
 #include "ui/style/qt_font.h"
 #include "support/strings.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
-#include "acknowledgments.h"
 #include "ui/style/metrics.h"
 #include "ui/panel_timing.h"
 #include <QCoreApplication>
@@ -41,31 +44,6 @@ QString groupTitle(const QString &id)
     return id;
 }
 } // namespace
-
-LicenseText::LicenseText(QWidget *parent) : ui::PagedText(parent)
-{
-    setObjectName("licenseText");
-    // License text is laid out in columns. Firmware 4 ships no fixed-width
-    // font, so every firmware uses the bundled one. At this size most notices
-    // keep their own line breaks.
-    const QFont font = kobalt::ui::chromeFont(metrics::acknowledgments::noticeText);
-    setFont(font);
-    setTextFont(font);
-}
-
-void LicenseText::setText(const QString &text)
-{
-    // Notices remain unchanged in the resources. Remove print-layout indentation
-    // only for display so headings and wrapped lines share the left margin.
-    auto lines = text.split('\n');
-    for (auto &line : lines) {
-        int first = 0;
-        while (first < line.size() && (line[first] == ' ' || line[first] == '\t'))
-            ++first;
-        line.remove(0, first);
-    }
-    setPlainText(lines.join('\n'));
-}
 
 class Acknowledgments::ProjectRow final : public ui::ListRow
 {
@@ -133,6 +111,8 @@ Acknowledgments::Acknowledgments(QWidget *parent) : QFrame(parent)
     license = new ui::InterfaceLabel(this);
     license->setObjectName("licenseName");
     ui::captionLabel(license);
+    version->setWordWrap(true);
+    license->setWordWrap(true);
     url = new ui::InterfaceLabel(this);
     url->setObjectName("licenseUrl");
     url->setTextFormat(Qt::PlainText);
@@ -253,15 +233,29 @@ void Acknowledgments::redraw(bool paging)
                                  description->heightForWidth(textWidth));
         y = description->geometry().bottom() + 1 + chrome::textGap;
         const int captionLine = ui::interfaceLineHeight(ui::captionFont()) + chrome::textGap;
-        const int versionWidth = version->text().isEmpty()
-                ? 0
-                : qMin(textWidth / 2, ui::interfaceTextWidth(version->text(), ui::captionFont()));
-        version->setGeometry(chrome::inset, y, versionWidth, captionLine);
-        const int licenseLeft = chrome::inset
-                + (versionWidth ? versionWidth + metrics::acknowledgments::captionGap : 0);
-        license->setGeometry(licenseLeft, y, qMax(1, width() - chrome::inset - licenseLeft),
-                             captionLine);
-        y += captionLine;
+        const auto captionWidth = [](const QLabel *label) {
+            return label->text().isEmpty()
+                    ? 0
+                    : ui::interfaceTextWidth(label->text(), ui::captionFont());
+        };
+        const int versionWidth = captionWidth(version);
+        const int licenseLeft =
+                versionWidth ? versionWidth + metrics::acknowledgments::captionGap : 0;
+        if (licenseLeft + captionWidth(license) <= textWidth) {
+            version->setGeometry(chrome::inset, y, versionWidth, captionLine);
+            license->setGeometry(chrome::inset + licenseLeft, y, textWidth - licenseLeft,
+                                 captionLine);
+            y += captionLine;
+        } else {
+            // On a narrow screen, a long version and license each get their own lines.
+            for (auto *label : { version, license }) {
+                const int height = label->text().isEmpty()
+                        ? 0
+                        : label->heightForWidth(textWidth) + chrome::textGap;
+                label->setGeometry(chrome::inset, y, textWidth, height);
+                y += height;
+            }
+        }
         url->setGeometry(chrome::inset, y, textWidth,
                          ui::interfaceLineHeight(ui::chromeFont(chrome::numberText))
                                  + chrome::textGap);

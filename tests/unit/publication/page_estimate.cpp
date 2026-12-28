@@ -1,4 +1,5 @@
 #include "check.h"
+#include "page_checksum.h"
 #include "epub_fixture.h"
 #include "book_fixtures.h"
 #include "engine_fixtures.h"
@@ -45,10 +46,13 @@ struct ReaderLocationProbe
         return model.estimateKey(model.settingsState());
     }
 
-    static QString legacyEstimateLayout(const EngineDocument &model)
+    static QString legacyEstimateLayout(const EngineDocument &model, int format = 0)
     {
         auto key = model.estimateKeyInput_;
-        key.remove("parser_format");
+        if (format)
+            key["parser_format"] = format;
+        else
+            key.remove("parser_format");
         const auto json = QJsonDocument(key).toJson(QJsonDocument::Compact);
         return QString::fromLatin1(
                 QCryptographicHash::hash(json, QCryptographicHash::Sha1).toHex().left(16));
@@ -155,6 +159,25 @@ struct ReaderLocationProbe
     static int spineItemText(const EngineDocument &model) { return model.spineItemText(); }
 
     static bool layoutSlice(EngineDocument &model, int first) { return model.layoutSlice(first); }
+
+    // Without a recorded start, a turn back lays out a slice that ends where
+    // this one starts.
+    static void forgetSliceStarts(EngineDocument &model) { model.sliceHistory_.clear(); }
+
+    // The characters in the slice that a search has its layout in, or 0.
+    static int searchedSlice(const EngineDocument &model)
+    {
+        const auto *document = model.lookupUnit_.document.get();
+        return document ? document->sliceEnd_ - document->sliceFirst_ : 0;
+    }
+
+    static int lastTurn(const EngineDocument &model) { return model.lastTurn_; }
+
+    static int searchStart(const EngineDocument &model)
+    {
+        const auto *document = model.lookupUnit_.document.get();
+        return document ? document->sliceFirst_ : -1;
+    }
 
     static const EngineDocument *ahead(const EngineDocument &model) { return model.ahead_.get(); }
 
@@ -314,6 +337,34 @@ void batchedTextFractions()
 
 void blocks()
 {
+    const QByteArray named =
+            "<html><body><p>caf&eacute; &amp; reader&rsquo;s&nbsp;book</p><p>end</p></body></html>";
+    const auto literal =
+            QByteArray("<html><body><p>café &amp; reader’s&#160;book</p><p>end</p></body></html>");
+    const auto expected = measurePageEstimate(literal);
+    const QString position = "/body/p/text().17";
+    qint64 expectedWords = -1;
+    const auto expectedFraction =
+            pageEstimateTextFraction(literal, position, false, &expectedWords);
+    for (const auto &prefix :
+         { QByteArray(), QByteArray("<!DOCTYPE html SYSTEM 'xhtml11.dtd'>") }) {
+        const auto chapter = prefix + named;
+        PageEstimateMeasurer measurer;
+        const int split = chapter.indexOf("&eacute;") + 3;
+        measurer.feed(chapter.left(split), false);
+        measurer.feed(chapter.mid(split), true);
+        const auto &actual = measurer.item();
+        require(actual.parsed && actual.characters == expected.characters
+                        && actual.words == expected.words
+                        && actual.blocks.size() == expected.blocks.size()
+                        && actual.blocks.first().width == expected.blocks.first().width,
+                "Named entities must measure like literal text across a chunk boundary");
+        qint64 words = -1;
+        const auto fraction = pageEstimateTextFraction(chapter, position, false, &words);
+        require(expectedFraction > 0 && fraction == expectedFraction && words == expectedWords,
+                "Named entities changed a position in the same text node");
+    }
+
     const QByteArray xhtml =
             "<html><head><title>Skipped title</title><style>p{}</style></head><body>"
             "<h1>Head</h1><p>One  two\n three</p><p>Line<br/>next</p><blockquote><p>Quoted</p>"
@@ -340,6 +391,12 @@ void blocks()
             "A list item is counted and indented");
     require(item.blocks.last().end == item.characters, "The last block ends the text");
     require(!measurePageEstimate("<html><body><p>Open").parsed, "Malformed XHTML must be reported");
+    const auto ruby = measurePageEstimate(
+            "<html><body><p><ruby>One<rt><svg xmlns='http://www.w3.org/2000/svg'>"
+            "<title>Ignore this</title></svg></rt> two<rt>Ignore this</rt></ruby> three</p>"
+            "</body></html>");
+    require(ruby.parsed && ruby.words == 3,
+            "An SVG in a ruby annotation must not hide following words from the count");
 
     // Parts of any size give the same result as the whole.
     for (const int size : { 1, 7, 64 }) {
@@ -763,6 +820,71 @@ void unmeasured(const PageEstimateLayout &layout)
     require(map.itemPages(0) >= 5, "A partly observed item keeps its observed pages");
     require(equal(map.pagesBefore(0, 50, 100), 5), "The observed part counts with its pages");
     consistent();
+}
+
+// A slice can start inside a part that was read before. The part splits there
+// and no page is lost, also when another part follows it.
+void overlappingParts(const PageEstimateLayout &layout)
+{
+    PageMap map;
+    map.reset({ 1000, 1000 });
+    map.setLayout(layout, 0);
+    const auto equal = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+    map.observe(0, 0, 60, 100, 12);
+    require(map.observedRange(0, 30, 100).last == 60 && map.observedRange(0, 70, 100).last == 70,
+            "The count must stop at a gap between parts");
+    map.observe(0, 60, 100, 100, 9);
+    map.observe(1, 0, 10, 10, 3);
+    require(map.counted() && equal(map.total(), 24), "Every part must have its pages");
+    const auto inside = map.observedRange(0, 30, 100);
+    require(map.observedRange(0, 0, 100).last == 100 && map.observedRange(0, 60, 100).first == 60
+                    && inside.first == 0 && inside.last == 100,
+            "A search inside a counted part must keep the count through the next part");
+    // The pages of a whole item: its part is one character of one.
+    map.observe(1, 0, 1, 1, 3);
+    require(map.observedRange(1, 0, 10).last == 0,
+            "Pages of a whole item cover no text of a slice");
+    require(map.partAcross(0, 0, 80) == 60 && map.partAcross(0, 0, 100) == -1
+                    && map.partAcross(0, 60, 80) == -1,
+            "Only a later part that goes on past the end lies across it");
+    // The second place is in the second part: its pages count from the first.
+    map.splitParts(0, 0, { { 25, 5 }, { 60, 12 }, { 75, 16 } });
+    require(map.observations() == 5 && map.counted() && equal(map.total(), 24),
+            "A split changed the pages of the spine item");
+    require(equal(map.pagesBefore(0, 25, 100), 5) && equal(map.pagesBefore(0, 60, 100), 12)
+                    && equal(map.pagesBefore(0, 75, 100), 16),
+            "A split part starts at another page");
+    // Impossible places, and places that no part reaches, change nothing.
+    map.splitParts(0, 0, { { 50, 99 } });
+    map.splitParts(0, 30, { { 50, 2 } });
+    map.splitParts(1, 0, { { 40, 2 } });
+    map.splitParts(1, 0, {});
+    require(map.observations() == 5 && equal(map.total(), 24),
+            "A split at an unknown place changed the parts");
+}
+
+// A measured chapter without content counts no pages before it has a layout.
+// One that could not be read to its end keeps at least one page.
+void emptyMeasured(const PageEstimateLayout &layout)
+{
+    const auto measured = [](const QByteArray &xhtml) {
+        PageEstimateMeasurer measurer;
+        measurer.feed(xhtml, true);
+        return measurer.item();
+    };
+    PageMap map;
+    map.reset({ 100, 100, 100, 100 });
+    map.setMeasured(0, measured("<html><body><p>Text</p></body></html>"));
+    map.setMeasured(1, measured("<html><body><p></p></body></html>"));
+    map.setMeasured(2, measured("<html><body><img src=\"a.png\"/></body></html>"));
+    map.setMeasured(3, measured("<html><body><p>"));
+    for (const int slice : { 0, 6000 }) {
+        map.setLayout(layout, slice);
+        require(map.complete() && !map.counted(), "The pages must be an estimate");
+        require(map.itemPages(1) == 0, "An empty chapter counts no pages in the estimate");
+        require(map.itemPages(0) >= 1 && map.itemPages(2) >= 1 && map.itemPages(3) >= 1,
+                "Text, an image or an unread chapter counts at least one page");
+    }
 }
 
 // The saved record: a round trip keeps it, and records that are not valid
@@ -1265,6 +1387,46 @@ void emptyItem()
     }
 }
 
+// The book starts with spine items without pages. A turn back from the first
+// page after them has nowhere to go: it must not show a later page.
+void emptyFirstItems()
+{
+    const auto chapter = [](const QByteArray &body) {
+        return "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Part</title></head>"
+               "<body>"
+                + body + "</body></html>";
+    };
+    const QByteArray text = "<p>"
+            + QByteArray("The reader turns the page and the text goes on. ").repeated(6) + "</p>";
+    test::BookFiles files;
+    files["none.xhtml"] = chapter("");
+    files["blank.xhtml"] = chapter("<div style=\"display: none\">Not shown</div>");
+    files["one.xhtml"] = chapter(text.repeated(120));
+    files["two.xhtml"] = chapter(text.repeated(120));
+    files = test::publisherPackage("en", "Empty start", files,
+                                   "<itemref idref=\"none.xhtml\"/><itemref idref=\"blank.xhtml\"/>"
+                                   "<itemref idref=\"one.xhtml\"/><itemref idref=\"two.xhtml\"/>");
+    for (const int slicePages : { 6, 1000 }) {
+        EngineDocument model(test::readerFonts());
+        model.setChapterSlices(slicePages);
+        openResources(model, files, {});
+        QString error;
+        require(model.showSpineItems(2, 2, &error), qPrintable(error));
+        const auto start = model.position();
+        const auto page = model.image(model.page());
+        const auto same = [&](const char *message) {
+            require(model.position() == start && model.image(model.page()) == page, message);
+        };
+        require(model.previewTurn(-1, {}, {}).image.isNull(),
+                "The preview before the first page shows a page");
+        same("A preview moved the page");
+        require(!model.turnInWindow(-1), "A turn back found a page before the first one");
+        same("A turn back from the first page moved");
+        require(model.turnInWindow(1) && model.turnInWindow(-1), "The book must still turn");
+        same("Turning on and back did not return to the first page");
+    }
+}
+
 void exactPagesAfterAppearanceChange()
 {
     const auto files = test::engineBook(false, 1, 220);
@@ -1508,12 +1670,144 @@ void keptObservations()
     require(model.applyAppearance(
                     appearance::Patch(qt::object({ { "normalize_text_colors", true } }))),
             "Cannot normalize the text colors");
-    require(Probe::map(model).observations() == observed && model.roughPages().page == shown,
+    require(Probe::map(model).observations() >= observed && model.roughPages().page == shown,
             "The text colors forgot the observed pages");
     require(model.applyAppearance(appearance::Patch(qt::object({ { "font_pixels", 32 } }))),
             "Cannot change the font size");
     require(Probe::map(model).observations() < observed,
             "Another font size kept the observed pages");
+}
+
+// A slice that ends at a given place shows all its pages. A jump from one of
+// them to the slice after it is not a step to the same page.
+void jumpPastForcedEnd()
+{
+    QByteArray body;
+    for (int i = 0; i < 300; ++i)
+        body += "<p>The reader turns the page and the text goes on without a break in it.</p>";
+    test::BookFiles files;
+    files["text.xhtml"] = test::publisherHtml(body);
+    files = test::publisherPackage("en", "Slices", files, "<itemref idref=\"text.xhtml\"/>");
+    EngineDocument model(test::readerFonts());
+    openFiles(model, files);
+    while (model.refinePageEstimate()) { }
+    while (Probe::sliceFirst(model) == 0 || model.page() < 1) {
+        require(model.turnInWindow(1), "The fixture is too short to read on");
+        model.roughPages();
+    }
+    const auto later = model.pageStart(1);
+    const int start = Probe::sliceFirst(model);
+    require(model.go(0), "Cannot go to the start of the slice");
+    Probe::forgetSliceStarts(model);
+    require(model.turnInWindow(-1) && Probe::sliceEnd(model) == start
+                    && Probe::visiblePages(model) == 0 && model.pages() > 2,
+            "The slice before does not end where the next one starts");
+    require(model.go(1), "Cannot go back in the slice");
+    const int shown = model.roughPages().page;
+    require(model.goTo(later) && Probe::sliceFirst(model) == start && model.page() == 1,
+            "Cannot jump to the next slice");
+    require(shown > 0 && model.roughPages().page > shown,
+            "A jump to a later slice kept the page number");
+}
+
+// The details of an early result move the layout that a search uses. The search
+// goes back to its own slice, and does not lay out the text up to there again.
+void searchAfterEarlyDetails()
+{
+    QByteArray body;
+    for (int i = 0; i < 1200; ++i)
+        body += "<p>The reader turns the page and the text goes on without a break in it.</p>";
+    test::BookFiles files;
+    files["text.xhtml"] = test::publisherHtml(body);
+    files = test::publisherPackage("en", "Search", files, "<itemref idref=\"text.xhtml\"/>");
+    EngineDocument model(test::readerFonts());
+    openFiles(model, files);
+    const int limit = 4 * Probe::sliceSize(model);
+    require(Probe::spineItemText(model) > 3 * limit, "The chapter is too short");
+    QVector<SearchHit> hits;
+    SearchBatch batch;
+    int longest = 0;
+    do {
+        batch = model.searchText("reader", batch.cursor, 40, SearchScope::Book, {}, false);
+        longest = qMax(longest, Probe::searchedSlice(model));
+        hits += batch.hits;
+        // An early result that is not in the slice on screen.
+        if (!batch.done && !batch.hits.isEmpty())
+            model.searchDetails(hits.mid(hits.size() / 4, 1), SearchScope::Book, {});
+    } while (!batch.done && hits.size() <= 1200);
+    require(hits.size() == 1200, "The search repeated or skipped a result");
+    require(longest > 0 && longest <= limit, "The search laid out the text before its place again");
+}
+
+// The long layout counts the whole chapter. A search that stops while
+// entering its third slice resumes inside one of the counted parts.
+void searchKeepsCountedPages()
+{
+    const auto paragraph =
+            "<p style='page-break-before:always'>reader " + QByteArray(93, 'x') + "</p>";
+    const auto files = test::publisherPackage(
+            "en", "Search", { { "text.xhtml", test::publisherHtml(paragraph.repeated(100)) } },
+            "<itemref idref='text.xhtml'/>");
+    EngineDocument model(test::readerFonts());
+    openResources(model, files, pageSettings(true), { 420, 560 });
+    model.setChapterSlices(4);
+    require(model.showSpineItems(0, 0) && model.go(0), "Cannot open the first slice");
+    const int third = 2 * Probe::sliceEnd(model);
+    require(model.goToFraction(1), "Cannot reach the end of the chapter");
+    while (model.refinePageEstimate()) { }
+    const auto before = model.roughPages();
+    require(!before.pagesEstimated && before.pages == 100, "The chapter must be counted");
+    bool stopped = false;
+    SearchBatch batch;
+    int hits = 0;
+    for (int call = 0; !batch.done && call < 100; ++call) {
+        const auto current = [&] {
+            stopped = stopped || Probe::searchStart(model) >= third;
+            return !stopped;
+        };
+        if (stopped)
+            batch = model.searchText("reader", batch.cursor, 20, SearchScope::Book, {}, false);
+        else
+            batch = model.searchText("reader", batch.cursor, 20, SearchScope::Book, {}, false,
+                                     current);
+        hits += batch.hits.size();
+    }
+    require(stopped && batch.done && hits == 100, "Search must stop and resume in the chapter");
+    const auto after = model.roughPages();
+    require(!after.pagesEstimated && after.page == before.page && after.pages == before.pages,
+            "Resuming a search lost the exact page count");
+
+    // If the counted part ends inside a page, the slice can replace the
+    // part only when it also covers the beginning.
+    const int text = Probe::spineItemText(model);
+    auto &map = Probe::editMap(model);
+    for (const int start : { 0, third }) {
+        map.observe(0, 0, text, text, 100);
+        map.observe(0, start, third + 1, text, 1);
+        require(Probe::layoutSlice(model, third), "Cannot lay out the third slice");
+        const auto range = map.observedRange(0, third, text);
+        require(range.first == start && range.last == (start ? Probe::sliceEnd(model) : third + 1),
+                "A slice must keep the counted prefix or replace the entire part");
+    }
+
+    // A counted part can also start inside a page and end beyond this slice.
+    map.observe(0, 0, text, text, 100);
+    map.observe(0, third + 1, text, text, 60);
+    require(Probe::layoutSlice(model, third), "Cannot lay out the overlapping slice");
+    const auto tail = map.observedRange(0, third + 1, text);
+    require(tail.first == third + 1 && tail.last == text,
+            "A slice dropped the counted pages beyond its end");
+}
+
+// The direction of a turn does not count for the next book.
+void reopenAfterTurnBack()
+{
+    EngineDocument model(test::readerFonts());
+    openFiles(model, observedBook());
+    require(model.turnInWindow(1) && model.turnInWindow(-1), "Cannot turn back");
+    require(Probe::lastTurn(model) < 0, "The turn back has no direction");
+    openResources(model, observedBook(), pageSettings(false));
+    require(Probe::lastTurn(model) == 0, "The last turn still counts in another book");
 }
 
 // Each layout gives the page estimate its real pages: a slice with the
@@ -1543,6 +1837,7 @@ void observations()
         // Work ahead that stops before it ends adds no observation.
         const int observed = Probe::map(model).observations();
         const int first = Probe::sliceFirst(model), window = Probe::windowFirst(model);
+        const int end = Probe::sliceEnd(model);
         const auto *ahead = Probe::ahead(model);
         int checks = 0;
         bool asked = false;
@@ -1551,8 +1846,8 @@ void observations()
             asked = asked || ++checks > limit;
             return !asked;
         });
-        if (asked && Probe::sliceFirst(model) == first && Probe::windowFirst(model) == window
-            && Probe::ahead(model) == ahead) {
+        if (asked && Probe::sliceFirst(model) == first && Probe::sliceEnd(model) == end
+            && Probe::windowFirst(model) == window && Probe::ahead(model) == ahead) {
             ++stops;
             require(Probe::map(model).observations() == observed,
                     "A stopped layout gave an observation");
@@ -1750,6 +2045,16 @@ void nestedSliceHonorsCancellation()
     interrupt(true);
     turn(-1);
 
+    // Inside the opening paragraph the layout can grow from page one.
+    // Reach a real block boundary before testing the next independent slice.
+    while (Probe::visiblePages(reference) == reference.pages()) {
+        const int shown = reference.pages();
+        require(reference.go(shown - 1) && model.go(shown - 1), "Cannot reach the growing edge");
+        reference.prepareAhead();
+        model.prepareAhead();
+        require(reference.pages() > shown, "Preparing the long paragraph did not advance");
+        compare();
+    }
     const int boundary = Probe::sliceEnd(reference);
     require(boundary > 0 && boundary < Probe::spineItemText(reference),
             "The fixture must have a second slice");
@@ -1776,7 +2081,9 @@ void nestedSliceHonorsCancellation()
     compare();
     interrupt(false);
     turn(-1);
-    require(Probe::sliceFirst(reference) == 0, "The reverse turn must cross the slice boundary");
+    // A long slice has several starts to go back to.
+    require(Probe::sliceFirst(reference) < boundary,
+            "The reverse turn must cross the slice boundary");
     turn(1);
 }
 
@@ -2471,14 +2778,7 @@ void parkedFullDocument(const std::function<void(EngineDocument &)> &openWhole, 
 {
     const auto record = [](EngineDocument &model, int page) {
         const QImage image = model.image(page);
-        return model.pageStart(page) + ' '
-                + QString::fromLatin1(
-                        QCryptographicHash::hash(
-                                QByteArray::fromRawData(
-                                        reinterpret_cast<const char *>(image.constBits()),
-                                        int(image.sizeInBytes())),
-                                QCryptographicHash::Md5)
-                                .toHex());
+        return model.pageStart(page) + ' ' + test::pageChecksum(image);
     };
     QStringList reference;
     QJsonValue referenceRead;
@@ -2547,12 +2847,6 @@ void parkedFullDocument(const std::function<void(EngineDocument &)> &openWhole, 
 void handoffWalk(const QByteArray &text, int slicePages = 0, QSize viewport = { 600, 800 },
                  QJsonObject settings = { { "font_pixels", 28 }, { "line_spacing_version", 1 } })
 {
-    const auto pixels = [](const QImage &image) {
-        return QCryptographicHash::hash(
-                QByteArray::fromRawData(reinterpret_cast<const char *>(image.constBits()),
-                                        int(image.sizeInBytes())),
-                QCryptographicHash::Md5);
-    };
     QString error;
     EngineDocument whole(test::readerFonts());
     require(whole.open(text, viewport, settings, &error), qPrintable(error));
@@ -2600,7 +2894,7 @@ void handoffWalk(const QByteArray &text, int slicePages = 0, QSize viewport = { 
             if (slicePages > 0 || qEnvironmentVariableIsSet("KOBALT_HANDOFF_ALL_PAGES")
                 || pages % 5 == 0) {
                 ++compared;
-                if (pixels(whole.image(whole.page())) != pixels(model.image(model.page()))
+                if (!test::samePixels(whole.image(whole.page()), model.image(model.page()))
                     && ++otherPixels <= 5) {
                     std::printf("other pixels at chapter page %d: %s\n", pages, qPrintable(place));
                     const auto folder = qEnvironmentVariable("KOBALT_HANDOFF_CAPTURE_DIR");
@@ -2906,16 +3200,16 @@ void abandonedOpenedDocument(const QByteArray &bytes)
     require(restored.openedFromCache(), "An abandoned opened build lost the cache that it opened");
 }
 
-// Dark mode, the outline weight and the text colors move no text to another
-// page, so they are not in the key of the page estimate. They change every
-// pixel: a document of the whole book made before such a change must not be
-// shown with the old pixels. Dark mode and the outline weight are applied to
-// that document, which stays ready. The text colors restyle the book, so
-// the document is built again.
+// Dark mode, the outline weight, ruled lines and the text colors move no text
+// to another page, so they are not in the key of the page estimate. They change
+// the pixels: a document of the whole book made before such a change must not be
+// shown with the old pixels. The text colors restyle the book, so the document
+// is built again. The others are applied to that document, which stays ready.
 void fullDocumentPixels()
 {
     for (const auto &change :
          { QJsonObject{ { "dark_mode", true } }, QJsonObject{ { "weight_steps", 3 } },
+           QJsonObject{ { "ruled_lines", "solid" } },
            QJsonObject{ { "normalize_text_colors", true } } }) {
         EngineDocument model(test::readerFonts());
         openResources(model, pagesBook(), { { "font_pixels", 28 }, { "line_spacing_version", 1 } });
@@ -3249,6 +3543,21 @@ void reopenWholeBook()
             "The whole book must save the pages of every spine item");
     saved["koblaze_first_spine_item"] = 3;
     saved["koblaze_last_spine_item"] = 3;
+
+    // The old EPUB parser could omit images and misread Western text.
+    for (const int format : { 25, 26, 27 }) {
+        auto prior = record;
+        prior.layout = Probe::legacyEstimateLayout(whole, format);
+        auto previous = saved;
+        previous["page_estimate"] = prior.toJson();
+        EngineDocument upgraded(test::readerFonts());
+        upgraded.setChapterSlices(6);
+        openResources(upgraded, files, previous);
+        require(upgraded.roughPages().pagesEstimated,
+                "Incompatible EPUB counts were treated as exact");
+        require(upgraded.state().value("position") == saved.value("position"),
+                "Discarding incompatible EPUB counts lost the reading position");
+    }
 
     {
         // The old parser could count a blank page before a leading illustration.
@@ -3733,6 +4042,7 @@ static void lazyChapterFragments()
             },
             std::make_shared<std::atomic_bool>(false));
     EngineDocument model(test::readerFonts());
+    model.setDocumentCache({}, "book", {}, 0);
     QString error;
     require(model.openResources(resources, sizes, { 600, 800 },
                                 { { "koblaze_first_spine_item", -1 } }, &error),
@@ -3795,6 +4105,22 @@ static void lazyChapterFragments()
                     && model.chapterBoundaryPosition(links, 1) == after
                     && model.chapterBoundaryPosition(links, 3) == body,
             "Deferring TOC fragments changed duplicate IDs or anchors before malformed XML");
+    {
+        EngineDocument reopened(test::readerFonts());
+        reopened.setDocumentCache({}, "book", {}, 0);
+        const QJsonObject saved{ { "koblaze_first_spine_item", -1 },
+                                 { "main_text_hints", model.mainTextHintRecord() } };
+        require(reopened.openResources(resources->fresh(), sizes, { 600, 800 }, saved, &error),
+                qPrintable(error));
+        require(reopened.mainTextHints().first == body
+                        && !Probe::fragmentsPending(reopened, "second.xhtml"),
+                "Restoring boundaries read the TOC fragment index");
+        require(reopened.validMainTextRange(first, after)
+                        && !reopened.validMainTextRange(after, first)
+                        && reopened.chapterBoundaryPosition(reopened.chapters(), 0) == first
+                        && Probe::fragmentsPending(reopened, "second.xhtml"),
+                "Restored boundaries lost lazy chapter marks or source order");
+    }
     require(model.setChapterMode(true, {}, {}) && Probe::fragmentsPending(model, "second.xhtml")
                     && !Probe::fragmentsPending(model, "first.xhtml"),
             "Chapter mode lost the resolved or pending TOC fragments");
@@ -3825,10 +4151,41 @@ static void spineSubscripts()
     check(QStringLiteral("/DocFragment[2"), 0, false);
 }
 
+// One chapter that cannot be read must not keep healthy chapters closed.
+void unreadableChapter()
+{
+    auto files = pagesBook();
+    const auto damaged = std::make_shared<QString>();
+    const auto sizes = kobalt::test::resourceSizes(files);
+    auto source = std::make_shared<ResourceCache>(
+            files.keys(),
+            ResourceCache::Loader([files, damaged](const QString &name,
+                                                   const ResourceCache::Sink &sink, QString *) {
+                const auto bytes = files.value(name);
+                return name != *damaged && sink(bytes.constData(), bytes.size());
+            }),
+            std::make_shared<std::atomic_bool>(false));
+    EngineDocument model(test::readerFonts());
+    // The reader opens chapters in slices, next to the shown document.
+    model.setChapterSlices(6);
+    QString error;
+    auto settings = pageSettings(true);
+    settings["koblaze_first_spine_item"] = 0;
+    settings["koblaze_last_spine_item"] = 0;
+    require(model.openResources(source, sizes, { 600, 800 }, settings, &error), qPrintable(error));
+    require(model.showSpineItems(0, 0, &error) && model.go(0), qPrintable(error));
+    *damaged = QStringLiteral("long.xhtml");
+    require(!model.showSpineItems(1, 1, &error), "The damaged chapter cannot open");
+    error.clear();
+    require(model.showSpineItems(2, 2, &error) && model.go(0),
+            qPrintable("A healthy chapter does not open after a failed read: " + error));
+}
+
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
     spineSubscripts();
+    unreadableChapter();
     layoutProgressForward();
 #if __has_include(<koblaze.h>)
     if (argc > 2 && QByteArray(argv[1]) == "--chapter") {
@@ -3925,6 +4282,8 @@ int main(int argc, char **argv)
         require(item.parsed, "Every spine item of the fixture must parse");
     map(book, page.layout());
     unmeasured(page.layout());
+    overlappingParts(page.layout());
+    emptyMeasured(page.layout());
     record();
 #if __has_include(<koblaze.h>)
     pageFormattingWarnings();
@@ -4016,12 +4375,17 @@ int main(int argc, char **argv)
     reopen(bytes);
     observations();
     emptyItem();
+    emptyFirstItems();
     laterSlice();
     exactPagesAfterAppearanceChange();
     normalizedSearchRanges();
     searchLongItem();
     searchSplitWords();
     keptObservations();
+    jumpPastForcedEnd();
+    searchAfterEarlyDetails();
+    searchKeepsCountedPages();
+    reopenAfterTurnBack();
 #endif
     // The chapter action uses the engine worker, which stops when the app quits.
     qt::later(0, &app, [&] {

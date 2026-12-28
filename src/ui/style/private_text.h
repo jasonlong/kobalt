@@ -30,6 +30,9 @@ bool initializePrivateInterfaceText(const AssetBundle &assets, bool opening = fa
 inline constexpr qint64 privateInterfaceFontBudget = 100LL * 1024 * 1024;
 // Count retained font buffers once, including collections with several faces.
 qint64 privateInterfaceFontBytes();
+// Warm the regular faces drawn on a new reader's page and controls. They
+// remain eligible for eviction under the normal private font budget.
+void prepareReaderText();
 // Shapes `text` once with a throwaway face on the calling thread. HarfBuzz
 // sets up its shared tables on first use, so the first interface text drawn
 // afterwards does not pay for it. Safe on any thread.
@@ -47,9 +50,9 @@ bool keepPrivateInterfaceFamilies(const QStringList &families);
 void retryFailedPrivateInterfaceFonts();
 // GUI-thread only, between readers. Forget a replaced host folder and text derived from its faces.
 void forgetPrivateInterfaceFonts(const QString &directory);
-// A native editor needs a Qt face. Only single-face TrueType files are safe
-// to pass to Qt's font loader; private previews keep their existing renderer.
-QByteArray nativeEditorFontData(const QFont &font, const QString &word = {});
+// Whether the bundled or registered face of this font has every letter of the
+// text, so that no fallback face takes part in drawing it.
+bool privateFontCovers(const QFont &font, const QString &text);
 // Bundled interface and fallback font files by name, for font previews.
 QMap<QString, QString> privateInterfaceFontFiles();
 
@@ -103,7 +106,8 @@ PrivateText renderPrivateText(const QString &text, const QFont &font, int weight
                               const QVector<QPair<int, int>> &underlineRanges = {},
                               PrivateTextEmphasis emphasis = PrivateTextEmphasis::Synthetic,
                               Qt::LayoutDirection direction = Qt::LayoutDirectionAuto,
-                              const QVector<PrivateTextStyle> &styles = {});
+                              const QVector<PrivateTextStyle> &styles = {},
+                              QRect *inkBounds = nullptr);
 // Paints the source coverage with this ink and shares the result across repaints.
 // When requested, inkBounds encloses its nontransparent pixels in image coordinates.
 QImage tintedPrivateText(const QImage &image, const QColor &color, QRect *inkBounds = nullptr);
@@ -122,6 +126,26 @@ int privateTextOffsetAt(const QString &text, const QFont &font, qreal x,
 QRectF privateTextRangeBounds(const QString &text, const QFont &font, int start, int end,
                               Qt::LayoutDirection direction,
                               const QVector<PrivateTextStyle> &styles);
+
+// One letter with its marks, as a cursor moves past it. Its left and right
+// edges are in pixels from the left edge of the line.
+struct PrivateTextCell
+{
+    int start, end;
+    qreal left, right;
+    bool rightToLeft;
+};
+
+// The letters of one line in text order. Pass the same ranges and direction
+// as when drawing the line, because both can change where letters stand.
+QVector<PrivateTextCell> privateTextCells(const QString &text, const QFont &font,
+                                          const QVector<QPair<int, int>> &underlineRanges = {},
+                                          Qt::LayoutDirection direction = Qt::LayoutDirectionAuto);
+// Draws only the letters between left and right, in pixels from the left edge
+// of the line, for a line that can be much wider than what shows of it.
+PrivateText renderPrivateTextPart(const QString &text, const QFont &font, int left, int right,
+                                  const QVector<QPair<int, int>> &underlineRanges = {},
+                                  Qt::LayoutDirection direction = Qt::LayoutDirectionAuto);
 QSize measurePrivateTextSize(const QString &text, const QFont &font);
 // Returns the furthest grapheme end after start and at or before limit whose
 // text fits width, or start when none fits. ends lists every grapheme end in
@@ -138,6 +162,9 @@ int interfaceTextWidth(const QString &text, const QFont &font,
                        TextDigits digits = TextDigits::Default);
 int interfaceLineHeight(const QFont &font);
 int interfaceLineAscent(const QFont &font);
+int centeredTextBaseline(const QRect &area, const QFont &font);
+void drawTextAtBaseline(QPainter &painter, int x, int baseline, const QString &text, int weight,
+                        TextDigits digits);
 QRect interfaceInkBounds(const QString &text, const QFont &font);
 QString elideInterfaceText(const QString &text, const QFont &font, int width,
                            TextDigits digits = TextDigits::Default);
@@ -145,6 +172,9 @@ void drawInterfaceText(QPainter &painter, const QRect &area, const QString &text
                        Qt::Alignment alignment = Qt::AlignLeft | Qt::AlignVCenter, int weight = -1,
                        const QVector<QPair<int, int>> &boldRanges = {},
                        TextDigits digits = TextDigits::Default);
+// Center the font's line box so changing the text cannot move the baseline.
+void drawLineCenteredText(QPainter &painter, const QRect &area, const QString &text,
+                          Qt::Alignment alignment = Qt::AlignLeft);
 // Centers the ink of the letters vertically instead of the line box.
 void drawOpticalPrivateText(QPainter &painter, const QRect &area, const QString &text,
                             Qt::Alignment alignment = Qt::AlignLeft, int weight = -1,
@@ -155,37 +185,4 @@ void drawOpticalPrivateText(QPainter &painter, const QRect &area, const QString 
 void drawSegmentPrivateText(QPainter &painter, const QRect &area, const QString &text,
                             Qt::Alignment alignment = Qt::AlignHCenter);
 
-class PrivateTextLabel : public QLabel
-{
-public:
-    using QLabel::QLabel;
-
-    void setMaximumLines(int value)
-    {
-        maximumLines = value;
-        update();
-    }
-
-    void setHighlight(const QString &style, QColor color, int spacing)
-    {
-        highlightStyle = style;
-        highlightColor = color;
-        lineSpacing = spacing;
-        update();
-    }
-
-    int textWidth(const QString &value) const;
-    QString elidedText(const QString &value, int width) const;
-    QSize sizeHint() const override;
-    QSize minimumSizeHint() const override;
-
-protected:
-    void paintEvent(QPaintEvent *) override;
-
-private:
-    int maximumLines = 0;
-    QString highlightStyle;
-    QColor highlightColor;
-    int lineSpacing = 0;
-};
 } // namespace kobalt::ui

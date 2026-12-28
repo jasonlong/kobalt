@@ -29,6 +29,7 @@ const profile = {
 const root = [
     'config.json',
     'dictionaries/words.ifo',
+    'providers/example/qt5.so',
     'screensaver/overlay.png',
     'wallpapers/wallpaper.png',
     'scenarios/scenarios.json',
@@ -110,6 +111,8 @@ await check('a failed copy leaves no profile and the next start repeats it', asy
     await chmod(join(folder, 'kosync.json'), 0o000);
     fails('start', folder);
     assert.equal(await exists(folder, 'userdata'), false);
+    // The partial copy would keep the space that a full drive needs.
+    assert.equal(await exists(folder, 'releases/.legacy-profile'), false);
     assert.equal(await read(folder, 'reader-settings.json'), 'original reader-settings.json');
     await chmod(join(folder, 'kosync.json'), 0o600);
     assert.equal(run('start', folder), 'current');

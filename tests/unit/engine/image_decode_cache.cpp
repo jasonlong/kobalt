@@ -3,14 +3,17 @@
 #include "engine_fixtures.h"
 #include "reader_inputs.h"
 #include "engine/blaze/adapter/engine_document.h"
+#include "engine/blaze/crengine/qimagescale/qimagescale_p.h"
 #include "publication/resource_cache.h"
 #include <QBuffer>
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QPainter>
+#include <QTemporaryDir>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 
 using namespace kobalt;
 
@@ -29,6 +32,19 @@ QImage plate(int width, int height, bool alpha)
         painter.drawLine(i * width / 40, 0, width - i * width / 40, height);
     }
     return image;
+}
+
+void checkRowScaler(int sw, int sh, int dw, int dh)
+{
+    const QImage source = plate(sw, sh, true);
+    std::unique_ptr<unsigned char, decltype(&std::free)> reference(
+            CRe::qSmoothScaleImage(source.constBits(), sw, sh, false, dw, dh), std::free);
+    CRe::SmoothRowScaler scaler(sw, sh, dw, dh);
+    for (int y = 0; y < sh; ++y)
+        scaler.addRow(y, reinterpret_cast<const unsigned int *>(source.constScanLine(y)));
+    require(reference && scaler.result()
+                    && std::memcmp(scaler.result(), reference.get(), size_t(dw) * dh * 4) == 0,
+            "The streamed image differs from the full area filter");
 }
 
 QByteArray encoded(const QImage &image, const char *format)
@@ -79,6 +95,11 @@ ResourceCache::DecodedPixels pixels(int count, quint32 value)
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    checkRowScaler(3, 3, 2, 2);
+    checkRowScaler(37, 34, 36, 17);
+    checkRowScaler(121, 33, 17, 18);
+    checkRowScaler(37, 35, 37, 17);
+    checkRowScaler(1600, 2560, 806, 1288);
 
     // The store keeps the most recently drawn images within its budget.
     {
@@ -249,6 +270,37 @@ int main(int argc, char **argv)
     uncachedResources->setDecodedBudget(0);
     EngineDocument uncached(test::readerFonts());
     open(uncachedResources, uncached);
+
+    {
+        QTemporaryDir directory;
+        require(directory.isValid(), "Cannot create a document cache");
+        auto resources = deferredResources(files);
+        EngineDocument book(test::readerFonts());
+        open(resources, book);
+        book.setDocumentCache(directory.path(), QByteArray(64, 'a'), "test", 100000);
+        require(book.goTo(book.pageStart(1)) && book.page() == 1, "Cannot reach the JPEG");
+        const auto shown = book.image(1);
+        book.image(0);
+        setMemorySampleProvider([] { return MemorySample{ 512 * 1024, 250 * 1024, 100 * 1024 }; });
+        book.releaseImages(true);
+        require(book.cachedPages() == 1 && statistic(*resources, "decoded_bytes") == 0
+                        && statistic(*resources, "ready_images") == 0,
+                "The idle book kept neighbours or source images");
+        require(book.rebindResources(deferredResources(files), sizes)
+                        && book.image(1).cacheKey() == shown.cacheKey(),
+                "Fresh access lost the finished page");
+        book.setDarkMode(true);
+        require(book.image(1).cacheKey() != shown.cacheKey(),
+                "Changed appearance reused old pixels");
+        book.releaseImages(true);
+        require(!book.cachedPages(), "A deferred placeholder survived close");
+        require(resources->loadImage("OPS/big.jpg"), "Cannot load the JPEG again");
+        book.image(1);
+        setMemorySampleProvider([] { return MemorySample{ 512 * 1024, 32 * 1024, 100 * 1024 }; });
+        book.releaseImages(true);
+        require(!book.cachedPages(), "The idle book kept a page under memory pressure");
+        setMemorySampleProvider({});
+    }
 
     auto cachedResources = deferredResources(files);
     EngineDocument cached(test::readerFonts());

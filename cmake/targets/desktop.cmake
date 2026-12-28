@@ -75,6 +75,10 @@ if(KOBALT_SANITIZE)
     add_link_options(-fsanitize=address,vptr,integer-divide-by-zero)
 endif()
 add_subdirectory("${KOBALT_ROOT}/assets" "${CMAKE_CURRENT_BINARY_DIR}/assets")
+kobalt_add_native_engine()
+if(KOBALT_FONT_TOOL_ONLY)
+    return()
+endif()
 string(REGEX REPLACE "^v([0-9]+\\.[0-9]+(\\.[0-9]+)?).*$" "\\1" KOBALT_BUNDLE_VERSION "${KOBALT_VERSION}")
 
 set(source "${KOBALT_ROOT}/src")
@@ -85,6 +89,12 @@ include("${KOBALT_ROOT}/cmake/source-info.cmake")
 kobalt_desktop_build_info("${KOBALT_ROOT}")
 kobalt_add_core_modules(Qt6)
 add_dependencies(kobalt_support kobalt-build-info)
+
+if(APPLE)
+    foreach(module IN ITEMS kobalt_app kobalt_ui)
+        target_precompile_headers(${module} PRIVATE <QWidget> <QLabel> <QPainter> <QJsonObject>)
+    endforeach()
+endif()
 
 # Desktop tests and the application use the same headless archives and SDK.
 add_library(kobalt-core INTERFACE)
@@ -111,21 +121,12 @@ target_compile_definitions(kobalt_support PRIVATE ${desktop_definitions})
 foreach(module IN LISTS kobalt_compiled_modules)
     target_compile_options(${module} PRIVATE -Wall -Wextra)
 endforeach()
-target_link_libraries(kobalt-core INTERFACE ${kobalt_modules} Qt6::Widgets Qt6::Network Qt6::Sql
-    "${CRENGINE_BUILD}/libcrengine.a" ${kobalt_engine_archives} z)
-# The engine and Qt must keep separate FreeType glyph implementations.
-if(APPLE)
-    target_link_options(kobalt-core INTERFACE "LINKER:-force_load,${KOBALT_TEST_DEPENDENCIES}/lib/libfreetype.a")
-else()
-    # Keep private static dependencies out of the executable dynamic symbol table,
-    # so Qt and its plugins resolve their own font and image library symbols.
-    target_link_options(kobalt-core INTERFACE "LINKER:--exclude-libs,ALL")
-endif()
+target_link_libraries(kobalt-core INTERFACE ${kobalt_modules} Qt6::Widgets Qt6::Network Qt6::Sql kobalt-blaze)
 add_dependencies(kobalt_app kobalt-build-info)
 add_library(kobalt-desktop OBJECT
     "${host_dir}/device_frame.cpp" "${host_dir}/refresh_simulation.cpp"
     "${host_dir}/window.cpp" "${host_dir}/services.cpp" "${host_dir}/simulated_radios.cpp" "${host_dir}/engine_monitor.cpp"
-    "${KOBALT_ROOT}/src/hosts/standalone/library_sleep_frame.cpp" "${KOBALT_ROOT}/src/hosts/standalone/reader.cpp" "${KOBALT_ROOT}/src/hosts/standalone/start_screen.cpp"
+    "${KOBALT_ROOT}/src/hosts/shared/library_sleep_frame.cpp" "${KOBALT_ROOT}/src/hosts/shared/reader_lifecycle_controller.cpp" "${KOBALT_ROOT}/src/hosts/shared/start_screen.cpp"
     "${source}/platform/api/reader_orientation.cpp")
 target_sources(kobalt-desktop INTERFACE ${kobalt_widget_objects})
 target_link_libraries(kobalt-desktop PUBLIC kobalt-core)
@@ -157,7 +158,7 @@ set(desktop_variant "${${variant_option}}")
 if(NOT desktop_variant MATCHES "^[A-Za-z0-9-]*$")
     message(FATAL_ERROR "${variant_option} may only hold letters, digits and hyphens.")
 endif()
-if(desktop_variant)
+if(NOT desktop_variant STREQUAL "")
     set(KOBALT_BUNDLE_NAME "Cobalt Reader (${desktop_variant})")
     set(KOBALT_BUNDLE_IDENTIFIER "com.nicoverbruggen.kobalt.desktop.variant.${desktop_variant}")
     set(KOBALT_PROFILE_NAME "Kobalt-${desktop_variant}")

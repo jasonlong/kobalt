@@ -633,7 +633,7 @@ public:
     /// the unused fraction of _page_width equally on both sides.
     /// drawPageTo, docToWindowPoint, and windowToDocPoint all call this so the
     /// formula lives in exactly one place.
-    int vertPageRight( const lvRect & pageRect, int page_content_height ) const;
+    int vertPageRight( const lvRect & pageRect, const LVRendPageInfo & page ) const;
     /// Vertical-rl coordinate conversion for SCROLL view mode.
     /// In SCROLL mode for vertical-rl, _pos is the doc-y anchor at the viewport's
     /// right edge (the entry point for forward reading); doc-y advances correspond
@@ -983,7 +983,8 @@ public:
     /// load document from file
     bool LoadDocument( const lChar32 * fname, bool metadataOnly = false );
     /// load document from stream
-    bool LoadDocument( LVStreamRef stream, bool metadataOnly = false, LVContainerRef epubContainer = LVContainerRef() );
+    bool LoadDocument( LVStreamRef stream, bool metadataOnly = false, LVContainerRef epubContainer = LVContainerRef(),
+                       doc_format_t format = doc_format_none );
 
     /// save last file position
     void savePosition();

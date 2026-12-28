@@ -3,6 +3,8 @@
 #include "support/main_thread.h"
 #include "annotation_database.h"
 #include "profile_database.h"
+#include "profile_connection.h"
+#include <QSet>
 #include "preview_store.h"
 #include "bookmark_store.h"
 #include "settings/preferences.h"
@@ -20,10 +22,12 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QSaveFile>
+#include <QThread>
 #include <QCryptographicHash>
 #include <cmath>
 #include <cerrno>
 #include <dirent.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -132,9 +136,11 @@ bool prepareDocumentCache(const Paths &paths, const std::function<bool()> &cance
                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (profile < 0)
         return false;
+
     struct Close
     {
         int fd;
+
         ~Close() { ::close(fd); }
     } close{ profile };
 
@@ -156,9 +162,8 @@ bool prepareDocumentCache(const Paths &paths, const std::function<bool()> &cance
         || ::fsync(profile) != 0 || cancelled())
         return false;
 
-    const int initializedFile = ::openat(profile, marker,
-                                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                                         0600);
+    const int initializedFile =
+            ::openat(profile, marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (initializedFile < 0)
         return false;
     const bool committed = ::fsync(initializedFile) == 0;
@@ -198,6 +203,11 @@ bool writeJson(const QString &path, const QJsonObject &object)
     return writeFileAtomically(path, QJsonDocument(object).toJson(), "json-write");
 }
 
+void postJson(RecordWriter &writer, const QString &path, const QJsonObject &object)
+{
+    writer.post([path, object] { return writeJson(path, object); }, {});
+}
+
 JsonRead parseJsonObject(QByteArray bytes)
 {
     // Qt can consume a literal FEFF at the start of a JSON string as a UTF-8
@@ -213,10 +223,13 @@ JsonRead parseJsonObject(QByteArray bytes)
 JsonRead readJsonFile(const QString &path, qint64 maxBytes)
 {
     QFile file(path);
-    if (!file.exists())
-        return { {}, ReadStatus::Missing };
+    // Open before asking whether the file exists. While another thread saves
+    // it, exists() can return false on macOS, but opening it still works.
     if (!file.open(QIODevice::ReadOnly)) {
-        reportDescriptorExhaustion("json-read");
+        const int error = errno;
+        if (!file.exists())
+            return { {}, ReadStatus::Missing };
+        reportDescriptorExhaustion("json-read", error);
         return { {}, ReadStatus::Unreadable };
     }
     maxBytes = qMax<qint64>(0, maxBytes);
@@ -420,13 +433,16 @@ bool recordTransaction(const QString &directory, const QString &name, const QStr
         }
         if (replacement) {
             auto reset = object;
-            const bool keepExisting = exists && edit != BookStateEdit::Replace
-                    && !resetNativeUnread(reset, ReadingProgress::fromJson(
-                                                       replacement->value("nickel_progress").toObject()));
+            const bool keepExisting =
+                    exists && edit != BookStateEdit::Replace
+                    && !resetNativeUnread(
+                            reset,
+                            ReadingProgress::fromJson(
+                                    replacement->value("nickel_progress").toObject()));
             // An explicit unread reset replaces the old record. A dictionary
             // selection after that reset can establish the first new checkpoint.
-            auto next = edit == BookStateEdit::DictionaryChoice && keepExisting ? object
-                                                                                 : *replacement;
+            auto next =
+                    edit == BookStateEdit::DictionaryChoice && keepExisting ? object : *replacement;
             if (keepExisting) {
                 const auto &source = edit == BookStateEdit::KeepDictionary ? object : *replacement;
                 const auto choice = source.value("dictionary_id");
@@ -435,6 +451,9 @@ bool recordTransaction(const QString &directory, const QString &name, const QStr
                         next.remove("dictionary_id");
                     else
                         next["dictionary_id"] = choice;
+                    // The stored choice and the incoming checkpoint can each fit
+                    // on their own, but together exceed the record limit.
+                    trimBookState(next);
                     if (QJsonDocument(next).toJson(QJsonDocument::Compact).size() > maxBytes)
                         return false;
                 }
@@ -506,6 +525,76 @@ JsonRead readBookState(const Paths &paths, const QString &identity, const QStrin
     return result;
 }
 
+void trimBookState(QJsonObject &checkpoint)
+{
+    const auto fits = [&checkpoint] {
+        return QJsonDocument(checkpoint).toJson(QJsonDocument::Compact).size() <= maxJsonBytes;
+    };
+    if (checkpoint.contains("main_text_hints") && !fits())
+        checkpoint.remove("main_text_hints");
+    // The page estimate is optional and can be rebuilt. Its read spine items
+    // go first, then the whole record.
+    if (checkpoint.contains("page_estimate") && !fits()) {
+        auto estimate = checkpoint.value("page_estimate").toObject();
+        estimate.remove("read");
+        checkpoint["page_estimate"] = estimate;
+        if (!fits())
+            checkpoint.remove("page_estimate");
+    }
+    // Image views are optional. Trim their oldest entries rather than letting
+    // them prevent a reading-position checkpoint from fitting its record limit.
+    auto views = checkpoint.value("image_views").toArray();
+    while (!views.isEmpty() && !fits()) {
+        views.removeAt(0);
+        if (views.isEmpty())
+            checkpoint.remove("image_views");
+        else
+            checkpoint["image_views"] = views;
+    }
+}
+
+JsonRead readOpeningBookState(const Paths &paths, const QString &identity,
+                              const QByteArray &fingerprint)
+{
+    auto stored = readBookState(paths, identity);
+    // Other identities belong to an account and do not change with the file.
+    if (stored.status != ReadStatus::Missing || !identity.startsWith("file://")
+        || fingerprint.isEmpty())
+        return stored;
+    const bool ok = storage::profileTransaction(paths.directory, [&](QSqlDatabase &db) {
+        QSqlQuery query(db);
+        // The reading history knows which copy was read last. Without it, take
+        // the record that was added last.
+        if (!query.prepare(
+                    "SELECT CAST(payload AS BLOB) FROM book_state WHERE format=1 "
+                    "AND identity LIKE 'file://%' AND instr(payload,CAST(? AS TEXT))>0 "
+                    "ORDER BY (SELECT MAX(observed) FROM reading_sessions WHERE "
+                    "reading_sessions.identity=book_state.identity AND book=CAST(? AS TEXT)) "
+                    "DESC,rowid DESC"))
+            return false;
+        query.addBindValue(fingerprint);
+        query.addBindValue(BookmarkStore::bookKey(identity, fingerprint).toUtf8());
+        if (!query.exec())
+            return false;
+        while (query.next()) {
+            const auto parsed = parseJsonObject(query.value(0).toByteArray());
+            auto moved = parsed.object;
+            if (parsed.status != ReadStatus::Ok || moved.value("schema").toDouble(-1) != 1
+                || moved.value("fingerprint").toString().toLatin1() != fingerprint)
+                continue;
+            query.finish();
+            moved["book"] = identity;
+            trimBookState(moved);
+            return recordTransaction(paths.directory, "book:" + identity, {}, maxJsonBytes, &stored,
+                                     &moved, &db);
+        }
+        return !query.lastError().isValid();
+    });
+    if (!ok)
+        return { {}, ReadStatus::DatabaseError };
+    return stored;
+}
+
 bool writeBookState(const Paths &paths, const QString &identity, const QJsonObject &value,
                     const QString &legacy)
 {
@@ -515,9 +604,12 @@ bool writeBookState(const Paths &paths, const QString &identity, const QJsonObje
 }
 
 namespace {
-bool writeBookEdit(const Paths &paths, const QString &identity, const QJsonObject &book,
+bool writeBookEdit(const Paths &paths, const QString &identity, QJsonObject book,
                    const QString &legacy, BookStateEdit edit)
 {
+    // The reader adds its dictionary choice after preparing the checkpoint.
+    if (edit == BookStateEdit::DictionaryChoice)
+        trimBookState(book);
     if (book.value("book").toString() != identity
         || (book.contains("schema") && book.value("schema").toDouble(-1) != 1)
         || QJsonDocument(book).toJson(QJsonDocument::Compact).size() > maxJsonBytes)
@@ -584,6 +676,17 @@ JsonRead normalizePreferences(const JsonRead &read)
     return { clean, ReadStatus::Ok };
 }
 
+bool writeSettingsFile(const QString &path, const QJsonObject &object)
+{
+    const QJsonDocument document(object);
+    auto bytes = document.toJson();
+    // Older builds refuse settings over maxJsonBytes. The compact form keeps
+    // the file readable for them as long as possible.
+    if (bytes.size() > maxJsonBytes)
+        bytes = document.toJson(QJsonDocument::Compact);
+    return bytes.size() <= maxSettingsBytes && writeFileAtomically(path, bytes, "json-write");
+}
+
 bool savePreferences(const QString &path, const QJsonObject &object)
 {
     if (object.contains("schema") && object.value("schema").toDouble(-1) != 1)
@@ -591,18 +694,18 @@ bool savePreferences(const QString &path, const QJsonObject &object)
     auto clean = appearance::cleanPreferences(object);
     clean[sleepDefaultsMigrated] = true;
     clean["schema"] = 1;
-    return writeJson(path, clean);
+    return writeSettingsFile(path, clean);
 }
 } // namespace
 
 JsonRead readPreferencesOnly(const QString &path)
 {
-    return normalizePreferences(readJsonFile(path));
+    return normalizePreferences(readJsonFile(path, maxSettingsBytes));
 }
 
 JsonRead readPreferences(const QString &path)
 {
-    const auto raw = readJsonFile(path);
+    const auto raw = readJsonFile(path, maxSettingsBytes);
     auto clean = normalizePreferences(raw);
     if (clean.status == ReadStatus::Ok && clean.object != raw.object) {
         // A different preference may have changed since this thread read the
@@ -612,7 +715,7 @@ JsonRead readPreferences(const QString &path)
                 diagnostic("settings-cleanup-unsaved", {}, DiagnosticSeverity::Error);
             return clean;
         }
-        if (!writeJson(path, clean.object))
+        if (!writeSettingsFile(path, clean.object))
             diagnostic("settings-cleanup-unsaved", {}, DiagnosticSeverity::Error);
     }
     return clean;
@@ -622,7 +725,7 @@ bool writePreferences(const QString &path, const QJsonObject &object)
 {
     bool saved = false;
     runOnWriterThread([&] {
-        const auto old = normalizePreferences(readJsonFile(path));
+        const auto old = normalizePreferences(readJsonFile(path, maxSettingsBytes));
         if (old.status == ReadStatus::Ok || old.status == ReadStatus::Missing)
             saved = savePreferences(path, object);
     });
@@ -654,7 +757,7 @@ bool updatePreferences(const QString &path, const QJsonObject &before, const QJs
 {
     bool saved = false;
     runOnWriterThread([&] {
-        const auto raw = readJsonFile(path);
+        const auto raw = readJsonFile(path, maxSettingsBytes);
         const auto read = normalizePreferences(raw);
         if (read.status != ReadStatus::Ok && read.status != ReadStatus::Missing)
             return;
@@ -671,9 +774,9 @@ enum class Damage { None, Corrupt, Incompatible, Unreadable };
 
 // Settings without a schema are older settings that reading upgrades. Other
 // versioned files need their schema.
-Damage jsonDamage(const QString &path, bool schemaRequired, int newestSchema = 1)
+Damage jsonDamage(const QString &path, qint64 maxBytes, bool schemaRequired, int newestSchema = 1)
 {
-    const auto read = readJsonFile(path);
+    const auto read = readJsonFile(path, maxBytes);
     switch (read.status) {
     case ReadStatus::Ok:
         break;
@@ -696,9 +799,12 @@ Damage jsonDamage(const QString &path, bool schemaRequired, int newestSchema = 1
                                                                     : Damage::Corrupt;
 }
 
+std::mutex disabledLock;
+QSet<QString> disabledProfiles;
+
 bool syncDirectory(const QString &path)
 {
-    const int descriptor = ::open(QFile::encodeName(path).constData(), O_RDONLY);
+    const int descriptor = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
     if (descriptor < 0)
         return false;
     const bool synced = ::fsync(descriptor) == 0;
@@ -720,7 +826,10 @@ QString moveToBackups(const QString &directory, const QString &name, bool corrup
                       const QStringList &companions)
 {
     const QDir profile(directory);
-    if (!profile.mkpath("backups"))
+    const auto backups = profile.filePath("backups");
+    const bool database = !companions.isEmpty();
+    if (!profile.mkpath("backups") || QFileInfo(backups).isSymLink()
+        || (database && !syncDirectory(backups)))
         return {};
     const QString kind = corrupt ? QStringLiteral(".corrupted") : QString();
     QString backup;
@@ -739,28 +848,87 @@ QString moveToBackups(const QString &directory, const QString &name, bool corrup
                         QFile::encodeName(profile.filePath(to)).constData())
                 == 0;
     };
+    QStringList sources;
     for (const auto &suffix : QStringList{ QString() } + companions) {
-        if (!suffix.isEmpty() && !present(profile.filePath(name + suffix)))
-            continue;
-        if (!move(name + suffix, backup + suffix)) {
-            for (const auto &done : moved)
-                move(backup + done, name + done);
+        struct stat info{};
+        if (::lstat(QFile::encodeName(profile.filePath(name + suffix)).constData(), &info) != 0) {
+            if (errno == ENOENT)
+                continue;
             return {};
         }
+        if (!S_ISREG(info.st_mode))
+            return {};
+        sources.append(suffix);
+    }
+    if (sources.isEmpty())
+        return {};
+    const auto marker = storage::profile::backupMarker(directory);
+    if (database
+        && (!writeJson(marker, qt::object({ { "file", name }, { "backup", backup } }))
+            || !syncDirectory(directory)))
+        return {};
+    const auto rollback = [&] {
+        bool restored = true;
+        for (const auto &done : moved)
+            if (!move(backup + done, name + done))
+                restored = false;
+        if (database && restored && syncDirectory(backups) && syncDirectory(directory))
+            QFile::remove(marker);
+        return QString();
+    };
+    for (const auto &suffix : sources) {
+        if (!move(name + suffix, backup + suffix))
+            return rollback();
         moved.append(suffix);
     }
-    if (!syncDirectory(profile.filePath("backups")) || !syncDirectory(directory))
+    if (!syncDirectory(backups) || !syncDirectory(directory)) {
+        diagnostic("profile-backup-sync-failed", { { "backup", backup } },
+                   DiagnosticSeverity::Warning);
+        if (database)
+            return rollback();
+    }
+    if (database && (!QFile::remove(marker) || !syncDirectory(directory)))
         return {};
     return backup;
 }
 
-// Moves damaged saved data, and data from a newer version, out of the way so
-// Kobalt can start from defaults. False when the storage cannot be used.
+// Whether the marker of an interrupted backup can go, because every file is
+// still in its place. A set that moved in part keeps its marker.
+bool clearUnusedBackupMarker(const QString &directory, const QStringList &companions)
+{
+    const QDir profile(directory);
+    const auto marker = profile::backupMarker(directory);
+    struct stat info{};
+    const auto markerPath = QFile::encodeName(marker);
+    if (::lstat(markerPath.constData(), &info) != 0)
+        return errno == ENOENT;
+    if (!S_ISREG(info.st_mode))
+        return false;
+    const auto record = readJson(marker);
+    const auto file = record.value("file").toString();
+    const auto backup = record.value("backup").toString();
+    if (file.isEmpty() || backup.isEmpty()
+        || ::lstat(QFile::encodeName(profile.filePath(file)).constData(), &info) != 0
+        || !S_ISREG(info.st_mode))
+        return false;
+    // A failed lookup can hide a companion left behind by a partial rollback.
+    for (const auto &suffix : QStringList{ QString() } + companions) {
+        const auto destination = QFile::encodeName(profile.filePath(backup + suffix));
+        if (::lstat(destination.constData(), &info) == 0 || errno != ENOENT)
+            return false;
+    }
+    return QFile::remove(marker) && syncDirectory(directory);
+}
+
+// Only a foreground opening or the Library prepares saved data.
 bool recoverSavedData(const Paths &paths, ProfileRecovery *recovery)
 {
-    const auto failed = [&](const QString &file) {
-        recovery->storageFailed = true;
-        diagnostic("profile-recovery-failed", { { "file", file } }, DiagnosticSeverity::Error);
+    using Problem = ProfileRecovery::Problem;
+    const auto failed = [&](const QString &file, Problem problem = Problem::Storage) {
+        recovery->problem = problem;
+        diagnostic("profile-recovery-failed",
+                   { { "file", file }, { "problem", int(recovery->problem) } },
+                   DiagnosticSeverity::Error);
         return false;
     };
     const auto moveAside = [&](const QString &file, Damage damage,
@@ -774,19 +942,32 @@ bool recoverSavedData(const Paths &paths, ProfileRecovery *recovery)
                    DiagnosticSeverity::Warning);
         return true;
     };
+    const auto database = QFileInfo(paths.database()).fileName();
+    const auto disable = [&] {
+        {
+            std::lock_guard<std::mutex> lock(disabledLock);
+            disabledProfiles.insert(paths.directory);
+        }
+        return failed(database, Problem::Backup);
+    };
+    const QStringList logs{ "-wal", "-journal", "-shm" };
+    if (profileDisabled(paths.directory) || !clearUnusedBackupMarker(paths.directory, logs))
+        return disable();
     const auto settings = QFileInfo(paths.preferences()).fileName();
-    switch (const auto damage = jsonDamage(paths.preferences(), false)) {
+    switch (const auto damage = jsonDamage(paths.preferences(), maxSettingsBytes, false)) {
     case Damage::None:
         break;
     case Damage::Unreadable:
         return failed(settings);
     default:
-        if (!moveAside(settings, damage) || !writePreferences(paths.preferences(), {}))
+        if (!tryStartWriterThread() || !moveAside(settings, damage)
+            || !writePreferences(paths.preferences(), {}))
             return failed(settings);
         recovery->settings = true;
     }
     const auto account = QFileInfo(paths.syncAccount()).fileName();
-    switch (const auto damage = jsonDamage(paths.syncAccount(), true, readwiseSyncAccountSchema)) {
+    switch (const auto damage = jsonDamage(paths.syncAccount(), maxJsonBytes, true,
+                                           readwiseSyncAccountSchema)) {
     case Damage::None:
         break;
     case Damage::Unreadable:
@@ -798,30 +979,77 @@ bool recoverSavedData(const Paths &paths, ProfileRecovery *recovery)
     }
     if (!annotationDatabaseEnabled())
         return true;
-    const auto database = QFileInfo(paths.database()).fileName();
     QString error;
-    switch (const auto state = inspectProfileDatabase(paths.directory, &error)) {
-    case ProfileDatabaseState::Incompatible:
-    case ProfileDatabaseState::Corrupt: {
-        const auto damage = state == ProfileDatabaseState::Incompatible ? Damage::Incompatible
-                                                                        : Damage::Corrupt;
-        diagnostic("profile-database-rejected", { { "error_code", error } },
-                   DiagnosticSeverity::Warning);
-        if (!moveAside(database, damage, { "-wal", "-journal", "-shm" }))
-            return failed(database);
-        recovery->database = true;
-        break;
+    auto state = inspectProfileDatabase(paths.directory, &error);
+    const auto readFailed = [&] {
+        return state == ProfileDatabaseState::Corrupt
+                || (state == ProfileDatabaseState::Unavailable
+                    && error == QLatin1String("database-io"));
+    };
+    // A single failed read is not damage yet. No book is open here.
+    for (int attempt = 0; attempt < 2 && readFailed(); ++attempt) {
+        QThread::msleep(200);
+        state = inspectProfileDatabase(paths.directory, &error);
     }
-    case ProfileDatabaseState::Unavailable:
-        diagnostic("profile-database-unavailable", { { "error_code", error } },
-                   DiagnosticSeverity::Error);
-        return failed(database);
-    default:
-        break;
+    // A lock or a full disk can prevent a migration from writing or committing
+    // even when the old profile is intact. Leave it in place for the next open.
+    if (state == ProfileDatabaseState::InUse
+        || (state == ProfileDatabaseState::Unavailable && !readFailed())) {
+        const bool writeFailed = error == QLatin1String("database-read-only")
+                || error == QLatin1String("database-write")
+                || error == QLatin1String("database-commit")
+                || error == QLatin1String("database-journal");
+        return failed(database, writeFailed ? Problem::Write : Problem::Storage);
+    }
+
+    const auto hasFiles = [&](const QString &file) {
+        for (const auto &suffix : QStringList{ QString() } + logs)
+            if (present(file + suffix))
+                return true;
+        return false;
+    };
+    const bool pending = hasFiles(paths.database() + ".repaired");
+    const bool missing = state == ProfileDatabaseState::Missing;
+    const bool replace = readFailed() || state == ProfileDatabaseState::Incompatible
+            || (missing && hasFiles(paths.database()));
+    if (!pending && !replace)
+        return true;
+
+    // Keep an older build's unfinished repair as evidence. Never install it
+    // over a current database, even if the copy looks complete.
+    bool backedUp = false;
+    if (!tryRunOnWriterThread([&] {
+            closeProfile();
+            if (pending && !moveAside(database + ".repaired", Damage::Incompatible, logs))
+                return;
+            if (replace) {
+                diagnostic("profile-database-rejected", { { "error_code", error } },
+                           DiagnosticSeverity::Warning);
+                if (!moveAside(database,
+                               state == ProfileDatabaseState::Incompatible ? Damage::Incompatible
+                                                                           : Damage::Corrupt,
+                               logs))
+                    return;
+            }
+            backedUp = true;
+        })
+        || !backedUp)
+        return disable();
+    if (replace || missing) {
+        if (!profileTransaction(paths.directory, [](QSqlDatabase &) { return true; })
+            || inspectProfileDatabase(paths.directory) != ProfileDatabaseState::Ready)
+            return failed(database, Problem::FreshDatabase);
+        recovery->database = true;
     }
     return true;
 }
 } // namespace
+
+bool profileDisabled(const QString &directory)
+{
+    std::lock_guard<std::mutex> lock(disabledLock);
+    return disabledProfiles.contains(directory);
+}
 
 bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
 {
@@ -829,13 +1057,21 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
         return false;
     ProfileRecovery recovered;
     const bool usable = recoverSavedData(paths, &recovered);
-    if (recovery)
-        *recovery = recovered;
-    if (!usable)
+    if (!usable) {
+        if (recovery)
+            *recovery = std::move(recovered);
         return false;
+    }
     migratePreviews(paths.previews());
     const QDir directory(paths.directory);
-    bool ok = true;
+    // One damaged old file must not keep the other books closed.
+    bool readingDataSkipped = false;
+    const auto skip = [&](const QString &path, bool readingData = true) {
+        readingDataSkipped |= readingData;
+        const auto file = directory.relativeFilePath(path);
+        recovered.skipped.append(file);
+        diagnostic("profile-import-skipped", { { "file", file } }, DiagnosticSeverity::Warning);
+    };
     const QRegularExpression bookName("^" + QRegularExpression::escape(paths.bookPrefix)
                                       + "[0-9a-f]{64}\\.json$");
     for (const auto &file : directory.entryInfoList({ "*.json" }, QDir::Files | QDir::NoSymLinks)) {
@@ -844,12 +1080,9 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
         const auto read = readJsonFile(file.absoluteFilePath());
         const auto identity = read.object.value("book").toString();
         if (read.status != ReadStatus::Ok || identity.isEmpty()
-            || QFileInfo(paths.bookState(identity)).fileName() != file.fileName()) {
-            ok = false;
-            continue;
-        }
-        if (readBookState(paths, identity).status != ReadStatus::Ok)
-            ok = false;
+            || QFileInfo(paths.bookState(identity)).fileName() != file.fileName()
+            || readBookState(paths, identity).status != ReadStatus::Ok)
+            skip(file.absoluteFilePath());
     }
     for (const auto *name : { "reading-speed", "last-book" }) {
         const auto source = directory.filePath(QString::fromLatin1(name) + ".json");
@@ -858,23 +1091,29 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
                           qstrcmp(name, "last-book") == 0 ? 256 * 1024 : maxJsonBytes)
                             .status
                     != ReadStatus::Ok)
-            ok = false;
+            skip(source);
     }
-    if (annotationDatabaseEnabled()) {
+    if (annotationDatabaseEnabled() && QFileInfo(paths.annotations()).isSymLink()) {
+        skip(paths.annotations());
+    } else if (annotationDatabaseEnabled()) {
         const QDir annotations(paths.annotations());
         const auto folders =
                 annotations.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
         for (const auto &folder : folders) {
             if (folder.fileName() == ".index")
                 continue;
-            const auto metadata =
-                    readJsonFile(folder.filePath() + "/book.json", BookmarkStore::maxFileBytes);
+            const auto bookFile = folder.filePath() + "/book.json";
+            if (QFileInfo(bookFile).isSymLink()) {
+                skip(folder.filePath());
+                continue;
+            }
+            const auto metadata = readJsonFile(bookFile, BookmarkStore::maxFileBytes);
             const auto identity = metadata.object.value("identity").toString();
             const auto fingerprint = metadata.object.value("fingerprint").toString().toLatin1();
             if (metadata.status != ReadStatus::Ok
                 || metadata.object.value("version") != QJsonValue(1) || identity.isEmpty()
                 || BookmarkStore::bookKey(identity, fingerprint) != folder.fileName()) {
-                ok = false;
+                skip(folder.filePath());
                 continue;
             }
             bool recognized = true;
@@ -892,7 +1131,7 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
                     recognized = false;
             }
             if (!recognized) {
-                ok = false;
+                skip(folder.filePath());
                 continue;
             }
             QVector<Bookmark> bookmarks;
@@ -902,13 +1141,13 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
                                             metadata.object.value("title").toString(),
                                             folder.fileName(), fingerprint, paths.database() },
                                           &bookmarks, &state, &error)) {
-                ok = false;
+                skip(folder.filePath());
                 continue;
             }
             const auto backup = paths.directory + "/migration-backup/annotations";
             if (!QDir().mkpath(backup)
                 || !QDir().rename(folder.filePath(), backup + '/' + folder.fileName()))
-                ok = false;
+                skip(folder.filePath());
         }
         // The path lookup index is derived from the old annotation folders.
         // Keep it with the import snapshots rather than mixing it into caches.
@@ -916,14 +1155,14 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
         if (QFileInfo::exists(index) && !QFileInfo(index).isSymLink()) {
             const auto backup = paths.directory + "/migration-backup/annotations";
             if (!QDir().mkpath(backup) || !QDir().rename(index, backup + "/.index"))
-                ok = false;
+                skip(index, false);
         }
         QDir().rmdir(paths.annotations());
     }
     if (QFileInfo::exists(paths.preferences())) {
         const auto settings = readPreferences(paths.preferences());
         if (settings.status != ReadStatus::Ok)
-            ok = false;
+            skip(paths.preferences());
     }
     // Startup can already have created the new diagnostic log. Keep the old
     // reports with the import snapshots so neither copy replaces the other.
@@ -934,9 +1173,16 @@ bool prepareProfile(const Paths &paths, ProfileRecovery *recovery)
         if (QFileInfo::exists(source) && !QFileInfo(source).isSymLink()) {
             if (!QDir().mkpath(diagnostics)
                 || !QFile::rename(source, diagnostics + '/' + QString::fromLatin1(name)))
-                ok = false;
+                skip(source, false);
         }
     }
-    return ok;
+    // Skipped files stay in place, so later openings skip them again.
+    const auto told = QStringLiteral("import-notice");
+    recovered.importFailed = readingDataSkipped
+            && readRecord(paths.directory, told, {}).status == ReadStatus::Missing
+            && writeRecord(paths.directory, told, {}, qt::object({ { "shown", true } }));
+    if (recovery)
+        *recovery = std::move(recovered);
+    return true;
 }
 } // namespace kobalt::storage

@@ -231,6 +231,44 @@ void checkPinScreenHandoff(Factory &factory)
             "Closing behind PIN releases the sensor filter");
 }
 
+// Without a new sample after unlock, Home must receive the angle last seen by the PIN screen.
+void checkCloseAfterPin(Factory &factory)
+{
+    for (bool hidden : { false, true }) {
+        QOrientationSensor sensor;
+        sensor.setIdentifier("kobalt-lock-test");
+        require(sensor.start(), "Start borrowed sensor for PIN close");
+        auto *backend = factory.backend;
+        backend->sample(QOrientationReading::TopUp);
+        bool pin = false;
+        Qt::ScreenOrientation shown = Qt::PrimaryOrientation;
+        ReaderOrientation rotation(
+                &sensor, [&](Qt::ScreenOrientation angle) { shown = angle; }, {},
+                [&] { return pin; });
+        rotation.configure({ { "auto_rotate", true } });
+        rotation.start(Qt::PortraitOrientation);
+        rotation.freeze();
+        if (hidden)
+            rotation.stop(true);
+        pin = true;
+        backend->sample(QOrientationReading::TopDown);
+        const auto timestamp = backend->reading.timestamp();
+        require(sensor.reading()->orientation() == QOrientationReading::TopDown,
+                "The PIN screen did not receive the new angle");
+        pin = false;
+        backend->sample(QOrientationReading::LeftUp);
+        rotation.start(Qt::InvertedPortraitOrientation);
+        require(shown == Qt::PortraitOrientation, "PIN angle replaced the held reading angle");
+        int notifications = 0;
+        QObject::connect(&sensor, &QSensor::readingChanged, [&] { ++notifications; });
+        rotation.stop();
+        require(notifications == 1
+                        && sensor.reading()->orientation() == QOrientationReading::TopDown
+                        && sensor.reading()->timestamp() == timestamp,
+                "Close replaced the PIN sample with a stale reading");
+    }
+}
+
 void checkOpening(Factory &factory)
 {
     for (const auto lock : { Qt::PortraitOrientation, Qt::LandscapeOrientation }) {
@@ -259,6 +297,30 @@ void checkOpening(Factory &factory)
     settle();
     require(f.turns == QList<Qt::ScreenOrientation>{ Qt::PortraitOrientation },
             "Opening obeys the portrait lock");
+    f.turns.clear();
+    f.rotation.reconcileShown(Qt::LandscapeOrientation);
+    f.rotation.start(Qt::LandscapeOrientation);
+    f.rotation.reconcileShown(Qt::PortraitOrientation);
+    require(f.turns == QList<Qt::ScreenOrientation>{ Qt::PortraitOrientation },
+            "A late native quarter turn is corrected once at presentation");
+    f.turns.clear();
+    std::function<void()> present;
+    f.rotation.prepareQuarterTurn = [&](auto turn) { present = std::move(turn); };
+    f.rotation.configure(f.rotation.settings());
+    f.rotation.reconcileShown(Qt::LandscapeOrientation);
+    require(present && f.turns.isEmpty(), "Reselecting Portrait waits for the page layout");
+    present();
+    require(f.turns == QList<Qt::ScreenOrientation>{ Qt::PortraitOrientation },
+            "The prepared page restores Portrait");
+    f.rotation.toggleLock();
+    f.turns.clear();
+    f.rotation.reconcileShown(Qt::InvertedPortraitOrientation);
+    require(f.turns == QList<Qt::ScreenOrientation>{ Qt::PortraitOrientation },
+            "Exact lock also corrects the wrong end of the screen");
+    f.rotation.freeze();
+    f.turns.clear();
+    f.rotation.reconcileShown(Qt::LandscapeOrientation);
+    require(f.turns.isEmpty(), "Presentation never turns a sleeping screen");
 }
 
 void checkSleepLifecycle(Factory &factory)
@@ -474,7 +536,8 @@ int main(int argc, char **argv)
     QList<Qt::ScreenOrientation> turns;
     ReaderOrientation rotation(&sensor, [&](Qt::ScreenOrientation value) { turns.append(value); });
     rotation.configure({});
-    require(!rotation.automatic() && !rotation.locked() && rotation.manual() == Qt::PortraitOrientation,
+    require(!rotation.automatic() && !rotation.locked()
+                    && rotation.manual() == Qt::PortraitOrientation,
             "Old settings without an exact lock keep the default portrait mode");
     rotation.start(Qt::PortraitOrientation);
     require(factory.backend && sensor.isActive(), "Locks start the sensor");
@@ -526,6 +589,7 @@ int main(int argc, char **argv)
     checkExactLock(factory);
     checkNativeHandoff(factory);
     checkPinScreenHandoff(factory);
+    checkCloseAfterPin(factory);
     checkOpening(factory);
     checkSleepLifecycle(factory);
     checkQuarterTurnWake(factory);

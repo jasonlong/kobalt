@@ -2,6 +2,7 @@
 #include "epub_fixture.h"
 #include "reader_inputs.h"
 #include "engine/blaze/adapter/engine_document.h"
+#include "render/page_content.h"
 #include "support/qt_compat.h"
 #include <QBuffer>
 #include <QDir>
@@ -132,6 +133,22 @@ int main(int argc, char **argv)
           ".fit { object-fit: contain; }" },
         { "zero width", "<img src='art.png' width='0' height='100' style='max-height:50px'/>", {} },
         { "zero maximum", "<img src='art.png' width='300' height='100' style='max-width:0'/>", {} },
+        { "background auto",
+          "<div style='height:80px;background-image:url(art.png);background-repeat:no-repeat;"
+          "background-size:auto'>Text</div>",
+          { 40, 40 } },
+        { "background zero width",
+          "<div style='height:80px;background-image:url(art.png);background-repeat:no-repeat;"
+          "background-size:0px auto'>Text</div>",
+          {} },
+        { "background zero height",
+          "<div style='height:80px;background-image:url(art.png);background-repeat:no-repeat;"
+          "background-size:auto 0px'>Text</div>",
+          {} },
+        { "background zero and length",
+          "<div style='height:80px;background-image:url(art.png);background-repeat:no-repeat;"
+          "background-size:0px 10px'>Text</div>",
+          {} },
         { "external SVG img",
           "<img src='art.svg' width='300' height='100' style='max-width:150px'/>",
           { 50, 50 } },
@@ -147,6 +164,25 @@ int main(int argc, char **argv)
                                                { "margin_pixels", 0 },
                                                { "top_margin_pixels", 0 },
                                                { "bottom_margin_pixels", 0 } });
+    // At 129 visible images the regions collapse to one full-page rectangle.
+    for (const int count : { 1, 129 }) {
+        auto data = base;
+        const auto icon = QByteArray("<img src='art.png' style='width:4px;height:4px'/>");
+        data["c.xhtml"] = "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>"
+                + icon.repeated(count) + "</p></body></html>";
+        kobalt::EngineDocument model(kobalt::test::readerFonts());
+        QString error;
+        require(model.openResources(kobalt::test::memoryResources(data),
+                                    kobalt::test::resourceSizes(data), { 800, 1000 }, settings,
+                                    &error),
+                qPrintable(error));
+        const auto image = model.image(0);
+        const auto content = kobalt::pageContent(image);
+        require(content.placeholders.isEmpty() && content.images.rectangles.size() == 1
+                        && (count == 1 || content.images.rectangles.first() == image.rect()),
+                "The icon fixture did not reach the image region limit");
+        require(content.imageOnly == (count == 1), "Incorrect single illustration flag");
+    }
     const auto captureDirectory = qEnvironmentVariable("KOBALT_TEST_IMAGE_PROPORTIONS_CAPTURE_DIR");
     if (!captureDirectory.isEmpty())
         require(QDir().mkpath(captureDirectory),
@@ -170,6 +206,23 @@ int main(int argc, char **argv)
                 qPrintable(error));
         require(model.pages() > 0 && !model.image(0).isNull(),
                 "An SVG with a zero intrinsic side did not lay out");
+        const auto background = [&](const QByteArray &svg) {
+            data["art.svg"] = svg;
+            data["c.xhtml"] = "<html xmlns='http://www.w3.org/1999/xhtml'><body>"
+                              "<p style='background-image:url(art.svg);background-size:contain'>"
+                              "Caption</p></body></html>";
+            require(model.openResources(kobalt::test::memoryResources(data),
+                                        kobalt::test::resourceSizes(data), { 800, 1000 }, settings,
+                                        &error),
+                    qPrintable(error));
+            const auto page = model.image(0);
+            require(!page.isNull(), "Cannot paint the SVG background fixture");
+            return page;
+        };
+        const auto thin = background(data.value("art.svg"));
+        require(redBounds(thin).isEmpty()
+                        && !redBounds(background(base.value("art.svg"))).isEmpty(),
+                "Only a background with two positive sides should draw");
     }
     const int originalPpi = kobalt::readingPpi.load();
     int failures = 0;

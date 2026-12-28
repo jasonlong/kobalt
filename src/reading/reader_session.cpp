@@ -9,19 +9,21 @@
 #include "engine/engine_worker.h"
 #include "render/page_content.h"
 #include "render/preview_paint.h"
+#include "settings/preferences.h"
 #include "settings/typography.h"
 #include "style_sample.h"
 #include "engine/engine_activity.h"
 #include "support/diagnostics.h"
 #include <QElapsedTimer>
 #include "publication/publication.h"
+#include "storage/profile_database.h"
 #include "storage/sleep_snapshot.h"
 #include "storage/preview_store.h"
 #include "support/main_thread.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
-#include "reading/rendering_mode.h"
+#include "rendering_mode.h"
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QFontInfo>
@@ -29,6 +31,7 @@
 #include <QPointer>
 #include <QRegion>
 #include <QTimer>
+#include <algorithm>
 #include <utility>
 
 namespace kobalt {
@@ -126,9 +129,31 @@ void captureChapters(ReaderFrame &result, Engine &engine, const std::function<bo
                 links[i].page = pages.value(i, 0) > 0 ? pages[i] - 1 : -1;
         };
         bookPages(result.chapters);
-        bookPages(result.chapterGraph);
+        // Word counts often add weights to the same destinations. Native
+        // contents can differ, so compare the positions in order first.
+        const auto &contents = result.chapters;
+        auto &graph = result.chapterGraph;
+        if (contents.size() == graph.size()
+            && std::equal(contents.cbegin(), contents.cend(), graph.cbegin(),
+                          [](const ChapterLink &a, const ChapterLink &b) {
+                              return a.position == b.position;
+                          })) {
+            for (int i = 0; i < graph.size(); ++i)
+                graph[i].page = contents[i].page;
+        } else {
+            bookPages(graph);
+        }
+    }
+    // Foreground turns must not restart a scan that they just interrupted.
+    if (engine.mainTextScanPending()) {
+        result.state["book_fraction"] = engine.bookFraction();
+        result.state["slice_start"] = engine.pageStart(0);
+        return;
     }
     auto hints = engine.mainTextHints(true);
+    const auto record = engine.mainTextHintRecord();
+    if (!record.isEmpty())
+        result.state["main_text_hints"] = record;
     bool deferred = false;
     if (!engine.validMainTextRange(hints.first, hints.second, &deferred))
         hints.second.clear();
@@ -256,6 +281,17 @@ ReaderSession::ReaderSession(std::shared_ptr<Engine> retainedEngine, QString pla
 {
 }
 
+void ReaderSession::prepareFonts()
+{
+    EngineScheduler::enqueue([engine = scheduler.engine()] {
+        EngineJob activity;
+        QElapsedTimer timer;
+        timer.start();
+        engine->prepareLayoutFonts();
+        diagnostic("reader-fonts-prepared", { { "elapsed_ms", double(timer.elapsed()) } });
+    });
+}
+
 std::unique_ptr<ReaderSession> ReaderSession::retained()
 {
     if (running || !openingResult_.ready() || !frame.error.isEmpty() || fingerprint.isEmpty())
@@ -282,12 +318,15 @@ std::unique_ptr<ReaderSession> ReaderSession::retained()
     retained->fingerprint = fingerprint;
     retained->syncDigest_ = syncDigest_;
     retained->syncFilenameDigest_ = syncFilenameDigest_;
+    retained->syncPath_ = syncPath_;
     retained->syncFilename_ = syncFilename_;
+    retained->sourceTitle_ = sourceTitle_;
     retained->desired = desired;
     retained->desiredChapterMode = desiredChapterMode;
     retained->temporaryAppearance = temporaryAppearance;
     retained->originalAppearance = originalAppearance;
     retained->desiredSize = desiredSize;
+    retained->screenSize = screenSize;
     retained->scheduler.borrowSource(scheduler);
     retained->identity_ = identity_;
     retained->positions_ = positions_;
@@ -296,7 +335,13 @@ std::unique_ptr<ReaderSession> ReaderSession::retained()
     EngineScheduler::enqueue([engine] {
         EngineJob activity;
         engine->releaseRetired();
-        engine->releaseImages();
+        // The next lease cannot use these documents. Free them while the
+        // host returns to the library, before another open can need the worker.
+        {
+            DiagnosticOperation release("retained-layout-release");
+            engine->dropSideDocuments();
+        }
+        engine->releaseImages(true);
         diagnostic("retained-images-released",
                    { { "cached_pages", engine->cachedPages() },
                      { "resource_cache", engine->resourceStats() } });
@@ -357,6 +402,8 @@ void ReaderSession::open(OpenRequest request, std::function<void(OpeningResult)>
                          OpeningProgress progress, std::function<void(QImage)> coverReady,
                          std::function<void()> reusing)
 {
+    adoptingFullDocument_ = false;
+    viewportEditPending_ = false;
     openingPipeline.open(std::move(request), std::move(finished), std::move(progress),
                          std::move(coverReady), std::move(reusing));
 }
@@ -376,6 +423,7 @@ void ReaderSession::openPreview(const ReaderSession &source, QSize size,
                                 std::function<void(ReaderSession &)> firstEdit)
 {
     scheduler.borrowSource(source.scheduler);
+    screenSize = source.screenSize;
     positions_ = source.positions_;
     usePublisherPageNumbers = source.usePublisherPageNumbers;
     markupQueries.copyRequest(source.markupQueries);
@@ -472,7 +520,7 @@ void ReaderSession::openPreview(const ReaderSession &source, QSize size,
                         guard->desired = result.state;
                         if (edited && guard->layoutReady_) {
                             requested.replaceIn(guard->desired);
-                            guard->request(true);
+                            guard->request(RequestKind::Reflow);
                         }
                         finished(result.error);
                         if (guard) {
@@ -488,12 +536,12 @@ bool ReaderSession::setVerticalMargins(int margin)
 {
     if (temporaryTypography())
         return false;
-    if (margin < 0 || margin > maximumMarginPixels())
+    if (margin < 0 || margin > readingPixels(marginLimit()))
         return false;
     if (margin != topMargin() || margin != bottomMargin()) {
         desired["top_margin_pixels"] = margin;
         desired["bottom_margin_pixels"] = margin;
-        request(true);
+        request(RequestKind::Reflow);
     }
     return true;
 }
@@ -512,8 +560,10 @@ void ReaderSession::showFullDocument(quint64 job)
 {
     if (!scheduler.current(job))
         return;
-    fullDocumentPending_ = true;
-    // The layout took this long. The next turn shows it, maybe much later.
+    // A layout can finish after switching to Faster. Keep its time, but
+    // only Hybrid should adopt it on a turn or in Navigate.
+    fullDocumentPending_ = renderingMode::countsInBackground();
+    // The layout took this long. The reader may show it much later.
     if (layoutReadyMilliseconds_ < 0 && layoutClock_.isValid())
         layoutReadyMilliseconds_ = layoutClock_.elapsed();
 }
@@ -562,22 +612,29 @@ void ReaderSession::printedPageLabels(QStringList positions,
 }
 
 void ReaderSession::requestAppearance(const appearance::Requested &settings, QSize size,
-                                      int chapterMode)
+                                      int chapterMode, bool stripsChanged)
 {
-    // While the appearance changes, a count would be thrown away.
-    navigator.resetTurnCount();
-    openingPipeline.setBackgroundCounting(false);
     auto next = desired;
     if (temporaryTypography())
         appearance::copy(next, temporaryAppearance);
     else
         settings.replaceIn(next);
     const bool resized = size.isValid() && size != desiredSize;
-    if (resized)
+    if (resized) {
+        // A strip edit can arrive with a rotation or be superseded by a resize.
+        if (stripsChanged)
+            viewportEditPending_ = true;
         desiredSize = size;
+    }
     const int previousMode = desiredChapterMode >= 0
             ? desiredChapterMode
             : (frame.state.contains("book_fraction") ? 1 : 0);
+    if (chapterMode >= 0) {
+        // Switching back from Faster to Hybrid can reuse a prepared layout.
+        // A reflow below cancels the switch if the layout changes.
+        fullDocumentPending_ =
+                chapterMode == hybridChapterMode && frame.state.value("whole_book_ready").toBool();
+    }
     // Hybrid rendering: another appearance or page size goes back to the
     // chapter, which is quick, and the whole book follows in the background.
     // The same appearance keeps what is shown. An automatic Hybrid edit
@@ -590,9 +647,12 @@ void ReaderSession::requestAppearance(const appearance::Requested &settings, QSi
     else if (chapterMode == hybridChapterMode
              || (chapterMode < 0 && renderingMode::countsInBackground()))
         chapterMode = next != desired || resized ? 1 : -1;
-    if (chapterMode >= 0)
-        fullDocumentPending_ = false;
-    const bool modeChanged = chapterMode >= 0 && chapterMode != previousMode;
+    // A publisher page label refresh can start adopting the whole book in
+    // the same Settings save that selects Faster. The displayed chapter
+    // no longer tells us which layout the worker will return.
+    const bool modeChanged = chapterMode >= 0
+            && (chapterMode != previousMode
+                || (chapterMode == 1 && desiredChapterMode < 0 && adoptingFullDocument_));
     if (next != desired || resized || modeChanged) {
         if (chapterMode >= 0)
             desiredChapterMode = chapterMode;
@@ -604,10 +664,10 @@ void ReaderSession::requestAppearance(const appearance::Requested &settings, QSi
                                               : RenderReason::Appearance);
         // Only the chapter mode changes: Hybrid shows the whole book that its
         // build laid out.
-        switchingMode_ = next == desired && !resized;
+        const auto kind =
+                next == desired && !resized ? RequestKind::ModeChange : RequestKind::Reflow;
         desired = next;
-        request(true, reason);
-        switchingMode_ = false;
+        request(kind, reason);
     }
 }
 
@@ -626,8 +686,8 @@ bool ReaderSession::style(int pixels, int spacing, const QString &face, int marg
 {
     if (temporaryTypography())
         return false;
-    if (pixels < minimumFontPixels() || pixels > maximumFontPixels() || spacing < 100
-        || spacing > maximumLineSpacing || margin < 0 || margin > maximumMarginPixels()
+    if (pixels < minimumFontPixels() || pixels > maximumFontPixels() || spacing < minimumLineSpacing
+        || spacing > maximumLineSpacing || margin < 0 || margin > readingPixels(marginLimit())
         || (!face.isEmpty() && !frame.fonts.contains(face))
         || (alignment != "publisher" && alignment != "left" && alignment != "justify"
             && alignment != "center" && alignment != "right"))
@@ -640,7 +700,7 @@ bool ReaderSession::style(int pixels, int spacing, const QString &face, int marg
     next["text_alignment"] = alignment;
     if (next != desired) {
         desired = next;
-        request(true);
+        request(RequestKind::Reflow);
     }
     return true;
 }
@@ -652,7 +712,7 @@ void ReaderSession::setDarkMode(bool enabled)
     if (desired.value("dark_mode").toBool(false) == enabled)
         return;
     desired["dark_mode"] = enabled;
-    request(true);
+    request(RequestKind::Reflow);
 }
 
 bool ReaderSession::setThickness(int steps)
@@ -662,7 +722,7 @@ bool ReaderSession::setThickness(int steps)
         return false;
     if (steps != thickness()) {
         desired["weight_steps"] = steps;
-        request(true);
+        request(RequestKind::Reflow);
     }
     return true;
 }
@@ -679,7 +739,7 @@ bool ReaderSession::setWeight(int steps)
         return false;
     if (steps != weight()) {
         desired[axis.available() ? "font_weight" : "weight_steps"] = steps;
-        request(true);
+        request(RequestKind::Reflow);
     }
     return true;
 }
@@ -692,7 +752,7 @@ bool ReaderSession::setOpticalSize(double points)
         return false;
     if (points != opticalSize()) {
         desired["font_optical_size"] = points;
-        request(true);
+        request(RequestKind::Reflow);
     }
     return true;
 }
@@ -703,7 +763,7 @@ bool ReaderSession::setBookBeautifier(bool enabled)
         return false;
     for (const auto *key : appearance::beautifierKeys)
         desired[key] = enabled;
-    request(true);
+    request(RequestKind::Reflow);
     return true;
 }
 
@@ -715,7 +775,7 @@ bool ReaderSession::setHyphenation(const QString &mode)
         return false;
     if (mode != hyphenation()) {
         desired["hyphenation"] = mode;
-        request(true);
+        request(RequestKind::Reflow);
     }
     return true;
 }
@@ -730,9 +790,36 @@ bool ReaderSession::paginationPending() const
     return openingPipeline.paginationPending();
 }
 
-void ReaderSession::requestPagination()
+void ReaderSession::setPaginationTiming(renderingMode::Pagination timing)
 {
-    openingPipeline.requestPagination();
+    openingPipeline.setPaginationTiming(timing);
+}
+
+void ReaderSession::setEditingAppearance(bool editing)
+{
+    openingPipeline.setEditingAppearance(editing);
+}
+
+bool ReaderSession::paginationDeferred() const
+{
+    return openingPipeline.paginationDeferred();
+}
+
+void ReaderSession::requestPagination(bool navigate)
+{
+    openingPipeline.requestPagination(navigate);
+}
+
+bool ReaderSession::adoptWholeBookForNavigation()
+{
+    if (!fullDocumentPending_ || running || hasPendingTurn() || !navigator.canTurn()
+        || !frame.state.contains("book_fraction") || !renderingMode::countsInBackground())
+        return false;
+    // Only the foreground render can switch layouts. An empty target keeps
+    // the current passage and lets the worker check the prepared book again.
+    cancelPagePreview();
+    request();
+    return true;
 }
 
 void ReaderSession::cancelPendingTurn()
@@ -869,24 +956,30 @@ void ReaderSession::sleepWallpapers(const QStringList &directories, const QStrin
             });
 }
 
-void ReaderSession::returnPage(QString position, std::function<void(int)> finished)
+void ReaderSession::returnPage(QString position, std::function<void(PassagePage)> finished)
 {
     const auto latest = scheduler.layouts();
     const auto layout = latest->load();
     const auto lease = scheduler.lease();
-    scheduler.query<int>(
+    scheduler.query<PassagePage>(
             [position, latest, layout, lease](Engine &engine) {
                 const auto current = [&] {
                     return latest->load() == layout && lease && !lease->revoked();
                 };
+                PassagePage result;
                 if (!current())
-                    return -1;
+                    return result;
                 // A jump can adopt the prepared book. A chapter's text fraction
                 // can still give a different page even after counting finishes.
                 int page = engine.wholeBookPages({ position }, current).value(0);
                 if (page <= 0 && current())
                     page = engine.bookPages({ position }, current).value(0);
-                return page > 0 ? page - 1 : -1;
+                result.bookPage = page > 0 ? page - 1 : -1;
+                const int loaded =
+                        engine.pagesOf({ position }, false, nullptr, current).value(0, -1);
+                if (loaded >= 0)
+                    result.start = engine.pageStart(loaded);
+                return result;
             },
             [layout, lease](ReaderSession &owner) {
                 return owner.scheduler.currentLayout(layout, lease);
@@ -949,7 +1042,8 @@ void ReaderSession::pageSummary(int page, std::function<void(PageSummary)> finis
                 summary.excerpt = engine.pageExcerpt(local);
                 if (printed)
                     summary.printedPage = engine.printedPageLabel(summary.start);
-                summary.chapter = engine.chapterTitle(summary.start);
+                // Bookmark storage refuses longer titles.
+                summary.chapter = storage::boundedText(engine.chapterTitle(summary.start), 512);
                 if (pairedWindow && engine.fullDocumentReady() && !summary.start.isEmpty())
                     summary.bookPage = qMax(-1, engine.bookPages({ summary.start }).value(0) - 1);
                 return summary;
@@ -967,40 +1061,53 @@ void ReaderSession::cancelPagePreview()
 
 void ReaderSession::previewPage(int page, QSize bounds, std::function<void(QImage)> finished)
 {
+    previewPages({ page }, bounds, [finished](int, QImage image) { finished(std::move(image)); });
+}
+
+void ReaderSession::previewPages(const QVector<int> &requested, QSize bounds,
+                                 std::function<void(int, QImage)> finished)
+{
     cancelPagePreview();
-    if (running || retiring || !scheduler.active() || page < 0 || page >= pages()
+    if (running || retiring || !scheduler.active() || requested.isEmpty() || requested.size() > 3
         || bounds.isEmpty() || qint64(bounds.width()) * bounds.height() > 1024 * 1024)
         return;
+    for (int page : requested)
+        if (page < 0 || page >= pages())
+            return;
     const auto current = scheduler.previewGuard();
     const auto engine = scheduler.engine();
     const auto markup = markupQueries.request();
     const auto markupGeneration = markupQueries.generation();
     const bool dark = frame.state.value("dark_mode").toBool(false);
     QPointer<ReaderSession> guard(this);
-    EngineScheduler::enqueue([engine, guard, page, bounds, finished, current, markup,
+    EngineScheduler::enqueue([engine, guard, requested, bounds, finished, current, markup,
                               markupGeneration, dark] {
         if (!current())
             return;
         EngineJob activity;
-        auto full = engine->image(page);
-        if (!full.isNull() && !markup.saved.isEmpty()) {
-            QVector<QPair<QString, QString>> ranges;
-            for (const auto &range : markup.saved)
-                ranges.append(qMakePair(range.start, range.end));
-            const auto geometry = engine->pageRangeRects(page, ranges);
-            bool marked = false;
-            for (const auto &rectangles : geometry)
-                marked = marked || !rectangles.isEmpty();
-            if (marked)
-                render::paintPreviewHighlights(full, geometry, markup.saved, dark);
+        QVector<QPair<QString, QString>> ranges;
+        for (const auto &range : markup.saved)
+            ranges.append(qMakePair(range.start, range.end));
+        for (int page : requested) {
+            if (!current())
+                return;
+            auto full = engine->image(page);
+            if (!full.isNull() && !ranges.isEmpty()) {
+                const auto geometry = engine->pageRangeRects(page, ranges);
+                bool marked = false;
+                for (const auto &rectangles : geometry)
+                    marked = marked || !rectangles.isEmpty();
+                if (marked)
+                    render::paintPreviewHighlights(full, geometry, markup.saved, dark);
+            }
+            if (!current())
+                return;
+            const auto image = render::scalePagePreview(full, bounds);
+            EngineScheduler::deliver([guard, page, image, finished, current, markupGeneration] {
+                if (guard && current() && guard->markupGeneration() == markupGeneration)
+                    finished(page, image);
+            });
         }
-        const auto image = full.scaled(bounds, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        if (!current())
-            return;
-        EngineScheduler::deliver([guard, image, finished, current, markupGeneration] {
-            if (guard && current() && guard->markupGeneration() == markupGeneration)
-                finished(image);
-        });
     });
 }
 
@@ -1030,12 +1137,15 @@ void ReaderSession::previewAdjacentPage(int direction, QSize bounds, QStringList
             ranges.append(qMakePair(range.start, range.end));
         auto preview = engine->previewTurn(direction, ranges, current, bookmarkPositions,
                                            adoptingFullDocument);
-        if (!current() || preview.image.isNull())
+        if (!current())
             return;
-        if (!markup.saved.isEmpty())
-            render::paintPreviewHighlights(preview.image, preview.ranges, markup.saved, dark);
-        const auto image =
-                preview.image.scaled(bounds, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        // A page without a picture still answers, so the caller can ask for the next one.
+        QImage image;
+        if (!preview.image.isNull()) {
+            if (!markup.saved.isEmpty())
+                render::paintPreviewHighlights(preview.image, preview.ranges, markup.saved, dark);
+            image = render::scalePagePreview(preview.image, bounds);
+        }
         slowdown.checkpoint();
         if (!current())
             return;
@@ -1196,10 +1306,10 @@ void ReaderSession::imageAt(QPoint point, std::function<void(QImage)> finished,
 }
 
 bool ReaderSession::linkDetails(const QString &source, std::function<void(LinkDetails)> finished,
-                                std::function<bool()> current, bool noteOnly,
+                                std::function<bool()> current, LinkLookup lookup,
                                 std::function<void()> dropped)
 {
-    return markupQueries.linkDetails(source, std::move(finished), std::move(current), noteOnly,
+    return markupQueries.linkDetails(source, std::move(finished), std::move(current), lookup,
                                      std::move(dropped));
 }
 
@@ -1272,6 +1382,15 @@ void ReaderSession::rangeRectGroups(QVector<QPair<QString, QString>> ranges,
     markupQueries.rangeRectGroups(std::move(ranges), std::move(finished));
 }
 
+void ReaderSession::setScreenSize(QSize screen)
+{
+    screenSize = screen;
+    const int limit = readingPixels(marginLimit());
+    for (const auto *key : appearance::marginKeys)
+        if (desired.value(key).toInt() > limit)
+            desired[key] = limit;
+}
+
 void ReaderSession::resize(QSize size)
 {
     if (size == desiredSize || size.width() < 320 || size.height() < 240)
@@ -1281,12 +1400,12 @@ void ReaderSession::resize(QSize size)
     // another appearance does in requestAppearance(). Laying out the whole
     // book again would hold up the reader; it follows in the background.
     if (!preview_ && renderingMode::countsInBackground()) {
-        navigator.resetTurnCount();
-        openingPipeline.setBackgroundCounting(false);
+        if (!paginationDeferred())
+            openingPipeline.resetPagination();
         fullDocumentPending_ = false;
         desiredChapterMode = 1;
     }
-    request(true, RenderReason::PageLayout);
+    request(RequestKind::Reflow, RenderReason::PageLayout);
 }
 
 int ReaderSession::firstMainPage() const
@@ -1425,12 +1544,30 @@ void ReaderSession::applyChapterMarks(const QJsonObject &marks)
     request();
 }
 
+void ReaderSession::retryImage(int resource)
+{
+    if (resource < 0 || running || retiring || navigator.hasPendingTurn())
+        return;
+    if (retryRevision != scheduler.revision())
+        imageRetries.clear();
+    retryRevision = scheduler.revision();
+    if (!imageRetries.contains(resource))
+        imageRetries.append(resource);
+    loadImages();
+}
+
 void ReaderSession::loadImages()
 {
+    if (retryRevision != scheduler.revision())
+        imageRetries.clear();
     if (retiring || running || navigator.hasPendingTurn() || loadingImage || !scheduler.active()
-        || !openingResult_.ready() || frame.resources.value("pending_images").toInt() == 0
+        || !openingResult_.ready()
+        || (imageRetries.isEmpty() && frame.resources.value("pending_images").toInt() == 0)
         || !frame.error.isEmpty())
         return;
+    // First publish the loading state. The next pass does the transfer, so
+    // even a slow retry gives immediate feedback and cannot be queued twice.
+    const int retry = imageRetries.isEmpty() ? -1 : imageRetries.takeFirst();
     loadingImage = true;
     const auto engine = scheduler.engine();
     const auto latest = scheduler.frames();
@@ -1441,7 +1578,7 @@ void ReaderSession::loadImages()
     const auto markup = markupQueries.request();
     const auto markupGeneration = markupQueries.generation();
     const bool preview = preview_;
-    EngineScheduler::enqueue([guard, engine, latest, job, lease, preview, positions, markup,
+    EngineScheduler::enqueue([guard, engine, latest, job, lease, preview, positions, markup, retry,
                               markupGeneration, printed = usePublisherPageNumbers] {
         EngineJob activity;
         ReaderFrame result;
@@ -1454,10 +1591,10 @@ void ReaderSession::loadImages()
             QElapsedTimer timer;
             if (timing)
                 timer.start();
-            loaded = engine->loadNextImage();
+            loaded = retry >= 0 ? engine->retryImage(retry) : engine->loadNextImage(current);
             if (loaded && current())
                 result = capture(*engine, positions, false, markup, markupGeneration, printed);
-            if (loaded && timing)
+            if (loaded && timing && retry < 0)
                 diagnostic("image-load-end",
                            { { "elapsed_ms", double(timer.elapsed()) },
                              { "current", current() },
@@ -1469,13 +1606,14 @@ void ReaderSession::loadImages()
         // neighbours that the next image will immediately invalidate.
         const bool refill = loaded && !preview && result.error.isEmpty()
                 && result.resources.value("pending_images").toInt() == 0 && current();
-        EngineScheduler::deliver([guard, loaded, refill, result = std::move(result), job, lease] {
+        EngineScheduler::deliver([guard, loaded, refill, result = std::move(result), job, lease,
+                                  retry] {
             if (!guard) {
                 return;
             }
             guard->completeFrameMarkup(
                     std::move(result), job, lease,
-                    [guard, loaded, refill, job, lease](ReaderFrame result) {
+                    [guard, loaded, refill, job, lease, retry](ReaderFrame result) {
                         if (!guard || guard->scheduler.lease() != lease)
                             return;
                         guard->loadingImage = false;
@@ -1487,9 +1625,10 @@ void ReaderSession::loadImages()
                                 guard->updated();
                         }
                         if (guard) {
-                            if (refill && job == guard->scheduler.revision())
+                            if (refill && guard->imageRetries.isEmpty()
+                                && job == guard->scheduler.revision())
                                 guard->openingPipeline.resumeIdleWork(1, job);
-                            else if (loaded || job != guard->scheduler.revision())
+                            else if (loaded || retry >= 0 || job != guard->scheduler.revision())
                                 guard->loadImages();
                         }
                     });
@@ -1526,8 +1665,9 @@ void ReaderSession::clearRenderProgress()
         renderProgressChanged();
 }
 
-void ReaderSession::request(bool appearanceChange, RenderReason reason)
+void ReaderSession::request(RequestKind kind, RenderReason reason)
 {
+    const bool appearanceChange = kind != RequestKind::Navigation;
     if (openingPreview_ && appearanceChange) {
         int choice = 0;
         if (desiredSize == openingPreview_->size) {
@@ -1555,7 +1695,7 @@ void ReaderSession::request(bool appearanceChange, RenderReason reason)
         layoutReady_ = false;
         scheduler.invalidateLayout();
         // Hybrid's switch to the whole book keeps the layout it has timed.
-        if (!switchingMode_) {
+        if (kind == RequestKind::Reflow) {
             layoutClock_.start();
             layoutReadyMilliseconds_ = -1;
             ++layoutStarts_;
@@ -1576,6 +1716,21 @@ void ReaderSession::request(bool appearanceChange, RenderReason reason)
         dispatch();
 }
 
+// A resize can supersede an edit, so compare the displayed settings. Automatic
+// landscape columns and pixel-only edits leave the grace period alone.
+static bool paginationChanged(const QJsonObject &before, const QJsonObject &after)
+{
+    for (const auto *key : appearance::keys) {
+        const QLatin1String name(key);
+        if (name == "columns" && after.value("two_columns_landscape").toBool())
+            continue;
+        if (name != "dark_mode" && name != "weight_steps" && name != "normalize_text_colors"
+            && before.value(name) != after.value(name))
+            return true;
+    }
+    return false;
+}
+
 void ReaderSession::dispatch(bool pageTurn, std::function<void()> afterFrame)
 {
     running = true;
@@ -1587,6 +1742,8 @@ void ReaderSession::dispatch(bool pageTurn, std::function<void()> afterFrame)
     const bool keepLayout = navigation.keepLayout && !navigation.anchor.isEmpty();
     const bool swapToFull =
             !keepLayout && std::exchange(fullDocumentPending_, false) && desiredChapterMode < 0;
+    if (swapToFull)
+        adoptingFullDocument_ = true;
     // A ready notification is only a try. Keep it local to this job until
     // adoption succeeds, so a superseded try cannot request a full load.
     RenderLayout layout{ desired, desiredSize, desiredChapterMode, swapToFull,
@@ -1725,6 +1882,15 @@ void ReaderSession::dispatch(bool pageTurn, std::function<void()> afterFrame)
                             guard->dispatch(false, afterFrame);
                             return;
                         }
+                        if (!failed && !guard->preview_ && result.state.contains("book_fraction")
+                            && renderingMode::countsInBackground()) {
+                            if (result.turnDirection)
+                                guard->openingPipeline.pageTurned();
+                            else if (guard->renderProgress_.active
+                                     && (guard->viewportEditPending_
+                                         || paginationChanged(guard->frame.state, result.state)))
+                                guard->openingPipeline.appearanceChanged();
+                        }
                         guard->frame = result;
                         // Count only turns that reached the displayed frame. A chapter
                         // switch can deliver one turn with unrelated page numbers.
@@ -1737,6 +1903,8 @@ void ReaderSession::dispatch(bool pageTurn, std::function<void()> afterFrame)
                         // Explicit mode is pending intent, not the mode of
                         // completed frames. Later requests use that frame.
                         guard->desiredChapterMode = -1;
+                        guard->adoptingFullDocument_ = false;
+                        guard->viewportEditPending_ = false;
                         if (diagnosticsActive())
                             diagnostic("frame-ready",
                                        { { "render_id", double(job) }, { "page", guard->page() } },

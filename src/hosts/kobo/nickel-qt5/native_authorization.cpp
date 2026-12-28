@@ -1,5 +1,5 @@
 #include "support/qt_compat.h"
-#include "hosts/kobo/nickel-qt5/native_types.h"
+#include "native_types.h"
 #include "native_account.h"
 #include "hosts/kobo/common/publication_source.h"
 #include "hosts/kobo/common/native_authorization.h"
@@ -37,13 +37,12 @@ struct Api
             symbol<decltype(openBorrowed)>("_ZN24OverDriveWorkflowManager8openBookERK6Volume");
     QObject *(*volumes)() = symbol<decltype(volumes)>("_ZN13VolumeManager14sharedInstanceEv");
     QObject *(*sync)() = symbol<decltype(sync)>("_ZN13N3SyncManager14sharedInstanceEv");
-    // Require the selected resource adapter as well as the native Volume size
-    // and exported authorization functions.
-    bool archiveAvailable = native::publicationSource().available();
+    // The native API must be initialized on the GUI thread.
+    bool initializedOnGuiThread = native::onPublicationThread();
 
     bool ready() const
     {
-        return archiveAvailable
+        return initializedOnGuiThread
                 && QMetaType::sizeOf(QMetaType::type("Volume")) == int(sizeof(Volume)) && get && id
                 && device && dbName && connection && warning && borrowed && openBorrowed && volumes
                 && sync && symbol<void *>("_ZN6VolumeD1Ev") && nativeMaybeExitBook
@@ -147,6 +146,14 @@ NativeAuthorization::NativeAuthorization(QObject *parent) : QObject(parent)
 NativeAuthorization::~NativeAuthorization()
 {
     end();
+}
+
+QString NativeAuthorization::currentAccountKey() const
+{
+    if (!connected_ || !api().device() || !api().databaseOpen())
+        return {};
+    const auto account = api().account();
+    return account.valid ? QStringLiteral("user:") + account.identity : QString();
 }
 
 bool NativeAuthorization::begin(const QString &book)

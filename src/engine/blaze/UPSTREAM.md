@@ -13,7 +13,6 @@ Each entry starts with a short summary and then gives the details. **Code:** nam
 - "Present upstream" means that upstream still has the behavior that Blaze changed.
 - "Partly upstream" means that upstream has part of the change.
 - "Not upstream" means that upstream has no such feature or interface.
-- An entry that we did not compare with upstream says so.
 
 Speed figures are single trials of one operation on one device, a Kobo Clara BW, unless the entry names another machine. They do not add up to a gain for a whole book.
 
@@ -38,7 +37,9 @@ Upstream decodes the full image and then scales it down. When the drawing target
 
 It helps only images that are drawn at half their size or less. Covers and photos in EPUBs are often that large. Decoding and scaling such a JPEG took roughly a quarter of the CPU time. The output is not the same pixel for pixel, so check the quality on real images.
 
-**Code:** [lvimg.h](crengine/include/lvimg.h), `LVJpegImageSource::Decode` in [lvimg.cpp](crengine/src/lvimg.cpp), the decoder callback in [lvdrawbuf.cpp](crengine/src/lvdrawbuf.cpp), and `SmoothRowScaler` in [qimagescale_p.h](crengine/qimagescale/qimagescale_p.h).
+On ARM with NEON, the row scaler keeps three rows of horizontal sums when it shrinks both dimensions and the output height exceeds half the input height. Adjacent output rows can share a source row. Filtering that row once saves work on large covers. The horizontal and vertical steps round at the same points as the full image filter.
+
+**Code:** [lvimg.h](crengine/include/lvimg.h), `LVJpegImageSource::Decode` in [lvimg.cpp](crengine/src/lvimg.cpp), the decoder callback in [lvdrawbuf.cpp](crengine/src/lvdrawbuf.cpp), and `SmoothRowScaler` in [qimagescale.cpp](crengine/qimagescale/qimagescale.cpp).
 
 **Upstream:** present upstream.
 
@@ -98,6 +99,18 @@ LunaSVG can still refuse a file for a reason after its root element: damaged XML
 
 **Upstream:** present upstream.
 
+### Opaque SVG pixels keep their RGB values
+
+**Summary:** Blaze skips three divisions per opaque pixel when it converts the LunaSVG bitmap.
+
+LunaSVG supplies premultiplied RGB. Upstream converts each nonzero alpha pixel to straight RGB by multiplying each channel by 255 and dividing by alpha. At alpha 255 the channels already have the required values. Blaze only inverts the alpha byte for these pixels. Partially transparent pixels still need the division.
+
+On a Kobo Clara BW, painting the first page of Project Gutenberg's *Alice's Adventures in Wonderland* took 342 ms before and 175 ms after the change. The cover is a JPEG inside an inline SVG. These are medians of seven renders per build at 1072 × 1448. The rendered pixels matched in every run.
+
+**Code:** `LVSvgImageSource::Decode` in [lvimg.cpp](crengine/src/lvimg.cpp).
+
+**Upstream:** present upstream.
+
 ### Packed hyphenation patterns
 
 **Summary:** hyphenation patterns can load from a compact binary file, with the XML patterns as a fallback.
@@ -114,7 +127,9 @@ In Kobalt the host supplies the packed files. Upstream could build them with its
 
 **Summary:** the style pass tests fewer selectors per node, with the same cascade order.
 
-Upstream already checks the class of the first rule with `quickClassCheck`, but it still walks every selector. Blaze adds two filters. Active stylesheets index the selectors that require a class, so a node only visits the selectors for its own classes and the selectors without a class. Each selector also records the element names and classes that its ancestors must have, and a quick ancestor check rejects it before the full match. The merge keeps the cascade order: a tie still goes to the element chain.
+Upstream already checks the class of the first rule with `quickClassCheck`, but it still walks every selector. Blaze adds two filters. Active stylesheets index universal selectors whose first rule requires a class or ID. The matcher looks up the node's classes and ID, including the original ID before EPUB import added a chapter prefix. It also visits all unindexed selectors. Class and ID hashes share buckets. The full selector check resolves collisions. Pseudo-element rules stay out of the index because they can test the originating element.
+
+Each selector also records the element names and classes that its ancestors must have. A quick ancestor check rejects it before the full match. The merge keeps the cascade order. A tie still goes to the element chain.
 
 Both filters are the same idea as in browser engines. Blink's [RuleSet](https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/css/rule_set.h) groups rules by id, class and tag, and WebKit's [SelectorFilter](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/css/SelectorFilter.h) rejects descendant selectors with a Bloom filter of ancestor names and classes.
 
@@ -123,6 +138,26 @@ The gain depends on the stylesheet. On a fixture with many class rules, opening 
 **Code:** [css_ancestors.cpp](extensions/css_ancestors.cpp), [css_class_index.cpp](extensions/css_class_index.cpp), and `quickAncestorCheck` and the merge in [lvstsheet.cpp](crengine/src/lvstsheet.cpp). The index updates in `detachScope` follow Blaze's stylesheet scopes, described in the next entry.
 
 **Upstream:** present upstream.
+
+### Carry the visibility of ancestors during layout
+
+**Summary:** When Blaze sets the rendering methods after computing styles, it passes down whether a non-root ancestor has `display: none`.
+
+Each parent reads its own display value when it first visits an element child. Children still finish before the parent. During parsing, the tree can change, so the parser still checks the live ancestors.
+
+**Code:** `initNodeRendMethod` and `updateRendMethod` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
+
+**Upstream:** present upstream. During layout, `initNodeRendMethod` calls `hasInvisibleParent`, which walks from the node towards the root looking for `display: none`.
+
+### Reuse a plain paragraph or span style
+
+**Summary:** adjacent text paragraphs or spans can share a computed style within one parent when their tags and attributes match.
+
+KePub often wraps each sentence in a span with a different ID. Spans can differ in ID value if neither stylesheet checked an ID selector or attribute nor used an index with ID selectors. The parser checks the previous sibling again after closing it. It also accepts paragraphs that contain only text and text-only spans if the saved style is unchanged. During layout, Blaze visits the children of a paragraph even when it reuses the parent style. It checks for selector dependencies again after leaving the subtree. The layout pass keeps its own candidate while visiting children. Each pass resolves the font for the current fragment. A sibling selector, pseudo-class, text condition, pseudo-element or node-dependent declaration prevents reuse, even if its condition fails. Inline styles take the ordinary path. The reader still recomputes styles after it marks the body text.
+
+**Code:** `onBodyEnter` and `updateStyleDataRecursive` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp), with the selector checks in [lvstsheet.cpp](crengine/src/lvstsheet.cpp).
+
+**Upstream:** present upstream. Both `onBodyEnter` and `updateStyleDataRecursive` call `initNodeStyle` for each ordinary paragraph or span, even when it matches the previous sibling.
 
 ### Stylesheet scopes copy selectors only when needed
 
@@ -138,9 +173,11 @@ Upstream `LVStyleSheet::push()` copies every selector chain with `dup()`, and `p
 
 **Summary:** a walk over the children of a large parent is linear, not quadratic.
 
-Looking up the index of a child scans the child list from the start. Blaze first tries the entries beside the last result for the same parent. It still compares each entry, so a wrong guess only costs the normal scan. This matters for flat books, where one chapter body holds thousands of paragraphs. We did not measure it on its own.
+Before scanning from the start, Blaze checks the last child index for the same parent and its immediate neighbors. In lists of at least 64 children, it checks two slots on either side. This covers chapter targets separated by a rule or an unlinked paragraph. Long lists have a separate hint so that a lookup in a short list of ancestors does not displace it.
 
-**Code:** `findChildIndex` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
+While building the table of contents, Blaze remembers the last direct child and the count of earlier matches for two parent and tag pairs. This lets normalized XPointers resume counting even when targets alternate between headings and paragraphs. A backward jump or a missing pair starts from the beginning. The scan still descends into boxing nodes. The cursor lasts for one pass over the unchanged document.
+
+**Code:** `findChildIndex`, `LVTocItem::getPath` and `ldomXPointer::toStringV2` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
 
 **Upstream:** present upstream.
 
@@ -160,9 +197,21 @@ The default upstream configuration searches one linked list per local cache. Bla
 
 In the original blend, the ink contributes zero to each color channel. For any nonzero bitmap coverage, the remaining background weight is exactly 256 minus the coverage. Blaze uses that weight and preserves the entire destination pixel at zero coverage. Painting 48 pages each of Moby-Dick and War and Peace used about 5% and 10% less CPU in the Qt 5.2 ARM emulator. Their page pixels matched.
 
+On little-endian 32-bit ARM with NEON, Blaze blends eight pixels at a time. It subtracts the product of the channel and coverage from the channel shifted left by eight, then shifts the result right by eight. This gives the same integer rounding as the scalar loop. Short rows and the last one to seven pixels of a row use the scalar loop.
+
 **Code:** the bitmap overload of `LVColorDrawBuf::Draw` in [lvdrawbuf.cpp](crengine/src/lvdrawbuf.cpp).
 
 **Upstream:** present upstream. We checked the blending formula in the pinned source.
+
+### Blend eight image pixels at once
+
+**Summary:** Blaze clips each 32-bit image row once. On little-endian ARM32 with NEON it blends groups of eight adjacent pixels in normal mode. Rows with a horizontal index map, inverted images and the last one to seven pixels use the scalar blend.
+
+An alpha of 255 means transparent in CREngine. A transparent group leaves the destination and the visible image flag alone. An opaque group copies all eight pixels. For a mixed group, each channel uses the same weighted sum and rounded division by 255 as `ApplyAlphaRGB`. A transparent destination takes the source pixel, including its alpha. A transparent source always leaves the destination alone.
+
+**Code:** `blendImageGroup` and `LVImageScaledDrawCallback::OnLineDecoded` in [lvdrawbuf.cpp](crengine/src/lvdrawbuf.cpp).
+
+**Upstream:** present upstream. In the 32-bit path, `OnLineDecoded` checks the clip and blends one pixel at a time. Upstream `ApplyAlphaRGB` divides by 256. The reference for the NEON comparison was [Blaze's scalar blend](#alpha-blending-rounds-by-255-instead-of-truncating-by-256), which rounds the result of division by 255.
 
 ### Stop at the first ink when checking word overlap
 
@@ -173,6 +222,18 @@ The formatter checks the distance between words from different text nodes. It sc
 **Code:** `LVHorizontalOverlapMeasurementDrawBuf::Draw` in [lvdrawbuf.h](crengine/include/lvdrawbuf.h).
 
 **Upstream:** present upstream. Both row scans in the pinned header stop only when the current row sets a new extremum.
+
+### Vertical glyph origins
+
+**Summary:** Blaze keeps up to 2,048 vertical glyph origins per large vertical font during measurement.
+
+HarfBuzz asks FreeType to load a glyph on a vertical origin cache miss. Frequent Japanese characters compete for the same entries. A HarfBuzz sub-font caches the exact origin from its parent and delegates the other metrics to that parent. It checks the glyph number on each lookup. A different parent, a new font serial or a font cache clear discards the table.
+
+The table takes 24 KiB and is allocated only when measuring top-to-bottom runs with a font that has vertical metrics and at least 2,048 glyphs. Fonts with variation coordinates or synthetic HarfBuzz styling use the original path.
+
+**Code:** [vertical_origins.h](extensions/vertical/vertical_origins.h) and `measureText` in [lvfntman.cpp](crengine/src/lvfntman.cpp).
+
+**Upstream:** not upstream. Upstream has no vertical writing support.
 
 ### Reuse short right-to-left shaping runs
 
@@ -204,6 +265,66 @@ The document keeps the break decisions of recent paragraphs, keyed by text, lang
 
 **Upstream:** present upstream.
 
+### Read stored text without a temporary string
+
+**Summary:** Blaze decodes a text node directly from its storage chunk.
+
+The storage manager checks the item type and byte span before decoding. Short strings fit in a stack buffer. On longer runs, the decoder widens eight ASCII bytes together and uses the existing UTF-8 conversion for other characters. It stops at a zero byte or an incomplete sequence. Above 4,096 bytes it uses the original exact-size conversion. Callers that need the bytes still get a separate string.
+
+**Code:** `getTextItem` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp) and `decodeStoredText` in [lvstring.cpp](crengine/src/lvstring.cpp).
+
+**Upstream:** present upstream. For a stored text node, `ldomNode::getText` passes the `lString8` returned by the storage manager to `Utf8ToUnicode`.
+
+### Copy a plain paragraph in batches
+
+**Summary:** Blaze fills the source indices and wrap flags of a single Latin text fragment in separate loops.
+
+The formatter checks the character ranges and spaces before it uses the paragraph's break table. It collapses a leading or trailing space and keeps the original character offsets. Measurement can skip the search for script and font changes in that fragment. Once the opening word can no longer lock spacing, Blaze copies the interior advances and flags in a batch at normal word spacing. The last character still goes through the collapse check. Multiple spaces, special spacing, controls and other scripts still use the general loop.
+
+**Code:** `copySimpleParagraph` and `measureText` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp).
+
+**Upstream:** present upstream. Even for a single plain fragment, `copyText` sets the source, character index and wrap flags in the character loop. `measureText` still scans the fragment for run boundaries.
+
+### Breaks between ASCII letters and spaces
+
+**Summary:** after language and CSS substitutions, Blaze handles a common transition in libunibreak 7.0 directly.
+
+When the effective class is alphabetic and the last character was alphabetic or a space, only a space followed by a letter permits a break in this group. Blaze updates the previous and current input classes. It calls libunibreak for language overrides, special rule state, other characters and other library versions.
+
+For a paragraph in one text fragment, Blaze checks the context once for a run of ASCII letters, spaces and common sentence punctuation. A letter can also break after an exclamation mark or question mark. The formatter keeps the effective class and both previous input classes for the next general step. Inside a longer horizontal fragment without a break table, it can also batch letters and single spaces. It does this only when CSS and the language leave these characters unchanged. English only substitutes dashes. Polish, Czech and Slovak can change a letter after a space, so they still check each character.
+
+**Code:** `nextLineBreak` and `paragraphBreaks` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp), and `keepsAsciiLettersAndSpaces` in [textlang.cpp](crengine/src/textlang.cpp).
+
+**Upstream:** present upstream. After language and CSS substitutions, `copyText` calls `lb_process_next_char` for each ASCII letter and space.
+
+### Check each float once per line
+
+**Summary:** A line meets a positioned float if the line reaches its top and starts before its bottom.
+
+The line includes both endpoints. A float excludes its bottom row. Blaze checks these intervals once per float because the left and right edges stay constant throughout its height. The same test applies to the overflow margins and the exclusion for a raised initial.
+
+**Code:** `crossesLine` and `getAvailableWidthAtY` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp).
+
+**Upstream:** present upstream. `getAvailableWidthAtY` checks the floats at every row from `start_y` through `start_y + h`. The overflow margin calculation also scans row by row.
+
+### Light formatting places a plain line as one word
+
+**Summary:** during pagination, a line of plain text from one source fragment needs only one height and baseline calculation.
+
+At fixed spacing the formatter finds the first advance that exceeds the available width, then searches backward for the last permitted break. It checks groups of advances in order because kerning can reduce the next advance. Objects, bidirectional text, CJK spacing and lines that allow space compression still use the full scan.
+
+The first formatted word shares the allocation of its line. If the line needs more words, the formatter copies that first word to the usual growable array.
+
+Blaze groups the words after line breaking. It keeps the word boundaries for links, mixed styles, bidirectional text, CJK, preformatted text, ignored characters and breaks that may require measuring a split ligature. Drawing formats the line again with all its words.
+
+Light formatting also skips the backward scan of each word that counts glyphs for letter spacing. Only alignment needs the count. Lines that need alignment for inline boxes still get it.
+
+On a Mac, median pagination time for War and Peace fell from 185 ms to 174 ms over 36 cold opens per build. Skipping the glyph count alone gave no clear gain.
+
+**Code:** `addLineHorizontal` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp).
+
+**Upstream:** present upstream. We found the extra work by reading the pinned source.
+
 ### List items are numbered once
 
 **Summary:** numbering a list is linear, not quadratic.
@@ -224,13 +345,51 @@ Upstream's `TextLangCfg` constructor resolves the hyphenation method, which load
 
 **Upstream:** present upstream.
 
+### Font faces keep their registry id
+
+**Summary:** `LVFontFace::id()` hashes the file path and the family name on every call. Blaze calculates the id once, when the registry stores the face.
+
+Font selection compares ids many times while a document opens. A stored face does not change the values that the id depends on. On a Mac, this made opening one chapter of a novel 12% faster (median of five books).
+
+On a Clara BW, the median time to open a chapter of *The House of the Arrow* fell from 699 ms to 650 ms (three openings per build). The test combined stored face ids, shared font files and HarfBuzz faces, style sheet reuse, a faster NCX page list search, direct text painting and reader controls prepared in parts. The test build also used a 2 MiB glyph cache. Blaze has since returned to 256 KiB. This test did not measure the effect of stored ids alone.
+
+**Code:** `LVFontFace::id` and `LVFontFamily::addFace` in [lvfntman.cpp](crengine/src/lvfntman.cpp).
+
+**Upstream:** present upstream. `LVFontFamily::addFace` stores a copy of the face. Each call to `id()` hashes the file path and family name and includes the face index and document ID.
+
+### All sizes of a font share one file and one HarfBuzz face
+
+**Summary:** each size of a font opened its file again and started with empty HarfBuzz caches. Blaze maps each font file once and gives every size the same `hb_face_t`. The faces of a collection share the mapped file, and each has its own `hb_face_t`.
+
+The HarfBuzz face holds the shaping plans and the lookup caches, which do not depend on the size. FreeType reads the same mapped bytes through `FT_New_Memory_Face`. The font on the shared face has the usual `hb_ft` font as its parent and takes every metric from it, so the glyphs keep the positions that FreeType gives them. `hb_font_set_face` cannot be used for this: since HarfBuzz 15 it replaces the FreeType metrics with HarfBuzz's own. If the file cannot be mapped, HarfBuzz reads it into memory once. FreeType did that for each size. Each font holds its own references, and the font manager drops the list when it shuts down. Without that, the mapped files would keep the storage of a reader busy. Embedded fonts do not share anything yet.
+
+On a Mac, this made a font size change 16% faster when one chapter is laid out (median of five books). For a whole book, the change was too small to measure.
+
+**Code:** `SharedFontFile` and `LVFreeTypeFace::loadFromFile` in [lvfntman.cpp](crengine/src/lvfntman.cpp), [shared_face.h](extensions/shared_face.h), with tests in [font_sources.cpp](../../../tests/unit/assets/font_sources.cpp).
+
+**Upstream:** present upstream. Each new size loaded from a file opens its own FreeType face with `FT_New_Face`. `setupFace` calls `hb_ft_font_create` for that face.
+
+### An unchanged style sheet is parsed once
+
+**Summary:** opening a document sets the same user agent style sheet several times. Blaze keeps the parsed sheet when nothing that the parser reads has changed.
+
+`LVDocView::updateDocStyleSheet` runs after most steps of loading. For one chapter of an EPUB, the same text was parsed four times. `lxmlDocBase::setStyleSheet` now remembers the text together with the values that a condition in the sheet can read: the DPI, the DOM version, the rendering flags and the file format. A sheet with a condition on the page or screen size, or with an `@font-face` rule, is always parsed again. The document forgets the text when it loads other name tables.
+
+There are two smaller changes. The EPUB loader sets the file format before it sets the first style sheet, because the first parse was always thrown away. `substituteCssMacros` copies the text up to the next macro at once.
+
+On a Mac, this made opening one chapter of a novel 6% faster (median of five books).
+
+**Code:** `setStyleSheet` and `stylesheetKey` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp), the media conditions in [lvstsheet.cpp](crengine/src/lvstsheet.cpp), `substituteCssMacros` and `LoadDocument` in [lvdocview.cpp](crengine/src/lvdocview.cpp), with a test in [css_class_index.cpp](../../../tests/unit/engine/css_class_index.cpp).
+
+**Upstream:** present upstream. `updateDocStyleSheet` can skip an unchanged sheet after rendering. During loading, `setStyleSheet` clears the old sheet and parses the replacement before it compares the hashes.
+
 ### Reuse an open font when building the font catalog
 
 **Summary:** a host that discovers fonts with FreeType can use the same open face to collect the engine's registration metadata.
 
-Kobalt first opens fonts to build its picker, then registers the selected files in family order. Upstream's `RegisterFont` opens each file again. Blaze can inspect a borrowed, single-face font during discovery and register its metadata later in the original order. The metadata includes variable axes and OpenType capabilities. It holds no open font file. Collections still use `RegisterFont` to enumerate every face.
+Kobalt discovers families for the picker, then registers the selected files in family order. Upstream's `RegisterFont` opens each file again. Blaze can inspect a borrowed, single-face font during discovery and register its metadata later in the original order. The metadata includes variable axes and OpenType capabilities. It holds no open font file. Collections still use `RegisterFont` to enumerate every face.
 
-For Kobalt’s 112 bundled files (33 families), this cut `FT_New_Face` calls from 224 to 112 and kept the font-list hash unchanged. In ten alternating pairs on a Mac with warm files, median CPU time for discovery and registration fell from 7.91 to 4.93 ms.
+Hosts that ship a fixed set of fonts can use [LVFontMetadata](crengine/include/lvfontmetadata.h) to record the same properties ahead of time. `describeFontFace` borrows the typeface name from the inspected face. `makeFontFace` copies the name and supplies the installed file path. This applies to global, single-face files at index zero. Kobalt uses the compiled data only when the verified file digest matches. Device and user fonts still use FreeType discovery.
 
 **Code:** `InspectOpenFont` and `RegisterInspectedFont` in [lvfntman.cpp](crengine/src/lvfntman.cpp), used by [engine_document.cpp](adapter/engine_document.cpp).
 
@@ -266,7 +425,9 @@ On a Mac, preparing the search index for *Moby-Dick* took 68 ms before the chang
 
 `measureText` and `addLine` call `hb_unicode_script` for every character. For ASCII, Blaze returns Latin for letters and Common for everything else. This is a small gain that we did not measure on its own.
 
-**Code:** `koblazeUnicodeScript` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp).
+Once a Latin run starts, the formatter scans printable ASCII up to the next fragment, control, mandatory break or measurement limit. Bidirectional paragraphs keep the full checks. When space widths are unchanged and the paragraph has no CJK text, the formatter stops checking for a single opening character once it has seen two.
+
+**Code:** `koblazeUnicodeScript` and `measureText` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp).
 
 **Upstream:** present upstream.
 
@@ -276,17 +437,29 @@ On a Mac, preparing the search index for *Moby-Dick* took 68 ms before the chang
 
 Each face keeps a cache of shaped words and kerning by language, with up to 50,000 words for each language. Plain Latin runs are measured from that cache. A sample of them is still shaped with HarfBuzz, and the widths and flags are compared, to catch differences. The face clears its caches when font settings change. Kobalt also clears them when the layout of a whole book ends, to free memory (7 MB for a novel on a Mac). For that clear it sets `koblazeKeepShapingVerdicts`, and a face then keeps its failed flags and run counts: no layout follows, so the pages must draw with the shaping that measured them.
 
-A run looks up the space record once and reuses its offset for the other spaces. The offset remains valid when the word table grows.
+The cache stores complete records in blocks of 4,096 integers. A run can keep a pointer to the space record while the table grows. A face with many kerning pairs looks up printable ASCII pairs in a direct table. The cache keeps character flags in the unused bits of the shaping flags so that repeated words need no new character classification for spacing. After the first Latin letter, the word scanner can accept printable ASCII other than spaces without distinguishing letters from punctuation. For an exact hit between spaces with integer positioning and normal letter spacing, the cache can replay monotone pixel widths and flags, including kerning on both sides. A word that might cross the limit still checks each character. Fractional positioning and added letter spacing use the original advances.
 
 A run that is not measured from the word cache is shaped without the `kern` feature, and its pair kerning comes from memory. A run with one pair that memory cannot kern is shaped again as a whole. Long runs nearly always have such a pair: a line break in preformatted text, or one pair in a line of Cyrillic. Each face therefore counts, for four classes of run length, how many runs could not use the memory. When that is three in four, it shapes the runs of that class once, as a whole, and tries one in thirty-two of them to notice a change. Only attempts count toward the failure rate. Counting skipped runs as failures could keep pair kerning off even when every later probe succeeded. The output is the same. On a Mac, with the cache on, a Cyrillic book opened in 268 ms where it took 315 ms, and a book of preformatted text in 186 ms where it took 272 ms. With the cache off they take 270 and 171 ms. The comparison of a sample of runs against HarfBuzz is unchanged.
 
-The cache must fill before it saves time, so it only pays off in large books. On a Mac, with the cache turned off, a small book opened a little faster and a font size change took about a quarter less time, but a large book took about half again as long to open (330 to 485 ms). Kobalt therefore turns it on only for books with at least 250,000 characters of text (`fastShapingMinimum` in [engine_document.h](adapter/engine_document.h)). The engine itself has no such limit: the host decides. This is a large change and needs a design discussion.
+The cache must fill before it saves time, so it only pays off in large books. On a Mac, with the cache turned off, a small book opened a little faster and a font size change took about a quarter less time, but a large book took about half again as long to open (330 to 485 ms). Kobalt therefore turns it on only for books with at least 250,000 characters of text, and for a part of a chapter with at least 60,000 (`fastShapingMinimum` and `fastSliceShapingMinimum` in [engine_document.h](adapter/engine_document.h)). The engine itself has no such limit: the host decides. This is a large change and needs a design discussion.
 
 > We also tried seeding the cache with common words. It was not useful, but it probably deserves another look.
 
 **Code:** [word_cache.cpp](extensions/word_cache.cpp), [fast_shaping.inc](extensions/fast_shaping.inc) and [shaping_options.cpp](extensions/shaping_options.cpp), compiled into [lvfntman.cpp](crengine/src/lvfntman.cpp).
 
 **Upstream:** not upstream.
+
+### Skip fonts that cannot cover a Japanese run
+
+**Summary:** when a font has no glyphs for a run of kana, basic Han or selected punctuation, Blaze can measure the whole run with the next fallback font.
+
+Blaze checks the Unicode character map for the full ranges, including decomposed kana and vertical punctuation. It only uses this shortcut with the OpenType shaper. It rejects fonts with AAT substitutions or GSUB rules that can use glyph zero. Each face remembers the result until the character map changes or the font cache clears.
+
+The next face receives the original width limit and paragraph flags. Runs with combining marks, variation selectors, spaces, right-to-left direction, letter spacing or hyphenation use normal shaping. The pair kerning sampler still counts a failed probe when it would have tried to kern missing glyphs.
+
+**Code:** `koblazeMissingCjkRun` in [fast_shaping.inc](extensions/fast_shaping.inc) and `measureText` in [lvfntman.cpp](crengine/src/lvfntman.cpp).
+
+**Upstream:** present upstream. In the HarfBuzz path, `measureText` shapes the run with the current face before it sends missing glyphs to the fallback font. This applies even when the face lacks every character in the run.
 
 ### Lookups and draws start at the right spine item
 
@@ -328,6 +501,8 @@ The saving is one read of the central directory for each opening, which matters 
 
 When the EPUB 3 navigation document supplies the contents but no printed pages, the importer checks the NCX for a `pageList`. The XML parser reads the NCX once. Its document writer skips the contents of the top-level `navMap` and keeps the printed page labels and destinations. When tags in the skipped contents are unbalanced, the ordinary DOM writer reads the NCX again and applies its usual recovery.
 
+Most books have no page list. The importer therefore searches the bytes of the NCX for the word `pageList` first, and parses the file only when it finds it. On a Mac, this made opening one chapter 2 to 4% faster in four of six books.
+
 **Code:** [ncx_page_list.h](extensions/ncx_page_list.h) and `ImportEpubDocument` in [epubfmt.cpp](crengine/src/epubfmt.cpp).
 
 **Upstream:** not upstream.
@@ -340,13 +515,66 @@ When the EPUB 3 navigation document supplies the contents but no printed pages, 
 
 Blaze lays out and draws vertical text for Japanese books. This includes upright and rotated glyphs, ruby, emphasis marks (`text-emphasis`), tate-chu-yoko, logical CSS properties, and borders and backgrounds in vertical boxes. A horizontal fragment in a vertical book, such as an author biography, gets horizontal pages. Each page records its writing mode for drawing and hit testing. The layout follows JLReq and the JFM model of LuaTeX-ja. `vertical-lr` and the sideways modes are not supported yet. It is a large change.
 
+Each chapter has its own writing mode. Blaze takes it from the `html` or `body` of the chapter, then from `primary-writing-mode` in the book's metadata. Without either, a chapter is vertical only when all its text is. Each layout finds this once per chapter, before a chapter slice hides any of the text (`koblazeChapterWritingMode`). Headings and images without a mode do not count. The original support looked for the first vertical element among 64 nodes and used its mode for the whole book. That had three faults, all reproduced with synthetic books. Chapters without a declaration turned vertical, and one vertical poem could turn an English book. When the search missed a vertical chapter late in the book, its pages were too long and lost columns. A table with its own mode was drawn over the text.
+
+A block, table, table cell, float or inline block can cross the writing mode around it. Blaze lays it out as a separate box, places it in the flow, and does not divide it over pages. The box ends at its longest line, or at the size that the book gives it. A page with a box keeps its vertical spacing when the reader spreads or centers lines. A note keeps the place that its style gives it. A box inside five or more others, or a cell inside four, is laid out once, at full length, because finding the best size takes several layouts for each level. Text selection, taps, links and highlights work inside it. A block that does not fit on one page gets pages of its own. So does a block with a page note or a page break inside it, because a box can hold neither. A crossing table cell sets the height of its row, and gets longer lines when its column is too narrow. In a row that is taller than a page it starts at the top, and the page ends where no cell has text. A block that crosses its cell stays in one piece there. A vertical list item with an outside marker in the main text gets a page of its own, because a horizontal list has no room above the item for the marker. When a chapter is vertical only because all its text is, a vertical element inside it does not cross anything. An inline element without `display: inline-block` stays in the direction of its line. Compared with the CSS Writing Modes tests of web-platform-tests.
+
+An inline block in vertical text widens its column to its own thickness, and the text beside it is centered in the column. The original support kept the width of one line, unless the block held an image and was alone in its paragraph. An inline block with several columns, or around a horizontal block, covered the column before it or disappeared. Ruby still overhangs into the gap between the columns. Reproduced with synthetic pages.
+
 In vertical books, page notes and their separator run down the left side of the page. Blaze uses the width of each note fragment to position both the text and its links. Pages that contain only continued notes keep the writing mode of the previous page. Using the bottom of the page hid vertical notes.
+
+Many Chinese fonts have no vertical metrics or vertical glyph forms. Blaze then gives each glyph a slot of one em and places it by the em box, and turns brackets clockwise. HarfBuzz and FreeType derive the missing metrics from the line height and the ink of each glyph, which moved punctuation into the next character and pushed `一` to the top of its slot. Traditional Chinese fonts center `、。，．` in the em square. Blaze reads the position from the outline and gives centered punctuation a full slot instead of the half-em slot from JLReq. It keeps a font's own `、` and `。` when the font replaces them for vertical text or centers them. Simplified Chinese and Japanese fonts without vertical forms leave these marks in the lower left corner, so Blaze moves them to the upper right. Chinese text has no extra space after `！` and `？`. Ideographs after Extension G stay upright. Reproduced with the bundled Traditional and Simplified Chinese faces and with copies of them without the vertical tables.
+
+Symbols such as `℃`, `★` and `※` stand upright, as Unicode specifies in UAX #50. Halfwidth katakana lie on their side. Combining marks and variation selectors stay with the character that they change. The curly quotation marks of Chinese fonts get the half-em slots of brackets.
+
+Spacing follows JLReq in more places than in the original support. Tate-chu-yoko and ruby groups are spaced like ideographs, so they get the half em after `、` and before `「`. Latin text next to punctuation is spaced like an ideograph, without the quarter em that separates it from ideographs. Line breaking and drawing share one spacing function. A column does not start with a middle dot, colon, `！` or `？`. Emphasis marks are half the size of the text and skip punctuation. Text with ruby gets no marks, because they would cover the ruby or touch the next column. The `text-emphasis-style` property works as well as the shorthand. Justification also stretches the space next to ruby. All of this was reproduced with synthetic pages.
+
+A comparison of the same pages in WebKit and Chromium found more differences. Where both agreed with each other and with UAX #50 or JLReq, Blaze now does the same:
+
+- `＜` and `＞` turn with the text. Arrows and mathematical operators are set solid.
+- Superscript moves to the right and subscript to the left, within the column and without the quarter em around Latin text. An underline moves with superscript.
+- A Latin reading in ruby takes the length of its letters on their side, not one slot for each letter.
+- `text-orientation: upright` and `sideways` work and are inherited. They were parsed but not used. A space between upright letters takes a full slot.
+- Tate-chu-yoko that is much wider than the column, such as `113`, gets a smaller font. It was drawn over the lines beside it.
+
+Other faults in the original support:
+
+- A variation selector after an ideograph counted as a Latin letter in horizontal text, which left half an em after the ideograph. It now stays in the word of its ideograph. Reproduced with a synthetic page.
+- Joined emoji had gaps between them. The joiner is now part of the emoji before it, and is not drawn as `?` when no font has it. Reproduced with a synthetic page.
+- A dakuten or handakuten that the font cannot combine with its kana, as in `さ゚`, was drawn over the next character. A mark in another element than its character was misplaced as well, and a variation selector there left a gap. Marks are now placed over the character before them. An accent in another element than its Latin letter is centered on that letter, in horizontal text too. Reproduced with synthetic pages.
+- Hangul that is stored as separate letters (conjoining jamo) lay on its side. It now stands upright like whole syllables, as UAX #50 specifies, and is spaced like them in horizontal text.
+- Measuring and word splitting forgot the script of the first character after a change of element or font. The next script was then shaped together with it. Hangul letters after an ideograph took three slots instead of one. Reproduced in vertical and horizontal text.
+- The Bopomofo tones `ˊ`, `ˇ` and `ˋ` were turned, took a slot of their own and could start a column. They now stand upright to the right of their symbol, as CLREQ describes, and take no space. The neutral tone `˙` stays with the symbol after it. Beside Latin letters these characters are still letters, which now get their own width. Reproduced with the bundled Traditional Chinese face and STKaitiTC.
+- Emphasis marks looked up their font by name only, which misses a font that is embedded in the book. Found by reading.
+- Private use characters, which Chinese books use for rare ideographs, lay on their side. UAX #50 sets them upright. Reproduced with a reader's book and fonts.
+- STKaitiTC gives about 40 rare ideographs a wrong vertical origin, which drew them on top of the character before. Blaze ignores a vertical origin that puts the middle of the ink outside the slot, and uses the em box. Reproduced with the same book.
+- List markers were placed at the end of the page. They now stand just above their item, in its column.
+- The default style sheet `html5.css` had `margin-block-start` and similar properties written as `margin-top`, which is only right for horizontal text. In vertical text, the space between paragraphs and headings became an empty space at the top and bottom of each column, and quotes and lists were not indented. The style sheet now uses the properties of the HTML specification, and `-cr-special` works with `padding-inline-start` and `padding-inline-end`. The same applies to Kobalt's own rules for paragraph spacing, page notes and page margins. Horizontal text does not change. Reproduced on a Kobo Clara BW.
+- A copied style lost its writing mode, text orientation, tate-chu-yoko and emphasis marks. Tables with collapsed borders, floats and images copy their style. A horizontal table in vertical text and vertical cells then had the wrong direction. Reproduced with synthetic pages.
+- An image with a `height`, or a floated image, took its height from the width of the page in vertical text. This left up to half a page empty. A floated image that reached the end of a page was drawn again on the next page, over the text. Reproduced with Kusamakura from the EPUB 3 samples and with synthetic pages.
+- The text of a table cell in a vertical chapter wrapped at the end of the page, not at the end of the cell, and overlapped the next cell. The table also used the width of the page as its length, and a page break could cut a tall row through its text. A break can still cut a row in vertical text when the lines of its cells do not line up. Reproduced with synthetic pages.
+- The width of vertical text was measured with the letter widths of horizontal text, without the space between ideographs and letters. A phrase could be longer than its own cell or float and wrap. Reproduced with synthetic pages.
+- The border and background of a table, float or inline block in vertical text could run to the end of the page. The background of a float then hid the text after it. Reproduced with synthetic pages.
+- Text after a wide image in the same vertical line ran off the page and was lost. The line counted the height of the image, but the text started after its width. Reproduced with synthetic pages.
+- An image in a vertical table could be wider than the page, because its limit was the length of the column. The cell next to it then had no room for its text. Reproduced with synthetic pages.
+- A float in vertical text was drawn beside the space that it reserved. A block with vertical text beside a float could not be tapped below the width of the page. Reproduced with synthetic pages.
+- Text in a float or inline block that was longer than the CSS width, or than the width of the page, was drawn over the text beside it. The box now reserves the length of its columns. Reproduced with synthetic pages.
+- A tap below the CSS `width` or `max-width` of a block in vertical text found nothing. That width is the thickness of the block, not the length of its columns. Reproduced with synthetic pages.
+- CSS `initial-letter` in vertical text was cut off at the edge of the page. It stopped the program when the letter was longer than its paragraph. It measures horizontal lines, so vertical text now ignores it. Reproduced with a synthetic page.
+- An element with a writing mode of its own got its default margins from the mode of its parent. The style sheets are now applied a second time to such an element.
+- A centered or right-aligned column with Latin text or punctuation was placed before its spacing was added, so it stood too low.
+- A full vertical page put all its leftover space on the left. When that space is too narrow for another column, it is now split over both sides. A page that ends early, such as the last page of a chapter, still starts at the right margin. The page splitter calculates the shift and cached pages store it.
+- The font manager dropped the fallback fonts of vertical text after each layout, so drawing the first page searched for them again. It now keeps them until the document closes or the fallback fonts change.
+- Characters from a fallback font inside a rotated word left their column. They now share the baseline of the word.
+- The last fallback font drew a variation selector as `?`. This also applied to horizontal text.
+- An apostrophe split its word, and fullwidth quotation marks got too little space in a Latin paragraph.
+- Tate-chu-yoko is centered on its digits, not on the line height of the font. The correction for overlapping italic text no longer pushes it away from the next character.
 
 Blaze adapted the Japanese vertical writing support from [m-tky/crengine](https://github.com/m-tky/crengine/), a fork of KOReader's CREngine.
 
-Vertical runs use fallback fonts at their nominal size, without x-height matching, and the font manager keeps one such font for each place in the fallback chain. Reusing it cut the paint CPU time of mixed-script vertical text by about a quarter.
+Vertical runs use fallback fonts at their nominal size, without x-height matching. Reusing one font at each place in the fallback chain cut the paint CPU time of mixed-script vertical text by about a quarter. The font manager now keeps the two most recent matches at each place so that ruby text and body text can alternate sizes without another registry lookup. When a run continues to the next fallback, the manager checks the last index against the current list and face name before scanning from the start. The list excludes duplicate names.
 
-**Code:** [extensions/vertical/](extensions/vertical/), `GetNominalFallbackFont` in [lvfntman.cpp](crengine/src/lvfntman.cpp), and the `Blaze:` comments in [lvrend.cpp](crengine/src/lvrend.cpp), [lvtextfm.cpp](crengine/src/lvtextfm.cpp), [lvfntman.cpp](crengine/src/lvfntman.cpp), [lvpagesplitter.cpp](crengine/src/lvpagesplitter.cpp) and [lvdocview.cpp](crengine/src/lvdocview.cpp).
+**Code:** [extensions/vertical/](extensions/vertical/), `GetNominalFallbackFont` in [lvfntman.cpp](crengine/src/lvfntman.cpp), and the `Blaze:` comments in [lvrend.cpp](crengine/src/lvrend.cpp), [lvtextfm.cpp](crengine/src/lvtextfm.cpp), [lvfntman.cpp](crengine/src/lvfntman.cpp), [lvtinydom.cpp](crengine/src/lvtinydom.cpp), [renderutil.cpp](crengine/src/renderutil.cpp), [lvpagesplitter.cpp](crengine/src/lvpagesplitter.cpp) and [lvdocview.cpp](crengine/src/lvdocview.cpp).
 
 **Upstream:** not upstream. Upstream has no `writing-mode` support.
 
@@ -478,13 +706,23 @@ When the host asks with `ldomDocument::setKoblazeRelativeFontSizes()`:
 
 Kobalt uses the switch for its Normalize body text size rule. It measures the size of the book's body text in 256ths of the default font, and picks the default font that draws the body text at the reader's size.
 
-We did not compare this entry with the recorded upstream revision.
-
 **Code:** `ldomDocument::setKoblazeRelativeFontSizes` and the root style in `ldomDocument::setRenderProps` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp), and the font-size `Blaze:` comments in `setNodeStyle` in [lvrend.cpp](crengine/src/lvrend.cpp).
 
-**Upstream:** not compared.
+**Upstream:** not upstream. CREngine supports `urem`, but `setRenderProps` sets the default font size in screen pixels. `setNodeStyle` leaves `px` and `pt` sizes in their original units. There is no switch to make them relative to the default font.
 
 ## Bug fixes
+
+### JPEG setup errors return to the decoder
+
+**Summary:** libjpeg can call the error handler during `jpeg_create_decompress`, before it reads any image data.
+
+The handler uses `longjmp`. Upstream sets the recovery point after creating the decompressor. Blaze sets it before creation so a setup error takes the same cleanup path as a read error. The decompressor starts zeroed, so cleanup also works before the source manager exists.
+
+A PocketBook user [reported a crash](https://github.com/nicoverbruggen/kobalt/discussions/333) when the decoder used JPEG v8 headers with a v6b library. We confirmed the call order by reading the code. The header mismatch was specific to the build.
+
+**Code:** `LVJpegImageSource::Decode` in [lvimg.cpp](crengine/src/lvimg.cpp).
+
+**Upstream:** present upstream at `a459d926` by source inspection.
 
 ### Glyph cache items are allocated with 16-byte alignment
 
@@ -582,11 +820,19 @@ Reproduced in Blaze: `<math><msup/></math>` in a chapter crashed while the book 
 
 **Upstream:** the same access is present at `a459d926` by source inspection.
 
+### Scripts over and under an operator without italic correction
+
+**Summary:** a font can omit the italic correction for a MathML operator. Blaze keeps the default zero shift if the metric lookup fails.
+
+**Code:** [mathml_table_ext.h](crengine/src/mathml_table_ext.h). The [MathML test](../../../tests/unit/engine/mathml.cpp) lays out operators with scripts.
+
+**Upstream:** at `a459d926` the operator branch reads the result even when the lookup leaves it unset.
+
 ### An empty MathML string quote never finishes parsing
 
 **Summary:** `<ms lquote="">` replaces the empty string in a loop that has no end.
 
-`getMathMLAdjustedText` escapes the quote characters inside an `<ms>` string with `while ( mtext.replace( lquote, … ) )`. An empty quote is valid MathML, and the empty string is found at position 0 every time. The chapter never finished parsing and the string kept growing. Blaze skips the escaping for an empty quote. It also escapes the right quote with the right quote; upstream uses the left one there.
+`getMathMLAdjustedText` escapes the quote characters inside an `<ms>` string with `while ( mtext.replace( lquote, … ) )`. An empty quote is valid MathML, and the empty string is found at position 0 every time. The chapter never finished parsing and the string kept growing. Blaze scans the original text once and escapes each nonempty quote where it occurs. This preserves the right quote and avoids searching the replacement text for a temporary character. Upstream uses the left quote for both sides and uses U+FFFF as a temporary character. We found the temporary character issue by reading the code.
 
 Reproduced in Blaze: opening a chapter with `<ms lquote="">text</ms>` was still running after 10 seconds. The [EPUB compatibility test](../../../tests/unit/engine/epub_compatibility.cpp) opens three such strings.
 
@@ -600,7 +846,11 @@ An SVG dimension can round to zero in the raster viewport. `getStyledImageSize` 
 
 Reproduced in Blaze with integer checks enabled: an SVG with `width='0.4'` in an `img` with `width:100px` divided by zero. The [image proportions test](../../../tests/unit/engine/image_proportions.cpp) lays out such an SVG with a thin width and with a thin height.
 
-**Code:** `imageSideFromRatio` and `getStyledImageSize` in [lvrend.cpp](crengine/src/lvrend.cpp).
+The same test reproduced a division by zero in `drawBackgroundImage` with `background-size:contain`. Blaze skips a background whose raster image has no pixels before it calculates the scale.
+
+An explicit zero in `background-size` also suppresses the background. At `a459d926` the sizing code treats zero as `auto`. Before the fix a 40 × 40 PNG with `background-size:0px auto` still painted at its full size.
+
+**Code:** `imageSideFromRatio` and `getStyledImageSize` in [lvrend.cpp](crengine/src/lvrend.cpp), and `drawBackgroundImage` in [drawutil.cpp](crengine/src/drawutil.cpp).
 
 **Upstream:** the same divisions are present at `a459d926` by source inspection.
 
@@ -613,6 +863,18 @@ The [EPUB 3.3 obfuscation key](https://www.w3.org/TR/epub-33/#sec-resource-obfus
 Reproduced in stock KOReader: a minimal EPUB showed plain letters and logged a font load error. With only the line break removed, the same font bytes drew the font's test glyphs. Kobalt's regression is `checkObfuscatedFonts` in [tests/unit/engine/reader.cpp](../../../tests/unit/engine/reader.cpp), which uses the identifier `" test-\tiden\n tifier\r "`.
 
 **Code:** `setIdpfManglingKey` in [epubfmt.cpp](crengine/src/epubfmt.cpp).
+
+**Upstream:** present upstream.
+
+### Obfuscated fonts with an encoded name do not load
+
+**Summary:** a font name with a space or another encoded character is not found in `encryption.xml`, so the font is read without removing the obfuscation.
+
+The `URI` of a `CipherReference` is percent-encoded, such as `my%20font.ttf`. The archive has `my font.ttf`. Upstream decodes the links in the package file but keeps this one as written, so the two names do not match. Blaze decodes both.
+
+Reproduced in Blaze: the page showed the fallback font. The regression is `checkObfuscatedFonts` in [tests/unit/engine/reader.cpp](../../../tests/unit/engine/reader.cpp).
+
+**Code:** `EncCallback::OnAttribute` in [epubfmt.cpp](crengine/src/epubfmt.cpp).
 
 **Upstream:** present upstream.
 
@@ -640,6 +902,20 @@ Reproduced in stock KOReader with two control EPUBs. In the first, the image are
 
 **Upstream:** present upstream.
 
+### A prefixed closing tag can stall chapter opening
+
+**Summary:** the parser can keep reading the same characters when a closing style or script tag crosses the input buffer boundary.
+
+The parser waited for ten characters. A name with a namespace prefix can need more. With ten characters left before the end of the buffer, the parser could neither recognize the closing tag nor refill the buffer. Blaze asks for the length of the qualified name plus the delimiters. The [EPUB compatibility test](../../../tests/unit/engine/epub_compatibility.cpp) splits both closing tags at this position and searches for the next paragraph.
+
+**Code:** `LVXMLParser::ReadText` in [lvxml.cpp](crengine/src/lvxml.cpp).
+
+The refill also stopped with more than 512 unread characters, even when the closing tag needed more. Blaze moves the unread prefix to the start of the buffer and reads until the tag fits or the buffer stops growing. The test also splits a closing tag with 513 characters left.
+
+If the closing tag exceeds the entire 4,096-character buffer, Blaze uses the normal XML parser for that element. It reads names across refills. The test verifies that the next paragraph survives in this case too.
+
+**Upstream:** the fixed lookahead, the 512-character refill limit and the single-buffer match are present at `a459d926` by source inspection.
+
 ### UTF-16 separates supplementary characters into two values
 
 The UTF-16 decoders pass each 16-bit unit to the document as a separate Unicode value. Blaze combines a high and low surrogate into one code point in either byte order. If a buffer ends between the units, the decoder waits for the remaining bytes, including when a stream returns a short read. A byte-limited read leaves an incomplete pair for the next read. Seeking now fills the buffer with the bytes actually read before decoding the requested range.
@@ -650,6 +926,46 @@ Reproduced through EPUB import and document search. The UTF-8 edition found the 
 
 **Upstream:** the same separate-unit decoding and seek buffer-length assumption are present at `a459d926` by source inspection.
 
+### A tab or a quoted greater-than sign drops XML attributes
+
+**Summary:** an image can disappear when a tab separates its name from its attributes or when its alt text contains `>` before the source attribute.
+
+Blaze accepts the same whitespace after a name as between attributes. It reads a quoted value up to the matching quote. HTML permits both angle brackets inside quotes. In XML a raw `<` lets the parser recover from a missing quote. Recovery consumes only `<` so it keeps the next tag name or closing slash.
+
+**Code:** `LVXMLParser::ReadIdent` and `LVXMLParser::Parse` in [lvxml.cpp](crengine/src/lvxml.cpp).
+
+**Upstream:** present upstream by source inspection at `a459d926`.
+
+### Western European text can contain Cyrillic letters
+
+**Summary:** the Windows-1252 table uses Windows-1251 values for part of the range from 0x80 through 0x9F. For example, `œ` becomes `њ`.
+
+Blaze uses the Windows-1252 characters and keeps unassigned bytes as C1 controls. The decoder also uses this table for its Latin-1 aliases.
+
+**Code:** `__cp1252` in [crtxtenc.cpp](crengine/src/crtxtenc.cpp).
+
+**Upstream:** present upstream by source inspection at `a459d926`.
+
+### CMYK JPEGs do not appear
+
+**Summary:** libjpeg cannot decode a CMYK or YCCK image directly to BGRX.
+
+Blaze requests CMYK rows and converts them in place to opaque pixels. It treats the Adobe marker as a signal that the ink values are inverted. The conversion uses the black channel but does not apply an ICC color profile.
+
+**Code:** [lvimg.cpp](crengine/src/lvimg.cpp).
+
+**Upstream:** present upstream by source inspection at `a459d926`.
+
+### Norwegian language tags select English hyphenation
+
+**Summary:** the dictionary lookup recognizes `no` but misses Bokmål and Nynorsk.
+
+Blaze maps `nb`, `nn` and their regional forms to the Norwegian patterns. It also recognizes the three-letter Norwegian, French and German codes for dictionary selection. Shaping still receives the original language tag.
+
+**Code:** `TextLangMan::getHyphMethodForLang` in [textlang.cpp](crengine/src/textlang.cpp).
+
+**Upstream:** present upstream by source inspection at `a459d926`.
+
 ### Short and offset interlaced GIF frames lose rows
 
 **Summary:** the GIF decoder can emit a row outside the screen or emit the same row twice.
@@ -658,9 +974,21 @@ Reproduced through EPUB import and document search. The UTF-8 edition found the 
 
 Reproduced with a bounded receiver on Blaze's inherited decoder. A 4 × 3 frame emitted rows 0, 4 and 2. An offset frame in a 4 × 5 screen emitted row 1 twice and missed row 3. The fixtures in [tests/unit/engine/epub_compatibility.cpp](../../../tests/unit/engine/epub_compatibility.cpp) check that every row arrives once and has the expected pixels.
 
-**Code:** `LVGifFrame::Draw` in [lvimg.cpp](crengine/src/lvimg.cpp).
+When the frame has a local palette, only its pixels use that palette. The surrounding screen takes its background from the global palette. An offset frame with a different local color at the background index reproduced the wrong color in the surrounding rows. Blaze also keeps a two-color local table at its declared size. Both palette mistakes are present at `a459d926` by source inspection.
+
+**Code:** `LVGifFrame::Draw` and `LVGifFrame::DecodeFromBuffer` in [lvimg.cpp](crengine/src/lvimg.cpp).
 
 **Upstream:** the same loop is present at `a459d926` by source inspection.
+
+### A line with only a hyphen can repeat forever
+
+**Summary:** some languages repeat a hyphen at the start of the next line. If only the hyphen fits, the formatter can keep starting at the same character.
+
+Forbidding a normal break at the repeated hyphen does not prevent a forced break there. Blaze repeats the hyphen only if the line also held another character. The [page layout test](../../../tests/unit/engine/page_layout.cpp) uses a first-line indent that leaves room for just the hyphen. The rest of the paragraph has the full width, so the extra hyphen was visible on the second line.
+
+**Code:** [lvtextfm.cpp](crengine/src/lvtextfm.cpp) and [lvtextfm_vert.cpp](extensions/vertical/lvtextfm_vert.cpp).
+
+**Upstream:** the horizontal formatter at `a459d926` also backs up over a lone hyphen. The vertical formatter is local.
 
 ### Oversized keep-together groups can leave widows and orphans
 
@@ -704,15 +1032,79 @@ Found by reading: the emergency break in `processParagraphHorizontal` is the sam
 
 The inline box painter widens the clip to allow glyphs with negative margins to extend outside their line. Blaze keeps the clip at each page edge that cuts the line and passes that limit to descendants during the draw. A box that fits can still paint its overhang. The clip affects painting only.
 
-Reproduced in stock KOReader v2026.07.1 with an EPUB containing a table inside an inline block. A row printed once in the book appeared on both pages. Changing the wrapper to `display: block` removed the repetition. The [synthetic table fixture in `inlineBoxAcrossPages`](../../../tests/unit/engine/page_layout.cpp#L97-L113) builds twelve numbered rows and compares their painted pixels across several pages with the same table on one tall page.
+Reproduced in stock KOReader v2026.07.1 with an EPUB containing a table inside an inline block. A row printed once in the book appeared on both pages. Changing the wrapper to `display: block` removed the repetition. The [synthetic table fixture in `inlineBoxAcrossPages`](../../../tests/unit/engine/page_layout.cpp) builds twelve numbered rows and compares their painted pixels across several pages with the same table on one tall page.
 
 Clipping alone can split a glyph across two pages. The recorded upstream formatter discards the inline box’s measured lines, and the page splitter slices an oversized line at the page height. Verified by reading the pinned source. Blaze retains the measured line ends and break flags for oversized horizontal inline boxes with a single flow and no footnote links. When the box is alone on a line, pagination uses those breaks. A box without usable internal lines keeps the original slicing behavior.
 
-Upstream tables collect single-column cell breaks only when the outer context requests lines. Inline boxes use a context that collects footnote IDs, so a table in an inline box loses its breaks. Upstream also treats each multi-column row as a single line. Both behaviors were verified by reading the recorded revision. Blaze collects table lines when measuring horizontal inline boxes. For a horizontal row taller than the page, it accounts for cell alignment and permits an internal break between line boxes only where every cell is clear. Blaze sorts the line boxes by start and then end using a small struct because the Kobo Qt 5 SDK cannot compile the swap used to sort integer pairs. Rows crossed by a rowspan and rows with footnote links keep the existing pagination. Kobalt turns off footnote link collection while page notes are off, so the footnote link exclusions for rows and inline boxes apply only with page notes on.
+Upstream tables collect single-column cell breaks only when the outer context requests lines. Inline boxes use a context that collects footnote IDs, so a table in an inline box loses its breaks. Blaze collects table lines when measuring horizontal inline boxes. Rows and inline boxes with footnote links keep the existing pagination. Kobalt turns off footnote link collection while page notes are off.
 
-**Code:** inline box measurement and painting in [lvtextfm.cpp](crengine/src/lvtextfm.cpp) and line registration in [lvrend.cpp](crengine/src/lvrend.cpp).
+Reproduced in Blaze with the [long verse test](../../../tests/unit/engine/page_layout.cpp). The final verse disappeared from a 36,000 px inline block because its baseline wrapped to a negative number. At 72,000 px the line height also wrapped. The recorded upstream formatter uses a signed 16-bit baseline and 16-bit heights. Blaze limits the stored baseline to 32,767 px and uses the full height of the box when sizing the line. The cached element record keeps its existing fields.
+
+When such a box fills a line by itself, Blaze places it directly. Delaying placement for `vertical-align: top` or `bottom` would put the distance below the baseline in a signed 16-bit field. The same test checks both alignments.
+
+**Code:** inline box measurement and painting in [lvtextfm.cpp](crengine/src/lvtextfm.cpp), source and line heights in [lvtextfm.h](crengine/include/lvtextfm.h) and line registration in [lvrend.cpp](crengine/src/lvrend.cpp).
 
 **Upstream:** present upstream.
+
+### Staggered lines in a tall table row split across pages
+
+**Summary:** a one-pixel difference in top padding can make the line boxes of two cells overlap for the entire row. The page splitter then cuts through letters at the bottom of the page.
+
+Blaze looks for breaks that clear every cell in a horizontal row taller than the page. It accounts for vertical alignment and sorts the line boxes by start and then end. The small struct avoids a swap of integer pairs that the Kobo Qt 5 SDK cannot compile. A break can use the leading below the text once it clears the font bounds of every word. The top of the line stays with its text so bookmarks find the right page. Images and inline boxes keep their full line height.
+
+If a stretch still exceeds a page, Blaze starts every cell at the top of the row, because the lines of centered cells seldom line up. Centered is the default for table cells. If that is not enough, it tries aligning the text cells with the tallest cell. A shorter cell can start at the same baseline or one line lower. The shift must fit in the spare height of the cell and cannot exceed one em. Blaze uses the adjustment only if every stretch then fits. Otherwise the cells stay at the top of the row, with the available breaks. A box with another writing mode inside a cell moves down to the next spot between the lines of the other cells, so that it stays on one page. This works while the box fits in its column, leaves one line of the page free, and its cell has spare height. Rows crossed by a rowspan and rows with footnote links keep the existing pagination.
+
+Reproduced in Blaze with differently sized headings and with a one-pixel offset between columns. The [page layout test](../../../tests/unit/engine/page_layout.cpp) also covers a half-line offset. Centered cells are covered by the [mixed writing pages](../../../tests/fixtures/mixed-writing/cases).
+
+**Code:** `addTallRowBreaks` in [lvrend.cpp](crengine/src/lvrend.cpp) and `lvtextLineFontBounds` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp).
+
+**Upstream:** verified by reading `a459d926`. `CCRTable::renderCells` registers each multi-column row as one line. `PageSplitState2::addLinesToPage` slices an oversized line at page height.
+
+### A position in a block with a border or padding opens the page before
+
+**Summary:** the place of a character leaves out the border and padding of its block. When such a block continues on a new page, its first line there seems to be on the page before.
+
+`ldomXPointer::getRect()` added the border and padding only with `extended`, and most callers look up a page without it. A saved reading position, search result or link to the first line of a page then opened the page before. The place now always includes them. Nothing in Blaze or Kobalt corrected for the difference.
+
+Reproduced with synthetic pages in horizontal and vertical text. The [mixed writing pages](../../../tests/fixtures/mixed-writing/cases) cover both.
+
+**Code:** `ldomXPointer::getBoxRect` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
+
+**Upstream:** present upstream.
+
+### A negative margin removes a forced page break
+
+**Summary:** a heading with `page-break-before: always` and a negative top margin stays on the page before it.
+
+When negative margins are allowed in the main flow and the collapsed margin is below zero, `FlowState::pushVerticalMargin()` moves back and adds an empty line that avoids a break on both sides. It did this before it looked at the pending break, so the break was lost. The start of each spine item has such a break, so a chapter whose first heading has a negative top margin started below the end of the chapter before it. With a forced break pending, Blaze now takes the margin as zero. Rendering policy version 49 repaginates cached layouts.
+
+Reproduced in Blaze with chapters that start with such a heading and with a heading in the middle of a chapter ([chapter slices test](../../../tests/unit/engine/chapter_slices.cpp)).
+
+**Code:** `FlowState::pushVerticalMargin` in [lvrend.cpp](crengine/src/lvrend.cpp).
+
+**Upstream:** present in `4ce1aed1`, the revision that Blaze started from.
+
+### A page of a tall table row has no position of its own
+
+**Summary:** the position of a page is the first text along its left edge. In a table row or flex box taller than a page, that is the first cell, which can end on an earlier page. Every later page of the row then gets a position on that earlier page.
+
+A saved reading position in such a row reopened up to five pages back. When the normal scan finds nothing on the page, Blaze looks for text over the whole width of the page. Other pages do not take this path.
+
+Reproduced with the license box of a Wikisource book and a [synthetic page](../../../tests/fixtures/mixed-writing/cases/horizontal-chapter-tall-row-short-cells.xhtml).
+
+**Code:** `koblazeTextInCells` in [lvdocview.cpp](crengine/src/lvdocview.cpp).
+
+**Upstream:** present upstream.
+
+### The last line of a page in a tall table row cannot be tapped
+
+**Summary:** a page break in the leading below the text leaves the bottom of the line box on the next page. `docToWindowPoint()` rejects that corner, so the line had no word, highlight or selection handle.
+
+Kobalt ends such a line box at the end of its page, in each column of a two-column view. Reproduced with [synthetic pages](../../../tests/fixtures/mixed-writing/cases/horizontal-chapter-tall-row-vertical-block.xhtml).
+
+**Code:** `lineBottomOnPage` in [reader_text.cpp](adapter/reader_text.cpp).
+
+**Upstream:** not upstream. The breaks in the leading are a Blaze change.
 
 ### An inherited odd-pixel text-indent becomes hanging
 
@@ -777,6 +1169,16 @@ Reproduced with a live element in slot 4096. Changing that element from `display
 **Code:** `tinyNodeCollection::calcStyleHash` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
 
 **Upstream:** the same part-count calculation is present in the five passes at `a459d926` by source inspection.
+
+### An interrupted directory index write loses cached books
+
+**Summary:** Opening `cr3cache.inx` for writing truncates the previous index before the replacement is ready. A short write can also return success.
+
+On a Mac, limiting file writes to 12 bytes during a reorder left a 12-byte index. The next initialization discarded both entries and the following one deleted both unlisted files. Blaze writes a sibling file, checks the byte count and syncs it before renaming it over the index. Only a successful rename updates the remembered size and checksum, so a failed update can be retried.
+
+**Code:** `ldomDocCacheImpl::writeIndex` and `writeDirectoryIndex` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
+
+**Upstream:** Present upstream at `a459d926` by source inspection.
 
 ### The cache index is rewritten only when its length changes
 
@@ -877,6 +1279,18 @@ Upstream stores `nonlinear` on the shared `EpubItem`, so the last spine referenc
 **Code:** `LVDocView::Resize` in [lvdocview.cpp](crengine/src/lvdocview.cpp).
 
 **Upstream:** present upstream.
+
+### Case-insensitive search misses uppercase spellings
+
+**Summary:** lowercasing each letter separately misses `Straße` when searching for `STRASSE`.
+
+Blaze asks utf8proc for full case folding during search normalization. Both letters in the expansion of `ß` point to the same source character. The [search test](../../../tests/unit/engine/search.cpp) compares the source positions returned for both spellings.
+
+Page search also skips consecutive hits with the same source range. Otherwise searching for `s` in `ß` returned the same letter twice.
+
+**Code:** `decomposeFindTextChar` and `appendFindTextMatchRange` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
+
+**Upstream:** the search at `a459d926` lowercases individual characters after decomposition and appends every matching range.
 
 ### Search joins words across a hard line break
 
@@ -1036,7 +1450,61 @@ Reproduced with lines given straight to the page splitter. A vertical line of 25
 
 **Upstream:** not upstream. The per-page writing mode is a Blaze feature.
 
+### A failed buffered read terminates the host
+
+**Summary:** A failed seek or a short read while filling a block calls `exit(-1)` in `LVCachedStream::Read`.
+
+The stream links each block into its cache before it reads the bytes. On failure Blaze removes the incomplete block, reports zero bytes read and leaves the position unchanged. A retry reads the missing bytes again. Found by reading the code.
+
+**Code:** `LVCachedStream::fillFragment` and `Read` in [lvstream.cpp](crengine/src/lvstream.cpp).
+
+**Upstream:** Present upstream at `a459d926` by source inspection.
+
+### Directory entries and large files
+
+**Summary:** A directory scan reads uninitialized file information if `stat` fails. Two large-file diagnostics omit the path required by their format string.
+
+A file can disappear between `readdir` and `stat`. On 32-bit Linux a large inode number can also make `stat` fail. Blaze uses `stat64` where available on Linux, skips entries it cannot inspect and supplies the file name to both diagnostics. Found by reading the code.
+
+**Code:** [lvstream.cpp](crengine/src/lvstream.cpp).
+
+**Upstream:** Present upstream at `a459d926` by source inspection.
+
 ## Hardening
+
+### HTML encoding names must fit the output buffer
+
+**Summary:** Blaze applies the XML encoding name limit of 20 bytes to HTML charset names too.
+
+**Code:** `detectXmlHtmlEncoding` in [crtxtenc.cpp](crengine/src/crtxtenc.cpp).
+
+**Upstream:** present upstream by source inspection. The HTML path copies the full name into the caller's buffer.
+
+### Word measurements need space for every character
+
+**Summary:** a word can fit on a line even if it has more than 512 characters. Combining marks can add characters without increasing the width.
+
+Blaze keeps the small width and flag arrays on the stack and allocates larger arrays for longer words.
+
+**Code:** `createXPointer` and `getBoxRect` in [lvtinydom.cpp](crengine/src/lvtinydom.cpp).
+
+**Upstream:** present upstream by source inspection. All three measurements use fixed arrays.
+
+### Book elements can have the same names as layout nodes
+
+**Summary:** Blaze treats `floatBox`, `inlineBox` and `cloneNode` in case-sensitive markup as unknown book elements. It adds the same prefix to both tags so that the layout code only sees internal nodes under these names.
+
+**Code:** `LVXMLParser::Parse` in [lvxml.cpp](crengine/src/lvxml.cpp).
+
+**Upstream:** present upstream by source inspection. The parser passes these names through to the document.
+
+### A legacy font face sets only the family list
+
+**Summary:** Blaze stops the `face` attribute at the first semicolon or brace before it builds a CSS declaration.
+
+**Code:** `apply_cr_apply_func` in [lvstsheet.cpp](crengine/src/lvstsheet.cpp).
+
+**Upstream:** present upstream by source inspection. The declaration includes the full attribute value.
 
 ### A GIF can make the decoder write and read outside its buffers
 
@@ -1326,11 +1794,19 @@ The interface is in [koblaze.h](crengine/include/koblaze.h). Koblaze was the wor
 
 Kobalt opens a book with only the spine item of the saved position. Two smaller changes make each such load cheaper. With document fonts turned off, the book's fonts are listed but not read, unless a style asks for one of them (`koblazeReadFontsFor`). And the font manager keeps the unpacked font data, so the next document of the same book does not read the font files again.
 
+When a host supplies a chapter path instead of a DocFragment index, Blaze compares it with the resolved paths as it builds the EPUB link table. A unique match selects the initial window. The host still resolves the position and checks the anchor after layout.
+
+The empty DocFragments normally have the same top as the first loaded spine item. When that spine item opens with a float that has a negative top margin, the layout can place them below the top of the first page. A scan forward from the top of the page then stopped at the first empty DocFragment, so the bookmark of the page was the start of the book. `ldomNode::elementFromPoint` now skips a DocFragment without height and without bottom overflow, and the scan goes on to the loaded spine item. When such a float is an image that fills the page, no content on the page starts inside it, and the backward scan gives the root or the end of the spine item before it. `LVDocView::getBookmark` and `getPageBookmark` then use the body of the spine item that the image belongs to. Reproduced with a drop cap and with an image in the [spine window test](../../../tests/unit/engine/spine_window.cpp).
+
 ### Laying out a slice of a spine item
 
 Some books have a few very large spine items. *Ulysses* has 25. Loading one spine item does not help much there, so Blaze can also lay out part of one. `ldomDocument::setKoblazeLayoutSlice(first, last)` takes a range in characters of the spine item's text. During layout, the block renderer asks `koblazeEnterBlock()` about each block. A block outside the range gets no layout and is not drawn. A container is entered when some of its text is in the range. The slice starts on a new page, and the page splitter drops the lines before the first block of the slice, so the first page of a slice starts the same way as that page does in the whole spine item. The block before the slice is laid out too, with its lines dropped, because its margins and page-break rules decide where the first block starts. An empty block between that block and the slice, such as a rule after a heading, is laid out too. After a block that avoids a page break after it, such as a heading taller than a page at a large text size, the margin above the first block is not discarded at a page break. The whole spine item keeps it on the page before when it fits there, and moves it to the top of the next page otherwise. Only the layout that cut the slice knows which. `koblazeSliceHadStartMargin()` tells the host that a slice had such a margin, and `setKoblazeSliceStartMargin()` keeps it or leaves it out in the next layout. At the other end, a block that starts after the range is laid out too when the block before it avoids a page break after it, or when it avoids a page break before it. Without it, a range that ends in a heading leaves the heading's last line with nothing to keep it with. The page splitter then keeps the heading's lines together and can move all of them to the next page, while the whole spine item moves only the last lines, with the paragraph after the heading. The page before the heading then differs from the whole spine item's. The host passes `keepAfter` false for an exact end, such as the start of the next slice, and then nothing after the range is laid out.
 
 Each node's character counts are computed once and kept (`koblazeTextLength`, `koblazeTextBefore`), because every slice asks for them again. Kobalt sizes a slice at about 25 pages of text, estimated from the font size and the page size, with a minimum of 2,000 characters. When the reader turns past the end of a slice, Blaze lays out the next one with the styles it already has (`koblazeRelayout`), without another style pass.
+
+A place far in the spine item gets one longer slice that reaches it, not a chain of short ones. In Kobalt's test books, the chain could cost several times the layout of the whole book.
+
+One block can be longer than a slice, such as a table that holds a whole chapter. Asking for more text then gives the same layout again. During layout, `koblazeEnterBlock()` notes the lowest end of the range that would let in another block. `koblazeSliceEndChangesLayout(last)` compares a new end with it, so the host can skip a layout that would not change. A block that is only there because the block before it avoids a page break counts too, because it can bring in the block after it.
 
 ### Stopping work
 
@@ -1348,7 +1824,7 @@ In Kobalt, the check asks whether other work waits for the engine. That is how a
 
 ### Keeping a layout while trying the next one
 
-`koblazeSaveLayout()` keeps the current layout aside: the geometry and layout method of every element, the pages and the slice. Styles are not part of it. `koblazeRestoreLayout()` brings it back. Kobalt uses this near the end of a slice. It lays out the next slice in idle time, and if the user turns a page meanwhile, that layout stops and the current slice comes back. The turn does not wait for a layout that it did not need yet.
+`koblazeSaveLayout()` keeps the current layout aside: the geometry and layout method of every element, the pages and the slice, with what the layout found out about its end. Styles are not part of it. `koblazeRestoreLayout()` brings it back. Kobalt uses this near the end of a slice, and at its start when the user turns back. It lays out the next or the previous slice in idle time, and if the user turns a page meanwhile, that layout stops and the current slice comes back. The turn does not wait for a layout that it did not need yet.
 
 ### Building the whole book in the background
 
@@ -1379,13 +1855,31 @@ When the build is done, the reader switches to the whole book on a page turn, at
 
 ## Changes for Kobalt's reader
 
+### A named Markdown document
+
+**Summary:** A provider can select the Markdown importer explicitly for a validated UTF-8 stream. A short note can then have a heading even when the text detector would reject it.
+
+The importer uses MD4C with the GitHub dialect. It treats raw HTML as text and discards image sources. Only the original document is available to the reader. A single named `DocFragment` gives headings, bookmarks and highlights the same source positions as other reading sections. The title goes directly into the document properties so a filename cannot introduce markup. The importer bounds the input and generated HTML and rejects short reads.
+
+**Code:** [lvdocview.cpp](crengine/src/lvdocview.cpp), [mdfmt.cpp](crengine/src/mdfmt.cpp) and [document_cache.cpp](../../../tests/unit/engine/document_cache.cpp).
+
+**Upstream:** The inherited importer uses the text detector and passes the generated HTML to the document writer directly.
+
 These changes serve Kobalt's reader on slow single-core devices. They add host interfaces that KOReader does not use. They are listed so that a maintainer who reads the diff knows what they are. [How Blaze opens a book in parts](#how-blaze-opens-a-book-in-parts) explains how they work together.
+
+### Find the edges of a figure or decoration
+
+The page spacing pass needs the first and last visible final blocks of a group. It walks from each end until it finds one, skipping invisible subtrees. For a decoration with `aria-hidden="true"`, the first text node with more than spaces or tabs rules out a blank decoration. This avoids collecting the entire caption or hidden text at each block.
+
+**Code:** `BlockSpacing` in [page_spacing.cpp](extensions/page_spacing.cpp).
 
 ### Reader line spacing and floats
 
 The reader stylesheet sets `-cr-reader-line-height` on text blocks. The declaration competes with `line-height` in the normal cascade. Blaze also computes the book's line height without this one declaration. A float and its descendants lay out their text with the book's value. This covers floated first letters, nested inline floats and floats that contain paragraphs. Parsed-book format 23 records the separate value.
 
 When chapter-start spacing drops a forced-break margin, Blaze keeps the part occupied by an overhanging float. Opening block floats wait for the first in-flow block's top margin to collapse. Their positions use the same remaining margin as the text. If a later block clears a chapter-opening float, the forced page break stays before the float. Rendering policy version 32 repaginates with that space.
+
+When no margin is left, the first content after the break carries it. The height of a box without text, such as an empty box with a background, also counts as that content. Otherwise the break moves below the box: the box starts on the page before, and a break after the box leaves a blank page. Rendering policy version 51 repaginates such boxes. Reproduced in Blaze ([chapter slices test](../../../tests/unit/engine/chapter_slices.cpp)).
 
 **Code:** [lvrend.cpp](crengine/src/lvrend.cpp), [lvstsheet.cpp](crengine/src/lvstsheet.cpp), [lvstyles.cpp](crengine/src/lvstyles.cpp), and [page_layout.cpp](../../../tests/unit/engine/page_layout.cpp).
 
@@ -1467,11 +1961,13 @@ The document lists its embedded fonts without reading them. `koblazeReadFontsFor
 
 ### Reports to the host
 
-**Summary:** the engine tells the host about drawn images and unsupported formatting, and can take image sources from the host.
+**Summary:** the engine tells the host about drawn images, lines of text and unsupported formatting, and can take image sources from the host.
 
 The draw buffer reports when an image puts visible ink on the page, and when clipped text or an image uses formatting that Blaze does not support. A resource container can supply an image source, so that the host gives image sizes before it reads the pixels. Tables report when they are drawn.
 
-**Code:** [lvdrawbuf.h](crengine/include/lvdrawbuf.h), [lvdrawbuf.cpp](crengine/src/lvdrawbuf.cpp), `CreateImageSource` in [lvstream.h](crengine/include/lvstream.h), and [lvimg.cpp](crengine/src/lvimg.cpp).
+If the draw buffer asks for them, the formatter reports the place of each drawn line that shows text, after its background and before its glyphs. Kobalt draws its ruled lines there. The report has the final block, the extent of the paragraph without the floats beside the line, the extent of the words, and the baseline or the edge of a vertical column. List markers and lines with only whitespace, including em spaces, are not reported. The report does not change the layout.
+
+**Code:** [lvdrawbuf.h](crengine/include/lvdrawbuf.h), [lvdrawbuf.cpp](crengine/src/lvdrawbuf.cpp), `reportTextLine` in [lvtextfm.cpp](crengine/src/lvtextfm.cpp), `CreateImageSource` in [lvstream.h](crengine/include/lvstream.h), and [lvimg.cpp](crengine/src/lvimg.cpp).
 
 **Upstream:** not upstream.
 
@@ -1481,8 +1977,9 @@ The draw buffer reports when an image puts visible ink on the page, and when cli
 
 - Pages without height, from two forced breaks in a row, can be left out.
 - `koblazeRemove` removes every cache file of a document, for Kobalt's debug mode.
+- `koblazeIndexed` checks for a compatible file name in the loaded index. The cache tests check the index before and after a rename. The normal open still validates the file.
 - The user agent pseudo element `-cr-existing-first-letter` styles a first letter that the book already has, for night mode.
-- Cached page lists keep the writing mode and the page spacing fields.
+- Cached page lists keep the writing mode, column shift and page spacing fields. `ldomDocument::loadCacheFileContent` asks `CanReuseCachedPages` before it decodes them. A change to Kobalt's rendering policy can change the page record without changing the DOM. Upstream has no column shift or separate rendering policy. Checked by reading the recorded revision.
 - `crsetup.h` comes from the build directory.
 
 **Upstream:** not upstream.

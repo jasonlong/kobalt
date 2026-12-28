@@ -5,6 +5,7 @@
 #include "storage/bookmark_store.h"
 #include "storage/highlight_store.h"
 #include "storage/reader_storage.h"
+#include "storage/reading_history.h"
 #include "support/qt_compat.h"
 #include "check.h"
 #include <QCoreApplication>
@@ -188,6 +189,71 @@ void pinnedBookmarks()
 void verifyHighlight(const Highlight &a, const Highlight &b)
 {
     require(highlightJson(a) == highlightJson(b), "Highlight field, Unicode or provenance changed");
+}
+
+// The beta 12 schema already stores the IDs. Exercise the first sync and a
+// second open, including a moved bookmark and an unrelated managed book.
+void annotationUpgrade()
+{
+    QTemporaryDir directory;
+    require(directory.isValid(), "Create upgrade profile");
+    const auto root = directory.path();
+    auto pin = bookmark();
+    pin.icon = "star";
+    pin.name = QString::fromUtf8("日本語");
+    auto row = highlight();
+    row.style = "dotted";
+    const AnnotationScope scope{ "crosspoint", QString(64, '1') };
+    const QJsonObject state = qt::object({ { "hstable-id", qt::object({ { "color", "blue" } }) } });
+    for (const QString &book : { identity, QString("managed-id") }) {
+        BookmarkStore marks(root, book, fingerprint, "Book");
+        HighlightStore highlights(root, book, fingerprint, "Book");
+        require(marks.load() && highlights.load(), "Open upgrade profile");
+        marks.setBookmarks({ pin });
+        highlights.setHighlights({ row });
+        require(marks.save() && highlights.save(), "Seed unpaired rows");
+    }
+    storage::closeProfile();
+    // ID written for this bookmark by the v1.0-beta.12 store.
+    const QString bookmarkId = "6096027610999572eb6eecabe35c5372c8909d4eea019befc2d593196af1ea06-0";
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const QString &book : { identity, QString("managed-id") }) {
+            BookmarkStore marks(root, book, fingerprint, "Book");
+            HighlightStore highlights(root, book, fingerprint, "Book");
+            require(marks.load() && highlights.load(), "Reopen upgrade profile");
+            const bool paired = pass && book == identity;
+            auto expected = pin;
+            if (paired)
+                expected.position = "moved";
+            require(marks.bookmarks() == QVector<Bookmark>{ expected }, "Upgrade changed pin");
+            require(highlights.highlights().size() == 1, "Upgrade lost highlight");
+            verifyHighlight(highlights.highlights().first(), row);
+            QJsonObject records;
+            require(AnnotationDatabase::exchangeState(highlights.syncBook(), scope, &records, false)
+                            && records == (paired ? state : QJsonObject{}),
+                    "Unexpected pairing");
+            for (const AnnotationScope &other :
+                 { AnnotationScope{ "second", scope.accountDocumentHash },
+                   AnnotationScope{ scope.provider, QString(64, '2') } }) {
+                records = {};
+                require(AnnotationDatabase::exchangeState(highlights.syncBook(), other, &records,
+                                                          false)
+                                && records.isEmpty(),
+                        "Pairing crossed service or account");
+            }
+            if (book != identity)
+                continue;
+            auto moved = marks.bookmarks().first();
+            require(moved.localId == bookmarkId, "Upgrade or move changed the bookmark ID");
+            if (pass)
+                continue;
+            moved.position = "moved";
+            marks.setBookmarks({ moved });
+            highlights.setPairings({ scope, state });
+            require(marks.save() && highlights.save(), "Commit first pairing");
+        }
+        storage::closeProfile();
+    }
 }
 
 void verifyQuota(const QString &root, int kind, const QJsonArray &rows)
@@ -476,11 +542,16 @@ void adoption()
             "Changed fingerprint lost bookmarks or provenance");
     const QString moved = "file:///moved/book.epub";
     HighlightStore relocated(root.path(), moved, changed, "Moved");
-    require(relocated.load() && relocated.save(), "Same fingerprint did not survive relocation");
+    require(relocated.load() && relocated.highlights().size() == 1 && relocated.save(),
+            "Same fingerprint did not survive relocation");
+    require(marks.load(), "Cannot recheck the original migration source");
     HighlightStore afterMove(root.path(), moved, QByteArray(64, 'c'), "Changed after move");
     require(afterMove.load() && afterMove.highlights().size() == 1,
             "Updated path was not used for later adoption");
     verifyHighlight(afterMove.highlights().first(), latest);
+    BookmarkStore afterMoveMarks(root.path(), moved, QByteArray(64, 'c'), "Changed after move");
+    require(afterMoveMarks.load() && afterMoveMarks.bookmarks() == marks.bookmarks(),
+            "A changed edition at the new path lost its bookmarks");
 
     // The moved edition still has legacy files naming its original path.
     // Its imported list must stay retired when a new edition opens at that path.
@@ -500,6 +571,53 @@ void adoption()
                             .toInt()
                     == 1,
             "Source fingerprint was not stored");
+}
+
+void copiedEdition()
+{
+    QTemporaryDir root;
+    legacyCurrent(root.path());
+    HighlightStore original(root.path(), identity, fingerprint, "Book");
+    require(original.load() && original.highlights().size() == 1, "Cannot import original notes");
+    const QString copy = "file:///copies/book.epub";
+    HighlightStore older(root.path(), copy, QByteArray(64, 'd'), "Previous occupant");
+    require(older.load() && older.highlights().isEmpty(), "Unexpected notes at the copy path");
+    sql(root.path(), "UPDATE lists SET updated=CASE WHEN book LIKE 'file-a%' THEN 1 ELSE 2 END");
+    HighlightStore second(root.path(), copy, fingerprint, "Book");
+    require(second.loadCompact() && second.highlights().size() == 1,
+            "The copy did not open with the original highlights");
+    ReadingHistory history(root.path(), copy, fingerprint, {}, "Book", {});
+    history.start(0, "start");
+    history.stop(120000, "end");
+    require(history.save(), "Cannot record reading the copy");
+    require(original.load(), "Cannot recheck the original migration source");
+
+    // Both paths can now be replaced independently. Merely reading the copy
+    // must not take the original's annotations away.
+    for (const auto &path : { identity, copy }) {
+        const QByteArray edition(64, path == identity ? 'b' : 'c');
+        HighlightStore notes(root.path(), path, edition, "Replacement");
+        BookmarkStore marks(root.path(), path, edition, "Replacement");
+        require(notes.load() && notes.highlights().size() == 1 && marks.load()
+                        && marks.bookmarks() == QVector<Bookmark>{ bookmark() },
+                "A replacement lost the annotations of one copy");
+        verifyHighlight(notes.highlights().first(), highlight());
+    }
+
+    // The latest session can predate an edit at this path, e.g. after the
+    // reader deletes the replacement's Activity. An edit to the other copy
+    // must not give that older session a new date.
+    HighlightStore replacement(root.path(), copy, QByteArray(64, 'c'), "Replacement");
+    require(replacement.load(), "Cannot reopen the replacement");
+    replacement.setHighlights({});
+    require(replacement.save(), "Cannot remove highlights from the replacement");
+    sql(root.path(), "UPDATE reading_sessions SET started=2,observed=2");
+    sql(root.path(),
+        "UPDATE lists SET updated=CASE WHEN book LIKE 'file-a%' THEN 4 "
+        "WHEN book LIKE 'file-c%' THEN 3 ELSE 1 END");
+    HighlightStore newer(root.path(), copy, QByteArray(64, 'e'), "New edition");
+    require(newer.load() && newer.highlights().isEmpty(),
+            "An edit at the original path resurrected removed highlights on the copy");
 }
 
 void quotas()
@@ -570,6 +688,73 @@ void tamperedQuota()
     sql(root.path(), "UPDATE entries SET note='unaccounted highlight payload' WHERE kind=0");
     BookmarkStore marks(root.path(), identity, fingerprint, "Book");
     require(!marks.load() && !marks.save(), "Bookmark row accepted hidden highlight-only payload");
+}
+
+// Reproduce the old cut before JSON sizing and UTF-8 storage take different paths.
+void legacyBookmarkSizes()
+{
+    for (const int limit : { 200, 256, 512 }) {
+        QTemporaryDir root;
+        BookmarkStore marks(root.path(), identity, fingerprint, "Book");
+        require(marks.load(), "Cannot open legacy size fixture");
+        auto mark = bookmark();
+        const auto cut = [](int length) {
+            return (QString(length - 1, QLatin1Char('a')) + QString::fromUtf8("😀")).left(length);
+        };
+        mark.excerpt = cut(limit);
+        if (limit == 512)
+            mark.chapter = cut(512);
+        marks.setBookmarks({ mark });
+        require(marks.save(), "Cannot seed split surrogate");
+        const auto size = [&] {
+            return sql(root.path(), "SELECT bytes FROM lists WHERE kind=0").toLongLong();
+        };
+        const auto before = size();
+        BookmarkStore repaired(root.path(), identity, fingerprint, "Book");
+        require(repaired.load() && repaired.bookmarks().size() == 1
+                        && repaired.bookmarks().first().excerpt
+                                == QString::fromUtf8(mark.excerpt.toUtf8()),
+                "Could not load a legacy bookmark with split text");
+        require(size() < before, "Legacy bookmark size was not corrected");
+        BookmarkStore again(root.path(), identity, fingerprint, "Book");
+        require(again.load() && again.save(), "Corrected bookmark cannot be edited");
+    }
+}
+
+// Matching row and list totals alone do not identify a split surrogate.
+void wrongBookmarkSizes()
+{
+    QTemporaryDir root;
+    BookmarkStore marks(root.path(), identity, fingerprint, "Book");
+    require(marks.load(), "Cannot open bookmark size fixture");
+    auto second = bookmark();
+    second.position = "/body/p[3]/text().0";
+    marks.setBookmarks({ bookmark(), second });
+    require(marks.save(), "Cannot seed bookmark size fixture");
+    const auto size = [&] {
+        return sql(root.path(), "SELECT bytes FROM lists WHERE kind=0").toLongLong();
+    };
+    const auto rows = [&] {
+        return sql(root.path(), "SELECT sum(bytes) FROM entries WHERE kind=0").toLongLong();
+    };
+    const auto rightSize = size(), rightRows = rows();
+
+    sql(root.path(),
+        "UPDATE entries SET bytes=bytes+2 WHERE rowid=(SELECT min(rowid) FROM entries WHERE kind=0)");
+    BookmarkStore refused(root.path(), identity, fingerprint, "Book");
+    require(!refused.load() && !refused.save(),
+            "A row size that disagrees with the stored total was accepted");
+
+    sql(root.path(), "UPDATE lists SET bytes=bytes+2 WHERE kind=0");
+    BookmarkStore invalid(root.path(), identity, fingerprint, "Book");
+    require(!invalid.load() && !invalid.save(), "An unexplained size mismatch was accepted");
+    sql(root.path(), "UPDATE lists SET bytes=bytes-2 WHERE kind=0");
+    sql(root.path(),
+        "UPDATE entries SET bytes=bytes-2,start=substr(start,1,length(start)-5) "
+        "WHERE rowid=(SELECT min(rowid) FROM entries WHERE kind=0)");
+    BookmarkStore truncated(root.path(), identity, fingerprint, "Book");
+    require(!truncated.load() && !truncated.save(), "A truncated position was accepted");
+    require(size() == rightSize && rows() == rightRows, "Damaged bookmark sizes were rewritten");
 }
 
 void disabledProvenance()
@@ -768,6 +953,10 @@ void compactHighlights()
     require(compact.details({ first.id }, &detail) && detail.size() == 1,
             "Cannot fetch full detail");
     verifyHighlight(detail.first(), first);
+    require(compact.details({ second.id, first.id }, &detail) && detail.size() == 2,
+            "Cannot fetch full details in reverse order");
+    verifyHighlight(detail[0], second);
+    verifyHighlight(detail[1], first);
     unloaded();
     QVector<HighlightExcerpt> excerpts;
     require(compact.excerpts({ second.id, first.id }, &excerpts) && excerpts.size() == 2
@@ -800,6 +989,21 @@ void compactHighlights()
     unloaded();
     require(full.load(), "Cannot reopen adjusted record");
     verifyHighlight(full.highlights()[0], first);
+    // A moved compact edit must keep its full payload beside a new row.
+    auto added = highlight();
+    added.id = "inserted-id";
+    rows = compact.highlights();
+    rows[0].color = "yellow";
+    compact.setHighlights({ rows[1], added, rows[0] });
+    require(compact.save() && full.load() && full.highlights().size() == 3,
+            "Mixed compact reorder, insertion and edit failed");
+    first.color = "yellow";
+    verifyHighlight(full.highlights()[0], second);
+    verifyHighlight(full.highlights()[1], added);
+    verifyHighlight(full.highlights()[2], first);
+    rows = compact.highlights();
+    compact.setHighlights({ rows[2], rows[0] });
+    require(compact.save(), "Cannot restore compact order");
     // A malformed payload is not read just to delete its compact row.
     sql(root.path(),
         "UPDATE entries SET text='bad cached byte count' WHERE kind=1 AND id='second-id'");
@@ -1124,6 +1328,77 @@ void unsupportedDatabaseEncoding()
     require(!store.loadCompact(&error) && error == "unsupported-database-encoding" && !store.save()
                     && bytes(path) == before,
             "Non-UTF-8 owned database was misdecoded or modified");
+}
+
+void linkedAnnotations()
+{
+    QTemporaryDir root;
+    require(root.isValid(), "Cannot create profile for linked annotations");
+    const storage::Paths paths{ root.filePath("profile") };
+    const auto other = root.filePath("other-annotations");
+    legacyCurrent(other);
+    const auto path = folder(other) + "/bookmarks.json";
+    const auto original = bytes(path);
+    write(other + "/.index/paths.json", "other profile");
+    BookmarkStore existing(paths.annotations(), "existing", {}, "Book", paths.database());
+    require(existing.load(), "Cannot initialize the profile database");
+    existing.setBookmarks({ bookmark() });
+    require(existing.save() && QFile::link(other, paths.annotations()),
+            "Cannot link another profile's annotations");
+    storage::ProfileRecovery recovery;
+    require(storage::prepareProfile(paths, &recovery) && !recovery.skipped.isEmpty()
+                    && QFileInfo(paths.annotations()).isSymLink() && bytes(path) == original
+                    && bytes(other + "/.index/paths.json") == "other profile",
+            "Profile preparation moved annotations out of a linked directory");
+    require(existing.load() && existing.bookmarks() == QVector<Bookmark>{ bookmark() },
+            "A linked legacy folder hid existing database annotations");
+    BookmarkStore linked(paths.annotations(), identity, fingerprint, "Book", paths.database());
+    require(!linked.load() && !linked.save()
+                    && sql(paths.directory, "SELECT count(*) FROM books").toInt() == 1,
+            "Lazy import followed a link or retired the missing annotations");
+    require(QFile::remove(paths.annotations()) && QDir().rename(other, paths.annotations()),
+            "Cannot replace the link with real annotations");
+    const auto own = folder(paths.annotations());
+    require(QDir().rename(own, other) && QFile::link(other, own) && !linked.load(),
+            "Lazy import followed a linked book directory");
+    require(QFile::remove(own) && QDir().rename(other, own),
+            "Cannot restore the real book directory");
+    const auto list = own + "/bookmarks.json";
+    require(QFile::rename(list, other) && QFile::link(other, list) && !linked.load(),
+            "Lazy import followed a linked annotation list");
+    require(QFile::remove(list) && QFile::rename(other, list),
+            "Cannot restore the real annotation list");
+    const auto meta = own + "/book.json";
+    require(QFile::rename(meta, other) && QFile::link(other, meta) && !linked.load(),
+            "Lazy import followed linked book metadata");
+    require(QFile::remove(meta) && QFile::rename(other, meta),
+            "Cannot restore the real book metadata");
+    require(linked.load() && linked.bookmarks() == QVector<Bookmark>{ bookmark() },
+            "A skipped import prevented recovery after replacing the link");
+}
+
+void mismatchedAnnotations()
+{
+    QTemporaryDir root;
+    const storage::Paths paths{ root.path() };
+    legacyCurrent(paths.annotations());
+    const auto path = folder(paths.annotations()) + "/book.json";
+    const auto original = bytes(path);
+    auto other = QJsonDocument::fromJson(original).object();
+    other["fingerprint"] = QString(64, 'b');
+    const auto damaged = QJsonDocument(other).toJson();
+    write(path, damaged);
+    storage::ProfileRecovery recovery;
+    require(storage::prepareProfile(paths, &recovery) && !recovery.skipped.isEmpty(),
+            "Profile preparation accepted another book's metadata");
+    BookmarkStore store(paths.annotations(), identity, fingerprint, "Book", paths.database());
+    require(!store.load() && !store.save() && bytes(path) == damaged,
+            "Opening the book imported the mismatched annotations skipped at startup");
+    write(path, original);
+    BookmarkStore moved(paths.annotations(), "file:///moved.epub", fingerprint, "Book",
+                        paths.database());
+    require(moved.load() && moved.bookmarks() == QVector<Bookmark>{ bookmark() },
+            "Correcting the book metadata did not recover its bookmarks");
 }
 
 void profileDatabaseLocation()
@@ -1461,15 +1736,21 @@ int main(int argc, char **argv)
     }
     defaultBackend();
     profileDatabaseLocation();
+    linkedAnnotations();
     pinnedBookmarks();
+    annotationUpgrade();
     beta3();
     atomicMigration();
     malformedProfile();
     versionsAndCorruption();
     editsAndFailures();
     adoption();
+    mismatchedAnnotations();
+    copiedEdition();
     quotas();
     tamperedQuota();
+    legacyBookmarkSizes();
+    wrongBookmarkSizes();
     compactHighlights();
     compactBounds();
     compactCapacity();

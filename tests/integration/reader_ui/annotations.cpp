@@ -1,15 +1,15 @@
 #include "reader_ui.h"
 #include "ui/style/widget_theme.h"
-#include "app/reader/controllers/annotation_drag.h"
-#include "app/reader/controllers/annotation_controller.h"
-#include "ui/dialogs/modals.h"
+#include "app/reader/annotations/annotation_drag.h"
+#include "app/reader/annotations/annotation_controller.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "ui/style/metrics.h"
 #include "app/reader/views/reading_page.h"
 #include "engine/types.h"
 #include "hosts/kobo/display/annotation_damage.h"
 #include "platform/api/reader_refresh.h"
 #include "tests/support/paint_regions.h"
-#include "ui/controls/highlight_palette.h"
+#include "ui/controls/highlights/highlight_palette.h"
 #include "ui/style/scale.h"
 #include <QApplication>
 #include <QTest>
@@ -264,7 +264,11 @@ void ReaderUiTests::annotationMenuCallbacks()
     AnnotationGeometry geometry;
     geometry.rectangles = { QRect(10, 20, 50, 20), QRect(20, 40, 60, 10) };
     QList<QRect> opened;
-    const auto show = [&](QRect bounds) { opened.append(bounds); };
+    geometry.vertical = true;
+    const auto show = [&](reader::AnnotationController::SavedLocation location) {
+        QVERIFY(location.vertical);
+        opened.append(location.bounds);
+    };
     int reopens = 0;
     std::function<void(AnnotationGeometry)> afterDestruction;
     {
@@ -285,17 +289,15 @@ void ReaderUiTests::annotationMenuCallbacks()
         QWidget window;
         window.resize(900, 1200);
         window.show();
-        reader::AnnotationController::Overlays overlays([] { QFAIL("Lookup built a popover"); });
-        reader::OverlayManager manager(
-                [&] {
-                    reader::OverlayManager::Inventory inventory;
-                    overlays.addSelection(inventory);
-                    overlays.addNotice(inventory);
-                    overlays.addPins(inventory, nullptr);
-                    overlays.addActions(inventory, nullptr);
-                    return inventory;
-                },
-                [](reader::OverlayManager::Stack &) {});
+        reader::AnnotationController::Overlays overlays;
+        reader::OverlayManager manager([&] {
+            reader::OverlayManager::Inventory inventory;
+            overlays.addSelection(inventory);
+            overlays.addNotice(inventory);
+            overlays.addPins(inventory, nullptr);
+            overlays.addActions(inventory, nullptr);
+            return inventory;
+        });
         overlays.buildNotice(window);
         overlays.showNotice(true, window.size());
         QVERIFY(manager.popupVisible() && !manager.inputBarrier()
@@ -375,8 +377,8 @@ void ReaderUiTests::annotationHandlesDragAndCancel()
         return true;
     };
     page.annotationDragMoved = [&](QPoint point) { moved = point; };
-    page.annotationDragFinished = [&](bool value) {
-        cancelled = value;
+    page.annotationDragFinished = [&](ReadingPage::DragEnd reason) {
+        cancelled = reason != ReadingPage::DragEnd::Released;
         ++finishes;
     };
     QTest::mousePress(&page, Qt::LeftButton, Qt::NoModifier, first.center());
@@ -397,6 +399,11 @@ void ReaderUiTests::annotationHandlesDragAndCancel()
     QCOMPARE(finishes, 2);
     QVERIFY(cancelled);
     QTest::mouseRelease(&page, Qt::LeftButton, Qt::NoModifier, last.center());
+    QCOMPARE(finishes, 2);
+    QTest::mousePress(&page, Qt::LeftButton, Qt::NoModifier, first.center());
+    page.cancelHold();
+    QTest::mouseRelease(&page, Qt::LeftButton, Qt::NoModifier, first.center() + QPoint(150, 80));
+    QCOMPARE(boundary, 1);
     QCOMPARE(finishes, 2);
     QCOMPARE(taps, 0);
     QVERIFY(QTest::qWaitForWindowExposed(&page));

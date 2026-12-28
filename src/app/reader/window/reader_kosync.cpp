@@ -9,6 +9,11 @@ namespace kobalt::reader {
 void Reader::buildKosync()
 {
     KosyncController::Callbacks callbacks;
+    callbacks.lifecycle = [this] {
+        return KosyncController::Lifecycle{ lifecycleHidden, closing(), savingExit(),
+                                            exitPending() };
+    };
+    callbacks.suspended = [this] { return homePositionPending || services.lifecycle.suspended(); };
     callbacks.ereaderPreview = [this] {
         return services.display.devicePreview && services.display.devicePreview()
                 && !services.display.phoneLayout;
@@ -20,21 +25,25 @@ void Reader::buildKosync()
     };
     callbacks.settingsVisible = [this] { return settingsVisible(); };
     callbacks.choiceBlocked = [this] {
-        return positionPromptOpen() || annotation->mode() || searchPanel.shown()
+        return closeSaveError || positionPromptOpen() || annotation->mode() || searchPanel.shown()
                 || dictionaryPanel.shown() || imageViewer.shown() || linksActive()
-                || dictionaryWords.lookupPending() || appearanceEdit.panelOpen();
+                || dictionaryWords->lookupPending() || appearanceEdit->panelOpen();
     };
     callbacks.progressBlocked = [this] { return progressBlocked(); };
     callbacks.publisherPagesEnabled = [this] { return publisherPagesEnabled(); };
+    callbacks.pageLabel = pageLabel();
     callbacks.fitSettings = [this] { fitSettings(); };
     callbacks.updateToolbar = [this] { updateKosyncToolbar(); };
     callbacks.showZenSettings = [this] { showZenSettings(); };
     callbacks.refresh = [this] { refresh(); };
     callbacks.flashAfterDismissal = [this] { requestFlash("kosync-dismiss"); };
-    callbacks.savePosition = [this] { save(true, true); };
-    progressSync.initialize(*page, services.integrations, services.hardware.brand,
-                            services.hardware.deviceName, services.lifecycle.monotonicMilliseconds,
-                            std::move(callbacks));
+    callbacks.savePosition = [this] {
+        hostLifecycle->queueCheckpoint(BookLifecycleController::Report::Snapshot);
+    };
+    progressSync->initialize(*page, services.integrations, services.hardware.brand,
+                             services.hardware.deviceName, services.lifecycle.monotonicMilliseconds,
+                             std::move(callbacks));
+    progressSync->bindAnnotations(*highlights, *bookmarks);
 }
 
 void Reader::showZenSettings()
@@ -43,28 +52,28 @@ void Reader::showZenSettings()
         return;
     general->setZenLightAvailable(services.hardware.lightAvailable()
                                   && !general->controlsPage.draft().edgeLight);
-    progressSync.showZenSync(*general);
+    progressSync->showZenSync(*general);
 }
 
 void Reader::updateKosyncToolbar()
 {
     if (!toolbarComposition.sync)
         return;
-    toolbarComposition.sync->setVisible(progressSync.manualAvailable() && !zenMode());
-    toolbarComposition.sync->setEnabled(!progressSync.busy());
+    toolbarComposition.sync->setVisible(progressSync->manualAvailable() && !zenMode());
+    toolbarComposition.sync->setEnabled(!progressSync->busy());
 }
 
 bool Reader::wifiPowerSaverVisible() const
 {
-    // E-reader previews leave the row out, as Kobo does until beta 7.
     return bool(services.hardware.turnOffWifi);
 }
 
 bool Reader::wifiPowerSaverApplies(bool sleeping) const
 {
-    if (!services.hardware.turnOffWifi
-        || !preferences.value(appearance::wifiPowerSaverKey).toBool(false)
-        || menuBluetooth->active())
+    if (!services.hardware.turnOffWifi || manualWifi
+        || !preferences.value(appearance::wifiPowerSaverKey)
+                    .toBool(appearance::wifiPowerSaverDefault)
+        || !menuBluetooth || menuBluetooth->active())
         return false;
     // Nickel's own sync carries store books and books from services that
     // sync through it, and uploads their position when the book closes.
@@ -72,24 +81,7 @@ bool Reader::wifiPowerSaverApplies(bool sleeping) const
         return false;
     // Automatic KOSync expects a connection while the book is open. At sleep
     // its last sync has ended, and wake connects again if it syncs.
-    return sleeping || !progressSync.automaticAccount();
-}
-
-void Reader::saveWifiPower(std::function<void()> next)
-{
-    if (!wifiPowerSaverApplies()) {
-        next();
-        return;
-    }
-    QPointer<Reader> guard(this);
-    services.hardware.turnOffWifi(
-            this, "wifi-off before reader input", [guard, next](bool turnedOff) {
-                if (!guard)
-                    return;
-                diagnostic("wifi-power-saver",
-                           qt::object({ { "turned_off", turnedOff }, { "moment", "open" } }));
-                next();
-            });
+    return sleeping || !progressSync->automaticAccount();
 }
 
 // Nickel turns Wi-Fi off itself about 20 seconds after the sleep screen. With
@@ -97,17 +89,16 @@ void Reader::saveWifiPower(std::function<void()> next)
 void Reader::saveWifiPowerAtSleep()
 {
     cancelWifiPowerAtSleep();
-    if (!lifecycleHidden || closing || !wifiPowerSaverApplies(true))
+    if (!lifecycleHidden || closing() || !wifiPowerSaverApplies(true))
         return;
     auto *request = new QObject(this);
     wifiSleepRequest = request;
-    services.hardware.turnOffWifi(
-            request, "wifi-off at sleep", [request = QPointer<QObject>(request)](bool turnedOff) {
-                diagnostic("wifi-power-saver",
-                           qt::object({ { "turned_off", turnedOff }, { "moment", "sleep" } }));
-                if (request)
-                    request->deleteLater();
-            });
+    services.hardware.turnOffWifi(request, [request = QPointer<QObject>(request)](bool turnedOff) {
+        diagnostic("wifi-power-saver",
+                   qt::object({ { "turned_off", turnedOff }, { "moment", "sleep" } }));
+        if (request)
+            request->deleteLater();
+    });
 }
 
 void Reader::cancelWifiPowerAtSleep()

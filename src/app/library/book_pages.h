@@ -12,18 +12,59 @@ struct ActionMenuHeader;
 }
 
 namespace kobalt::library {
+struct ScaledCoverKey
+{
+    qint64 imageKey;
+    int width;
+    int height;
+
+    bool operator==(const ScaledCoverKey &other) const
+    {
+        return imageKey == other.imageKey && width == other.width && height == other.height;
+    }
+};
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+inline size_t qHash(const ScaledCoverKey &key, size_t seed = 0) noexcept
+#else
+inline uint qHash(const ScaledCoverKey &key, uint seed = 0) noexcept
+#endif
+{
+    seed = ::qHash(key.imageKey, seed);
+    seed = ::qHash(key.width, seed) ^ (seed << 1);
+    return ::qHash(key.height, seed) ^ (seed << 1);
+}
+
 // The covers on screen, drawn as one widget so a page change repaints once.
 class BookPages final : public QWidget, public ui::WidgetTraits
 {
 public:
+    static void paintPlainCover(QPainter &painter, const QRect &rect, const Book &book,
+                                const QColor &ink, const QColor &paper);
     BookPages(std::function<QString(const QString &)> coverPath, QWidget *parent);
-    void rebuild(const Index &index, const QString &text, bool keepPage);
+    void rebuild(const Index &index, const QString &text, bool keepPage, bool scanning);
 
     void invalidateLayout() { dirty = true; }
 
     bool isList() const { return view == View::List; }
 
-    bool listNeedsPager(QSize screen, int availableHeight) const;
+    int bookCount() const { return books.size(); }
+
+    int firstBook() const { return qMax(0, page * perPage - offset); }
+
+    void keepFirstBook()
+    {
+        anchor = firstBook();
+        dirty = true;
+    }
+
+    void resetPage()
+    {
+        page = offset = 0;
+        anchor = -1;
+    }
+
+    bool needsPager(QSize screen, int availableHeight) const;
 
     int currentPage() const { return page; }
 
@@ -40,6 +81,7 @@ public:
 
 protected:
     bool event(QEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     void resizeEvent(QResizeEvent *) override;
     void paintEvent(QPaintEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -57,7 +99,7 @@ private:
     View view = View::Grid;
     CoverSize coverSize = CoverSize::Medium;
     QVector<Book> books;
-    int page = 0;
+    int page = 0, offset = 0, anchor = -1;
     QString emptyText;
     // Home starts its covers at the top and shows each book's percentage.
     bool home = false;
@@ -65,7 +107,9 @@ private:
     QString highlighted;
     std::function<QString(const QString &)> coverPath;
     QCache<QString, QImage> covers;
+    QCache<ScaledCoverKey, QImage> scaledCovers;
     QVector<Placement> placed;
+    int placedPage = -1;
     ui::HoldTimer hold;
     bool gestureActive = false;
     QPoint start;
@@ -80,6 +124,7 @@ private:
     bool dirty = true;
 
     QVector<Placement> placements();
+    void ensurePlaced();
     void triggerHold();
     void setHighlight(const QString &key);
     bool isHighlighted(const Placement &hit) const;
@@ -91,13 +136,12 @@ private:
     const QImage *cover(const Book &book);
     void layout();
     int hitAt(QPoint point) const;
-    // A missing cover: the reopen card's drawing, a rule above and below the title.
-    static void paintPlainCover(QPainter &painter, const QRect &rect, const Book &book,
-                                const QColor &ink, const QColor &paper);
     void paintCover(QPainter &painter, const QRect &box, const Book &book, const QColor &ink,
                     const QColor &paper, bool fit);
-    void paintList(QPainter &painter, const QColor &ink);
-    void paintGrid(QPainter &painter, const QColor &ink, const QColor &paper);
+    void paintList(QPainter &painter, const QColor &ink, const QRect &dirty);
+    void paintGrid(QPainter &painter, const QColor &ink, const QColor &paper, const QRect &dirty);
     static int percentHeight();
+    int belowCover() const;
+    QSize gridCells(int width, int height) const;
 };
 } // namespace kobalt::library

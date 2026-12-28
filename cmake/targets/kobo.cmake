@@ -4,6 +4,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(KOBALT_BUILD_TESTS "Build the Kobo adapter tests" OFF)
+# The native SDK sets a launcher to enable Kobo flags in the compiler
+# wrapper. Keep that environment in front of the CI compiler cache.
+if("$ENV{KOBALT_PLATFORM_CCACHE}" STREQUAL "1" AND "$ENV{KOBALT_BUILD_BACKEND}" STREQUAL "native")
+    foreach(lang C CXX)
+        if(CMAKE_${lang}_COMPILER_LAUNCHER MATCHES "^env;KOBUILD_")
+            list(APPEND CMAKE_${lang}_COMPILER_LAUNCHER "$ENV{CMAKE_${lang}_COMPILER_LAUNCHER}")
+        endif()
+    endforeach()
+endif()
 set(kobo_ota_required OFF)
 if(PROJECT_IS_TOP_LEVEL)
     include("${KOBALT_ROOT}/cmake/build-config.cmake")
@@ -123,8 +132,8 @@ endforeach()
 
 set_target_properties(kobalt PROPERTIES PREFIX "" OUTPUT_NAME kobalt)
 target_compile_definitions(kobalt PRIVATE KOBALT_RELEASE_MARKER)
-target_compile_definitions(kobalt-code PRIVATE KOBALT_PACKAGE_READER KOBALT_RELEASE_MARKER)
-target_compile_definitions(kobalt_support PRIVATE KOBALT_PACKAGE_READER KOBALT_RELEASE_MARKER)
+target_compile_definitions(kobalt-code PRIVATE ${kobo_package_definitions})
+target_compile_definitions(kobalt_support PRIVATE ${kobo_package_definitions})
 
 if(KOBALT_QT_MAJOR EQUAL 5 AND NOT KOBALT_WIFI_IDLE_FIX)
     set_property(SOURCE
@@ -157,6 +166,9 @@ target_link_libraries(kobalt PRIVATE kobalt-code ${kobalt_libraries}
 # An evaluation package adds the scenario player, its scenario file, the test
 # books and the diagnostics switch. Release packages never contain them.
 option(KOBALT_VERBOSE_DIAGNOSTICS "Enable verbose diagnostics without a profile marker" ON)
+if("$ENV{KOBALT_NATIVE_KOBO_DIAGNOSTICS}" STREQUAL "OFF")
+    set(KOBALT_VERBOSE_DIAGNOSTICS OFF)
+endif()
 if(KOBALT_VERBOSE_DIAGNOSTICS)
     set_property(SOURCE "${kobo_diagnostics_source}" TARGET_DIRECTORY kobalt_support APPEND PROPERTY
         COMPILE_DEFINITIONS ${kobo_diagnostics_definitions})
@@ -169,6 +181,9 @@ if(KOBALT_BENCHMARK_API)
     target_compile_definitions(kobalt PRIVATE KOBALT_BENCHMARK_API)
 endif()
 option(KOBALT_EVAL_PACKAGE "Build the evaluation package" OFF)
+if("$ENV{KOBALT_NATIVE_EVAL}" STREQUAL "ON")
+    set(KOBALT_EVAL_PACKAGE ON)
+endif()
 if(KOBALT_EVAL_PACKAGE)
     target_sources(kobalt-code PRIVATE ${kobo_eval_sources})
     target_compile_definitions(kobalt-code PRIVATE ${kobo_eval_definitions})
@@ -177,18 +192,23 @@ if(KOBALT_EVAL_PACKAGE)
     target_compile_definitions(kobalt_storage PRIVATE ${kobo_eval_definitions})
     target_compile_definitions(kobalt PRIVATE ${kobo_eval_definitions})
     set(package_suffix "-eval")
+    set(kobo_eval_inputs "${KOBALT_ROOT}/tools/eval/scenarios.json"
+        "${KOBALT_ROOT}/tests/fixtures/kobalt-benchmark.kepub.epub"
+        "${KOBALT_ROOT}/tests/fixtures/validation-dictionary/kobalt-validation.dict"
+        "${KOBALT_ROOT}/tests/fixtures/validation-dictionary/kobalt-validation.ifo"
+        "${KOBALT_ROOT}/tests/fixtures/validation-dictionary/kobalt-validation.idx")
 endif()
 target_link_options(kobalt PRIVATE -Wl,--no-undefined)
 target_link_options(kobalt PRIVATE
     "LINKER:--whole-archive,${prefix}/lib/libfreetype.a,--no-whole-archive"
-    "LINKER:--exclude-libs,libharfbuzz.a:libjpeg.a:libwebpdecoder.a:libwebpdemux.a:libbrotlidec.a:libbrotlicommon.a:liblunasvg.a:libutf8proc.a:libfribidi.a:libunibreak.a:libfreetype.a")
+    "LINKER:--exclude-libs,libharfbuzz.a:libjpeg.a:libwebpdecoder.a:libwebpdemux.a:libbrotlidec.a:libbrotlicommon.a:liblunasvg.a:libutf8proc.a:libfribidi.a:libunibreak.a:libfreetype.a:libmd4c-html.a:libmd4c.a")
 
 set(qrc "<RCC><qresource prefix=\"/kobalt\">")
 foreach(path IN LISTS kobalt_notice_resources)
     file(RELATIVE_PATH alias "${kobalt_notice_base}" "${path}")
     string(APPEND qrc "<file alias=\"${alias}\">${path}</file>")
 endforeach()
-string(APPEND qrc "</qresource></RCC>")
+string(APPEND qrc "<file alias=\"validation-book\">${kobo_directory}/resources/validation-book</file></qresource></RCC>")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/notices.qrc" CONTENT "${qrc}" @ONLY)
 if(KOBALT_QT_MAJOR EQUAL 5)
     qt5_add_resources(compiled_resources "${CMAKE_CURRENT_BINARY_DIR}/notices.qrc")
@@ -201,10 +221,11 @@ add_custom_command(OUTPUT "${package_file}"
     COMMAND "${CMAKE_COMMAND}" "-DLIBRARY=$<TARGET_FILE:kobalt-bootstrap>" "-DSTRIP=${CMAKE_STRIP}" "-DPAYLOAD=$<TARGET_FILE:kobalt>"
         "-DBUILD_NUMBER=${KOBALT_BUILD_NUMBER}" "-DASSETS=${KOBALT_ASSETS}" "-DQT_MAJOR=${KOBALT_QT_MAJOR}" "-DOUTPUT=${package_file}"
         "-DEVAL=${KOBALT_EVAL_PACKAGE}" "-DROOT=${KOBALT_ROOT}"
+        "-DCOMMIT=${KOBALT_COMMIT}" "-DMODIFIED=${KOBALT_COMMIT_MODIFIED}"
         "-DOTA_REQUIRED=${kobo_ota_required}" "-DOTA_CONFIGURED=${kobo_update_configured}"
         -P "${kobo_build_dir}/package.cmake"
     DEPENDS kobalt-bootstrap ${kobo_targets} ${KOBALT_ASSET_INPUTS} "${kobo_build_dir}/package.cmake"
-        "${KOBALT_ROOT}/tools/eval/scenarios.json" VERBATIM)
+        "${KOBALT_ROOT}/cmake/check-evaluation.cmake" ${kobo_eval_inputs} VERBATIM)
 add_custom_target(package DEPENDS "${package_file}")
 
 # CMake can select the Qt 5 SDK's x86-only nm on an ARM build host.
@@ -247,7 +268,7 @@ if(KOBALT_BUILD_TESTS)
     # firmware. Nothing calls them directly; the adapter finds them with dlsym,
     # as it finds Nickel's. An object library keeps every one of them linked.
     add_library(pewter OBJECT ${kobo_pewter_sources} ${kobo_pewter_sdk_sources} ${kobo_pewter_headers})
-    set_target_properties(pewter PROPERTIES AUTOMOC OFF)
+    set_target_properties(pewter PROPERTIES AUTOMOC ON)
     target_compile_options(pewter PRIVATE ${kobo_warning_options})
     target_link_libraries(pewter PUBLIC Qt${KOBALT_QT_MAJOR}::Core Qt${KOBALT_QT_MAJOR}::Sql)
     add_executable(kobalt-pewter-tests ${kobo_progress_test_sources})
@@ -287,14 +308,16 @@ if(KOBALT_BUILD_TESTS)
     add_test(NAME pewter.radios COMMAND kobalt-radios-tests)
     set_tests_properties(pewter.radios PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
         ENVIRONMENT "${test_environment}" TIMEOUT 60)
-    add_executable(kobalt-standalone-tab-tests ${kobo_standalone_tab_test_sources})
-    set_target_properties(kobalt-standalone-tab-tests PROPERTIES ENABLE_EXPORTS ON)
-    target_include_directories(kobalt-standalone-tab-tests PRIVATE "${KOBALT_ROOT}" "${source}")
-    target_compile_options(kobalt-standalone-tab-tests PRIVATE ${kobo_warning_options})
-    target_link_libraries(kobalt-standalone-tab-tests PRIVATE kobalt-test-code ${kobalt_libraries})
-    add_test(NAME pewter.standalone-tab COMMAND kobalt-standalone-tab-tests)
-    set_tests_properties(pewter.standalone-tab PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
-        ENVIRONMENT "${test_environment}" TIMEOUT 60)
+    add_executable(kobalt-library-tab-tests ${kobo_library_tab_test_sources})
+    target_compile_definitions(kobalt-library-tab-tests PRIVATE ${kobo_library_tab_test_definitions})
+    set_target_properties(kobalt-library-tab-tests PROPERTIES ENABLE_EXPORTS ON)
+    target_include_directories(kobalt-library-tab-tests PRIVATE "${KOBALT_ROOT}" "${source}")
+    target_compile_options(kobalt-library-tab-tests PRIVATE ${kobo_warning_options})
+    target_link_libraries(kobalt-library-tab-tests PRIVATE kobalt-test-code ${kobalt_libraries})
+    add_test(NAME pewter.library-tab COMMAND kobalt-library-tab-tests
+        "${KOBALT_ROOT}/tests/fixtures")
+    set_tests_properties(pewter.library-tab PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
+        ENVIRONMENT "${test_environment};QT_QPA_FONTDIR=${KOBALT_ASSETS}/fonts" TIMEOUT 180)
     add_executable(kobalt-nickel-page-tests ${kobo_nickel_page_test_sources})
     set_target_properties(kobalt-nickel-page-tests PROPERTIES AUTOMOC OFF ENABLE_EXPORTS ON)
     target_include_directories(kobalt-nickel-page-tests PRIVATE "${KOBALT_ROOT}" "${source}")
@@ -304,11 +327,7 @@ if(KOBALT_BUILD_TESTS)
     set_tests_properties(pewter.nickel-page PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
         ENVIRONMENT "${test_environment}" TIMEOUT 60)
     add_executable(kobalt-settings-screen-tests ${kobo_settings_screen_test_sources})
-    if(KOBALT_QT_MAJOR EQUAL 6)
-        set_target_properties(kobalt-settings-screen-tests PROPERTIES AUTOMOC ON ENABLE_EXPORTS ON)
-    else()
-        set_target_properties(kobalt-settings-screen-tests PROPERTIES AUTOMOC OFF ENABLE_EXPORTS ON)
-    endif()
+    set_target_properties(kobalt-settings-screen-tests PROPERTIES AUTOMOC ON ENABLE_EXPORTS ON)
     target_include_directories(kobalt-settings-screen-tests PRIVATE "${KOBALT_ROOT}" "${source}"
         "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_options(kobalt-settings-screen-tests PRIVATE ${kobo_warning_options})
@@ -317,9 +336,9 @@ if(KOBALT_BUILD_TESTS)
     set_tests_properties(pewter.settings-screen PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
         ENVIRONMENT "${test_environment}" TIMEOUT 60)
     set(tests kobalt-pewter-tests kobalt-tile-cover-tests kobalt-event-history-tests
-        kobalt-radios-tests kobalt-standalone-tab-tests kobalt-nickel-page-tests kobalt-settings-screen-tests)
+        kobalt-radios-tests kobalt-library-tab-tests kobalt-nickel-page-tests kobalt-settings-screen-tests)
     if(KOBALT_QT_MAJOR EQUAL 6)
-        add_executable(kobalt-display-format-tests "${KOBALT_ROOT}/tests/pewter/display_format.cpp")
+        add_executable(kobalt-display-format-tests ${kobo_display_format_test_sources})
         set_target_properties(kobalt-display-format-tests PROPERTIES AUTOMOC OFF)
         target_include_directories(kobalt-display-format-tests PRIVATE "${source}")
         target_compile_options(kobalt-display-format-tests PRIVATE ${kobo_warning_options})
@@ -329,6 +348,27 @@ if(KOBALT_BUILD_TESTS)
             ENVIRONMENT "${test_environment}" TIMEOUT 30)
         list(APPEND tests kobalt-display-format-tests)
     endif()
+    add_executable(kobalt-grayscale-tests ${kobo_grayscale_test_sources})
+    set_target_properties(kobalt-grayscale-tests PROPERTIES AUTOMOC OFF)
+    target_include_directories(kobalt-grayscale-tests PRIVATE "${KOBALT_ROOT}" "${source}")
+    target_compile_options(kobalt-grayscale-tests PRIVATE ${kobo_warning_options})
+    target_link_libraries(kobalt-grayscale-tests PRIVATE kobalt-test-code kobalt-hooks ${kobalt_libraries})
+    add_test(NAME pewter.system-grayscale COMMAND kobalt-grayscale-tests)
+    set_tests_properties(pewter.system-grayscale PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
+        ENVIRONMENT "${test_environment}" TIMEOUT 30)
+    list(APPEND tests kobalt-grayscale-tests)
+    add_executable(kobalt-validation-tests ${kobo_validation_test_sources})
+    set_target_properties(kobalt-validation-tests PROPERTIES AUTOMOC OFF ENABLE_EXPORTS ON)
+    target_compile_definitions(kobalt-validation-tests PRIVATE ${kobo_definitions}
+        ${kobo_package_definitions} KOBALT_VERSION="${KOBALT_VERSION}")
+    target_include_directories(kobalt-validation-tests PRIVATE "${KOBALT_ROOT}" "${source}"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_options(kobalt-validation-tests PRIVATE ${kobo_warning_options})
+    target_link_libraries(kobalt-validation-tests PRIVATE kobalt-test-code ${kobalt_libraries})
+    add_test(NAME pewter.installation-validation COMMAND kobalt-validation-tests "${KOBALT_ASSETS}")
+    set_tests_properties(pewter.installation-validation PROPERTIES LABELS "pewter;kobo;qt${KOBALT_QT_MAJOR}"
+        ENVIRONMENT "${test_environment}" TIMEOUT 120)
+    list(APPEND tests kobalt-validation-tests)
     add_executable(kobalt-custom-pins-tests ${kobo_custom_pins_test_sources})
     set_target_properties(kobalt-custom-pins-tests PROPERTIES AUTOMOC OFF)
     target_compile_definitions(kobalt-custom-pins-tests PRIVATE ${kobo_custom_pins_test_definitions})
@@ -348,28 +388,35 @@ if(KOBALT_BUILD_TESTS)
     set_tests_properties(model.save-wait PROPERTIES LABELS "storage;kobo;qt${KOBALT_QT_MAJOR}"
         ENVIRONMENT "${test_environment}" TIMEOUT 60)
     list(APPEND tests kobalt-save-wait-tests)
+    add_executable(kobalt-saved-words-tests ${kobo_saved_words_test_sources})
+    set_target_properties(kobalt-saved-words-tests PROPERTIES AUTOMOC OFF)
+    target_include_directories(kobalt-saved-words-tests PRIVATE "${source}")
+    target_compile_options(kobalt-saved-words-tests PRIVATE ${kobo_warning_options})
+    target_link_libraries(kobalt-saved-words-tests PRIVATE kobalt-test-code ${kobalt_libraries})
+    add_test(NAME model.saved-words COMMAND kobalt-saved-words-tests)
+    set_tests_properties(model.saved-words PROPERTIES LABELS "dictionary;kobo;qt${KOBALT_QT_MAJOR}"
+        ENVIRONMENT "${test_environment}" TIMEOUT 60)
+    list(APPEND tests kobalt-saved-words-tests)
     set_tests_properties(pewter.progress PROPERTIES LABELS "pewter;qt${KOBALT_QT_MAJOR}"
         ENVIRONMENT "${test_environment}" TIMEOUT 120)
 
     if(KOBALT_QT_MAJOR EQUAL 5)
-        add_executable(kobalt-wifi-idle-tests "${KOBALT_ROOT}/tests/pewter/wifi_idle.cpp"
-            ${kobo_wifi_idle_sources})
-        set_target_properties(kobalt-wifi-idle-tests PROPERTIES ENABLE_EXPORTS ON)
+        add_executable(kobalt-wifi-idle-tests "${KOBALT_ROOT}/tests/pewter/wifi_idle.cpp")
+        set_target_properties(kobalt-wifi-idle-tests PROPERTIES AUTOMOC OFF ENABLE_EXPORTS ON)
         target_include_directories(kobalt-wifi-idle-tests PRIVATE "${KOBALT_ROOT}" "${source}")
         target_compile_options(kobalt-wifi-idle-tests PRIVATE ${kobo_warning_options})
-        target_link_libraries(kobalt-wifi-idle-tests PRIVATE Qt5::Network ${CMAKE_DL_LIBS} pthread)
+        target_link_libraries(kobalt-wifi-idle-tests PRIVATE kobalt-test-code ${kobalt_libraries})
         add_test(NAME pewter.wifi-idle COMMAND kobalt-wifi-idle-tests)
         set_tests_properties(pewter.wifi-idle PROPERTIES LABELS "pewter;kobo;qt5"
             ENVIRONMENT "${test_environment}" TIMEOUT 120)
         list(APPEND tests kobalt-wifi-idle-tests)
         add_executable(kobalt-wifi-idle-log-tests
-            "${KOBALT_ROOT}/tests/pewter/wifi_idle_log.cpp"
+            ${kobo_wifi_log_test_sources}
             "${kobo_directory}/nickel-fixes/wifi-idle/wifi_idle_log.cpp")
         set_target_properties(kobalt-wifi-idle-log-tests PROPERTIES AUTOMOC OFF)
         target_include_directories(kobalt-wifi-idle-log-tests PRIVATE
             "${KOBALT_ROOT}" "${source}" "${CMAKE_CURRENT_BINARY_DIR}")
-        target_compile_definitions(kobalt-wifi-idle-log-tests PRIVATE
-            KOBALT_WIFI_IDLE_DIAGNOSTICS KOBALT_CONFIG_DIR="/unused-wifi-log-test")
+        target_compile_definitions(kobalt-wifi-idle-log-tests PRIVATE ${kobo_wifi_log_test_definitions})
         target_compile_options(kobalt-wifi-idle-log-tests PRIVATE ${kobo_warning_options})
         target_link_libraries(kobalt-wifi-idle-log-tests PRIVATE Qt5::Core ${CMAKE_DL_LIBS})
         add_test(NAME pewter.wifi-idle-log COMMAND kobalt-wifi-idle-log-tests)
@@ -413,11 +460,11 @@ if(KOBALT_BUILD_TESTS)
     list(APPEND tests kobalt-native-ui-tests)
     # The bootstrap's core loading must not change which `NickelHook` a later mod reads.
     foreach(module core mod)
-        add_library(kobalt-core-loading-${module} MODULE "${KOBALT_ROOT}/tests/integration/kobo/kobo_core_loading_module.c")
+        add_library(kobalt-core-loading-${module} MODULE ${kobo_core_loading_module})
         target_compile_definitions(kobalt-core-loading-${module} PRIVATE
             MODULE_DESCRIPTOR=$<IF:$<STREQUAL:${module},core>,1,2>)
     endforeach()
-    add_executable(kobalt-core-loading-tests "${KOBALT_ROOT}/tests/integration/kobo/kobo_core_loading.cpp")
+    add_executable(kobalt-core-loading-tests ${kobo_core_loading_test_sources})
     set_target_properties(kobalt-core-loading-tests PROPERTIES AUTOMOC OFF)
     target_include_directories(kobalt-core-loading-tests PRIVATE "${source}")
     target_compile_options(kobalt-core-loading-tests PRIVATE ${kobo_warning_options})

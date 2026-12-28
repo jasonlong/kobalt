@@ -48,9 +48,8 @@ qint64 letters(ldomNode *text)
     }
     return count;
 }
-} // namespace
 
-int bodyFontSize(ldomDocument *document)
+int bodyFontSize(ldomDocument *document, bool skipMajority)
 {
     if (!document || !document->getRootNode())
         return 0;
@@ -58,18 +57,21 @@ int bodyFontSize(ldomDocument *document)
     // div elements as paragraphs.
     const auto paragraph = document->getAttrNameIndex("data-kobalt-paragraph");
     const auto prose = document->getAttrNameIndex("data-kobalt-prose");
+    const auto pageNote = document->getAttrNameIndex("data-kobalt-page-note");
     const int rootPixels =
             document->getDefaultFont().isNull() ? 0 : document->getDefaultFont()->getSize();
     QHash<int, qint64> sizes;
     qint64 total = 0;
+    int skippedSize = 0;
 
     struct Frame
     {
         ldomNode *node;
         bool inBody;
+        int size;
     };
 
-    std::vector<Frame> stack{ { document->getRootNode(), false } };
+    std::vector<Frame> stack{ { document->getRootNode(), false, 0 } };
     while (!stack.empty()) {
         stopPoint();
         const auto frame = stack.back();
@@ -78,15 +80,19 @@ int bodyFontSize(ldomDocument *document)
         if (node->isText()) {
             if (!frame.inBody)
                 continue;
-            auto *parent = node->getParentNode();
-            const auto style = parent ? parent->getStyle() : css_style_ref_t();
-            if (style.isNull() || style->display == css_d_none)
+            const auto size = frame.size;
+            if (size <= 0)
                 continue;
-            const auto size = rootUnits(style->font_size, rootPixels);
+            auto &atSize = sizes[size];
+            // Keep a lower bound for just one size. Resume counting when
+            // the others get close, so a short heading rarely forces a recount.
+            if (skipMajority && (!skippedSize || skippedSize == size)
+                && atSize * 2 > total + minimumCharacters) {
+                skippedSize = size;
+                continue;
+            }
             const auto count = letters(node);
-            if (size <= 0 || !count)
-                continue;
-            sizes[size] += count;
+            atSize += count;
             total += count;
             continue;
         }
@@ -94,13 +100,20 @@ int bodyFontSize(ldomDocument *document)
         // Notes are not body text. With page notes, Kobalt also gives them
         // a size of their own, which would make the result depend on that
         // setting.
-        if ((!style.isNull() && style->display == css_d_none) || noteContent(node))
+        if (!style.isNull() && style->display == css_d_none)
+            continue;
+        if (noteContent(node, pageNote))
             continue;
         const bool inBody = frame.inBody || node->getAttributeValue(paragraph) == U"1"
                 || node->getAttributeValue(prose) == U"1";
+        const int size = inBody && !style.isNull() ? rootUnits(style->font_size, rootPixels) : 0;
         for (int i = node->getChildCount() - 1; i >= 0; --i)
-            stack.push_back({ node->getChildNode(i), inBody });
+            stack.push_back({ node->getChildNode(i), inBody, size });
     }
+    // A strict majority cannot lose when we add the skipped characters.
+    // Otherwise count everything, including for the smaller-size tie break.
+    if (skippedSize && sizes.value(skippedSize) * 2 <= total)
+        return bodyFontSize(document, false);
     if (total < minimumCharacters)
         return 0;
     int body = 0;
@@ -114,6 +127,13 @@ int bodyFontSize(ldomDocument *document)
     if (bodyCount < total * minimumShare || body < minimumSize || body > maximumSize)
         return 0;
     return body;
+}
+
+} // namespace
+
+int bodyFontSize(ldomDocument *document)
+{
+    return bodyFontSize(document, true);
 }
 
 int rootFontPixels(int pixels, int bodyFontSize)

@@ -31,8 +31,15 @@
 #include "../../extensions/vertical/lvrend_vert_diag.h"
 #include "../../extensions/vertical/vertical_boxes.h"
 #include "../../extensions/vertical/lvlogical.h"
+#include "../../extensions/vertical/orthogonal_box.h"
 #include "../include/renderutil.h"
 #include "../include/drawutil.h"
+
+// Blaze: table cells with a crossing writing mode, in orthogonal_box.inc.
+static bool isOrthogonalBox( ldomNode * node );
+static bool crossesTableWritingMode( ldomNode * cell );
+static void layoutOrthogonalCell( ldomNode * cell, int column_width, int direction, lUInt32 flags, LVRendPageContext & context );
+static bool layoutOrthogonalCaption( ldomNode * caption, int table_width, int direction, lUInt32 flags, LVRendPageContext & context );
 
 // Note about box model/sizing in crengine:
 // https://quirksmode.org/css/user-interface/boxsizing.html says:
@@ -1600,21 +1607,38 @@ public:
     // Blaze: a page break must clear the text in every cell of an oversized row.
     // Read the positioned line boxes only for rows too tall to stay together.
     struct LineBand {
-        int start, end;
+        int start, end, box_end, baseline;
         bool operator<(const LineBand & other) const {
             return start < other.start || (start == other.start && end < other.end);
         }
     };
     using LineBands = std::vector<LineBand>;
-    static void collectCellBands(ldomNode * node, int y, LineBands & bands) {
+    static void collectCellBands(ldomNode * node, int y, int baseline, LineBands & bands, bool & can_align) {
         RenderRectAccessor fmt(node);
-        if ( node->getRendMethod() == erm_final ) {
+        if ( isOrthogonalBox(node) ) {
+            // Its lines run along the row, and its width is its height in the cell.
+            bands.push_back({y, y + fmt.getWidth(), y + fmt.getWidth(), baseline});
+            can_align = false;
+        }
+        else if ( node->getRendMethod() == erm_final ) {
             LFormattedTextRef text;
             node->renderFinalBlock(text, &fmt, fmt.getInnerWidth());
+            if ( text->GetFloatCount() )
+                can_align = false;
             for ( int i=0; i<text->GetLineCount(); ++i ) {
                 const auto line = text->GetLineInfo(i);
                 int start = y + fmt.getInnerY() + line->y;
-                bands.push_back({start, start + line->height});
+                int end = start + line->height;
+                int font_top, font_bottom;
+                // Blaze: allow a break in the leading below the text. Keep
+                // the line top with the text because it locates bookmarks.
+                if ( !css_wm_is_vertical(text->GetWritingMode())
+                        && lvtextLineFontBounds(text->GetBuffer(), line, font_top, font_bottom) )
+                    bands.push_back({start, std::min(end, start + font_bottom), end, baseline});
+                else {
+                    can_align = false;
+                    bands.push_back({start, end, end, baseline});
+                }
             }
         }
         else if ( node->getRendMethod() == erm_block ) {
@@ -1622,12 +1646,13 @@ public:
                 auto child = node->getChildElementNode(i);
                 if ( child ) {
                     RenderRectAccessor rect(child);
-                    collectCellBands(child, y + rect.getY(), bands);
+                    collectCellBands(child, y + rect.getY(), baseline, bands, can_align);
                 }
             }
         }
         else if ( node->getRendMethod() != erm_invisible ) {
-            bands.push_back({y, y + fmt.getHeight()});
+            bands.push_back({y, y + fmt.getHeight(), y + fmt.getHeight(), baseline});
+            can_align = false;
         }
     }
 
@@ -1641,24 +1666,175 @@ public:
         }
     }
 
-    static void addTallRowBreaks(LVRendPageContext & context, CCRTableRow * row,
-                                 int top, int & start, int & flags) {
-        LineBands bands;
-        for ( int i=0; i<row->cells.length(); ++i ) {
-            auto cell = row->cells[i];
-            if ( cell->rowspan != 1 ) return;
-            if ( cell->elem )
-                collectCellBands(cell->elem, cellContentShift(cell, cell->height, row->height), bands);
-        }
+    static bool collectRowBreaks(LineBands & bands, int height, int page_height, std::vector<int> & cuts) {
         std::sort(bands.begin(), bands.end());
-        int end = 0;
+        int end = 0, box_end = 0, last = 0;
+        bool fits = true;
         for ( const auto & band : bands ) {
-            if ( end > 0 && band.start >= end && top + end > start && end < row->height ) {
-                context.AddLine(start, top + end, (flags & ~(7 << RN_SPLIT_AFTER)) | RN_LINE_FIXED_SPACING);
-                start = top + end;
-                flags &= ~(7 << RN_SPLIT_BEFORE);
+            // Keep the original line boundary whenever it clears the next line.
+            int cut = std::min(box_end, band.start);
+            if ( end > 0 && cut >= end && cut > last && cut < height ) {
+                if ( cut - last > page_height )
+                    fits = false;
+                cuts.push_back(cut);
+                last = cut;
             }
             end = std::max(end, band.end);
+            box_end = std::max(box_end, band.box_end);
+        }
+        return fits && height - last <= page_height;
+    }
+
+    // Blaze: a half-line offset can leave no gap down the entire row. The
+    // tallest cell cannot move. Try aligning each shorter cell with its
+    // first line, or one line later if the shorter cell starts lower.
+    static void tryAlignTextCells(CCRTableRow * row, LineBands & bands, const LineBand & first,
+                                  int page_height, std::vector<int> & cuts) {
+        int next = first.baseline + first.box_end - first.start;
+        auto target = [&](int baseline) { return baseline <= first.baseline ? first.baseline : next; };
+        bool moved = false;
+        for ( int i=0; i<row->cells.length(); ++i ) {
+            auto cell = row->cells[i];
+            int shift = target(cell->baseline) - cell->baseline;
+            if ( !shift ) continue;
+            auto font = cell->elem->getFont();
+            if ( shift < 0 || shift > row->height - cell->height || font.isNull() || shift > font->getSize() )
+                return;
+            moved = true;
+        }
+        if ( !moved ) return;
+        for ( auto & band : bands ) {
+            int shift = target(band.baseline) - band.baseline;
+            band.start += shift;
+            band.end += shift;
+            band.box_end += shift;
+        }
+        std::vector<int> aligned;
+        if ( !collectRowBreaks(bands, row->height, page_height, aligned) )
+            return;
+        for ( int i=0; i<row->cells.length(); ++i ) {
+            row->cells[i]->valign = 0; // baseline, applied by cellContentShift()
+            row->cells[i]->adjusted_baseline = target(row->cells[i]->baseline);
+        }
+        cuts.swap(aligned);
+    }
+
+    // Blaze: a box with another writing mode cannot be divided. Move the ones inside
+    // the cell down to the next spot between the lines of the other cells.
+    static void alignOrthogonalBoxes(ldomNode * cell, ldomNode * node, int y, const LineBands & others, int & spare) {
+        if ( node->getRendMethod() != erm_block || isOrthogonalBox(node) )
+            return;
+        const int room = spare;
+        for ( int i=0; i<node->getChildCount(); ++i ) {
+            auto child = node->getChildElementNode(i);
+            if ( !child || child->getRendMethod() == erm_invisible )
+                continue;
+            RenderRectAccessor rect(child);
+            rect.setY(rect.getY() + room - spare); // follow the boxes before it
+            const int top = y + rect.getY();
+            if ( isOrthogonalBox(child) ) {
+                int gap = top;
+                for ( const auto & band : others )
+                    if ( band.start < gap && band.box_end > gap )
+                        gap = band.box_end;
+                if ( gap - top <= spare ) {
+                    rect.setY(rect.getY() + gap - top);
+                    spare -= gap - top;
+                }
+            }
+            rect.push();
+            alignOrthogonalBoxes(cell, child, y + rect.getY(), others, spare);
+        }
+        if ( node != cell ) {
+            RenderRectAccessor rect(node);
+            rect.setHeight(rect.getHeight() + room - spare);
+        }
+    }
+
+    static bool holdsOrthogonalBox(ldomNode * node) {
+        if ( node->getRendMethod() != erm_block || isOrthogonalBox(node) )
+            return false;
+        for ( int i=0; i<node->getChildCount(); ++i ) {
+            auto child = node->getChildElementNode(i);
+            if ( child && (isOrthogonalBox(child) || holdsOrthogonalBox(child)) )
+                return true;
+        }
+        return false;
+    }
+
+    static bool alignOrthogonalBoxes(CCRTableRow * row) {
+        bool moved = false;
+        for ( int i=0; i<row->cells.length(); ++i ) {
+            auto cell = row->cells[i];
+            if ( !cell->elem || !holdsOrthogonalBox(cell->elem) ) continue;
+            LineBands others;
+            bool unused = true;
+            for ( int j=0; j<row->cells.length(); ++j )
+                if ( j != i && row->cells[j]->elem )
+                    collectCellBands(row->cells[j]->elem, 0, 0, others, unused);
+            std::sort(others.begin(), others.end());
+            int spare = row->height - cell->height;
+            const int before = spare;
+            alignOrthogonalBoxes(cell->elem, cell->elem, 0, others, spare);
+            moved = moved || spare != before;
+        }
+        return moved;
+    }
+
+    static void addTallRowBreaks(LVRendPageContext & context, CCRTableRow * row,
+                                 int page_height, int top, int & start, int & flags) {
+        for ( int i=0; i<row->cells.length(); ++i )
+            if ( row->cells[i]->rowspan != 1 ) return;
+        LineBand first = {};
+        bool can_align = true;
+        auto collect = [&](LineBands & bands) {
+            for ( int i=0; i<row->cells.length(); ++i ) {
+                auto cell = row->cells[i];
+                if ( !cell->elem ) {
+                    can_align = false;
+                    continue;
+                }
+                if ( isOrthogonalBox(cell->elem) ) {
+                    // Its lines run along the row. At the top of the row they stay on one page.
+                    cell->valign = 1;
+                    bands.push_back({0, cell->height, cell->height, cell->baseline});
+                    can_align = false;
+                    continue;
+                }
+                int shift = cellContentShift(cell, cell->height, row->height);
+                size_t begin = bands.size();
+                collectCellBands(cell->elem, shift, cell->baseline, bands, can_align);
+                if ( cell->height == row->height && bands.size() > begin )
+                    first = bands[begin];
+            }
+        };
+        LineBands bands;
+        std::vector<int> cuts;
+        collect(bands);
+        if ( !collectRowBreaks(bands, row->height, page_height, cuts) ) {
+            // Lines of centered cells seldom line up. Start all cells at the top of the row.
+            for ( int i=0; i<row->cells.length(); ++i )
+                row->cells[i]->valign = 1;
+            bands.clear();
+            cuts.clear();
+            can_align = true;
+            collect(bands);
+            if ( !collectRowBreaks(bands, row->height, page_height, cuts) ) {
+                if ( can_align && first.box_end > first.start )
+                    tryAlignTextCells(row, bands, first, page_height, cuts);
+                else if ( alignOrthogonalBoxes(row) ) {
+                    bands.clear();
+                    cuts.clear();
+                    collect(bands);
+                    collectRowBreaks(bands, row->height, page_height, cuts);
+                }
+            }
+        }
+        for ( int cut : cuts ) {
+            if ( top + cut <= start ) continue;
+            context.AddLine(start, top + cut, (flags & ~(7 << RN_SPLIT_AFTER)) | RN_LINE_FIXED_SPACING);
+            start = top + cut;
+            flags &= ~(7 << RN_SPLIT_BEFORE);
         }
     }
 
@@ -1751,13 +1927,25 @@ public:
                 fmt.setLangNodeIndex( TextLangMan::getLangNodeIndex(caption) );
             }
             fmt.push();
-            caption_h = caption->renderFinalBlock( txform, &fmt, w - padding_left - padding_right );
-            context.updateRenderProgress(1);
-            caption_h += padding_top + padding_bottom;
-            // Reload fmt, as enode->renderFinalBlock() may have updated it.
-            fmt = RenderRectAccessor( caption );
-            fmt.setHeight( caption_h );
-            fmt.push();
+            const int caption_y = table_h;
+            if ( enhanced_rendering && layoutOrthogonalCaption(caption, w, caption_direction, rend_flags, context) ) {
+                // Blaze: the lines of this caption cross the table. Center it.
+                fmt = RenderRectAccessor( caption );
+                caption_h = fmt.getWidth();
+                fmt.setX( table_border_left + std::max(0, (w - fmt.getHeight()) / 2) );
+                fmt.setY( caption_y );
+                fmt.push();
+                caption->renderFinalBlock( txform, &fmt, fmt.getInnerWidth() );
+            }
+            else {
+                caption_h = caption->renderFinalBlock( txform, &fmt, w - padding_left - padding_right );
+                context.updateRenderProgress(1);
+                caption_h += padding_top + padding_bottom;
+                // Reload fmt, as enode->renderFinalBlock() may have updated it.
+                fmt = RenderRectAccessor( caption );
+                fmt.setHeight( caption_h );
+                fmt.push();
+            }
             // Note: we do not care about splitting a caption by line, as it's usually small
             // and should better not be splitted as it is at the top or bottom of a table.
             // (If needed, it can be handled as we do with is_single_column).
@@ -1879,7 +2067,24 @@ public:
                 // int n = rows[i]->cells.length();
                 if ( i==y ) { // upper left corner of cell
                     // We need to render the cell to get its height
-                    if ( cell->elem->getRendMethod() == erm_final ) {
+                    const bool crossing = enhanced_rendering && !is_ruby_table && crossesTableWritingMode(cell->elem);
+                    if ( crossing ) {
+                        // Blaze: the lines of this cell run along the height of the row.
+                        LVRendPageContext cell_context( NULL, context.getPageHeight(), 0, false );
+                        layoutOrthogonalCell( cell->elem, cell->width, cell->direction, rend_flags, cell_context );
+                        cell->height = RenderRectAccessor( cell->elem ).getWidth();
+                        cell->adjusted_baseline = cell->height;
+                        if ( cell->valign == 0 )
+                            cell->valign = 1; // it has no baseline along the row
+                        lString32Collection * links = cell_context.getLinkIds();
+                        for ( int n=0; n<links->length(); n++ )
+                            row->links.add( links->at(n) );
+                        if ( is_single_column ) {
+                            row->single_col_context = std::make_unique<LVRendPageContext>(nullptr, context.getPageHeight());
+                            row->single_col_context->AddLine(0, cell->height, RN_SPLIT_BOTH_AUTO);
+                        }
+                    }
+                    else if ( cell->elem->getRendMethod() == erm_final ) {
                         LFormattedTextRef txform;
                         css_style_ref_t elem_style = cell->elem->getStyle();
                         CSSLogical cell_axes((css_writing_mode_t)blaze::resolveEffectiveWritingMode(cell->elem));
@@ -2124,8 +2329,8 @@ public:
                             fmt.setY(0);
                         }
                     }
-                    fmt.setWidth( cell->width );
-                    fmt.setHeight( cell->height );
+                    fmt.setWidth( crossing ? cell->height : cell->width );
+                    fmt.setHeight( crossing ? cell->width : cell->height );
                     fmt.push();
                     // Some fmt.set* may be updated below
                     #ifdef DEBUG_TABLE_RENDERING
@@ -2291,6 +2496,8 @@ public:
         // but it drew it OVER the cell content, for lack of accounting
         // it in cells placement and content width.)
         int spanning_cell_end = 0;
+        // Blaze: the lines of cells that cross the table and span several rows.
+        std::vector<std::pair<int, int>> crossing_lines;
         for (i=0; i<nb_rows; i++) {
             table_h += borderspacing_v_top;
             CCRTableRow * row = rows[i];
@@ -2397,15 +2604,29 @@ public:
                     else
                         line_flags = RN_SPLIT_BEFORE_AUTO | RN_SPLIT_AFTER_AUTO;
                 }
+                // Blaze: the rows of a vertical table progress along the width of the page.
+                const int page_extent = table_axes.isVertical() ? elem->getDocument()->getPageWidth() : context.getPageHeight();
+                // Blaze: do not break between two rows through the text of such a cell.
+                for ( j=0; j<row->cells.length(); j++ ) {
+                    CCRTableCell * cell = row->cells[j];
+                    if ( cell->rowspan < 2 || cell->row->index != i || !cell->elem || !isOrthogonalBox(cell->elem)
+                            || cell->height > page_extent / 2 )
+                        continue;
+                    const int start = row->y + cellContentShift(cell, cell->height, row->height + row->bottom_overflow);
+                    crossing_lines.emplace_back( start, start + cell->height );
+                }
+                for ( const auto & lines : crossing_lines )
+                    if ( lines.first < table_h && table_h < lines.second )
+                        line_flags = (line_flags & ~(7 << RN_SPLIT_AFTER)) | RN_SPLIT_AFTER_AVOID;
                 if (is_rtl)
                     line_flags |= RN_LINE_IS_RTL;
                 const int row_end = table_y0 + table_h;
                 if ( row->bottom_overflow )
                     spanning_cell_end = std::max(spanning_cell_end, row_end + row->bottom_overflow);
-                if ( enhanced_rendering && !table_axes.isVertical() && !is_ruby_table
-                        && row->height > context.getPageHeight() && last_y >= spanning_cell_end
+                if ( enhanced_rendering && !is_ruby_table
+                        && row->height > page_extent && last_y >= spanning_cell_end
                         && row->links.length() == 0 ) {
-                    addTallRowBreaks(context, row, table_y0 + row->y, last_y, line_flags);
+                    addTallRowBreaks(context, row, page_extent, table_y0 + row->y, last_y, line_flags);
                 }
                 context.AddLine(last_y, row_end, line_flags);
                 last_y = row_end;
@@ -2429,7 +2650,7 @@ public:
             // Update y of the already rendered caption
             RenderRectAccessor fmt( caption );
             fmt.setY( table_h );
-            table_h += fmt.getHeight();
+            table_h += caption_h;
             fmt.push();
         }
         table_h += table_border_bottom;
@@ -2474,8 +2695,15 @@ public:
                     // to be drawn at the correct positions: we can't just use
                     // fmt.setY(fmt.getY() + pad) below to implement vertical-align.
                     // We have to shift down the cell content itself
-                    int cell_h = fmt.getHeight(); // original height that fit cell content
-                    fmt.setHeight( row_h );
+                    const bool crossing = blaze::OrthogonalBox::is(fmt);
+                    int cell_h = crossing ? fmt.getWidth() : fmt.getHeight(); // original height that fit cell content
+                    if ( crossing ) {
+                        fmt.setWidth( row_h );
+                        if ( RENDER_RECT_HAS_FLAG(fmt, VERTICAL_USED_INLINE_SIZE_SET) )
+                            fmt.setVerticalUsedInlineSize( row_h );
+                    }
+                    else
+                        fmt.setHeight( row_h );
                     if ( cell_h < row_h ) {
                         int pad = cellContentShift(cell, cell_h, row_h);
                         if ( pad == 0 ) // No need to update this cell
@@ -2483,7 +2711,10 @@ public:
                         if ( cell->elem->getRendMethod() == erm_final ) {
                             if ( enhanced_rendering ) {
                                 // Just shift down the content box
-                                fmt.setInnerY( fmt.getInnerY() + pad );
+                                if ( crossing )
+                                    fmt.setInnerX( fmt.getInnerX() + pad );
+                                else
+                                    fmt.setInnerY( fmt.getInnerY() + pad );
                             }
                             else {
                                 // We need to update the cell's block-start padding to include this pad.
@@ -2504,7 +2735,10 @@ public:
                                 ldomNode * item = cell->elem->getChildElementNode(i);
                                 if ( item ) {
                                     RenderRectAccessor f( item );
-                                    f.setY( f.getY() + pad );
+                                    if ( crossing )
+                                        f.setX( f.getX() + pad );
+                                    else
+                                        f.setY( f.getY() + pad );
                                 }
                             }
                         }
@@ -4169,9 +4403,12 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
         if ( style->word_break > css_wb_break_word ) { // break-all or keep-all (break-word is handled as normal)
             flags |= LTEXT_HAS_EXTRA;
         }
-        // Blaze: text-combine-upright and text-emphasis ask the formatter for its extra per-text data (LTEXT_HAS_EXTRA).
+        // Blaze: text-combine-upright, text-orientation and text-emphasis ask the formatter for its extra per-text data (LTEXT_HAS_EXTRA).
         if ( style->text_combine_upright != css_tcu_none ) { // tate-chu-yoko
             flags |= LTEXT_IS_TCY | LTEXT_HAS_EXTRA;
+        }
+        if ( style->text_orientation >= css_to_upright ) { // upright or sideways
+            flags |= LTEXT_HAS_EXTRA;
         }
         if ( style->text_emphasis_style != css_tes_none
                 && style->text_emphasis_style != css_tes_inherit ) { // kenten/bouten
@@ -5334,6 +5571,12 @@ void copystyle( css_style_ref_t source, css_style_ref_t dest )
     dest->float_ = source->float_;
     dest->clear = source->clear;
     dest->direction = source->direction;
+    // Blaze: copy the vertical writing fields too, or a copied style loses them.
+    dest->writing_mode = source->writing_mode;
+    dest->writing_mode_warning = source->writing_mode_warning;
+    dest->text_orientation = source->text_orientation;
+    dest->text_combine_upright = source->text_combine_upright;
+    dest->text_emphasis_style = source->text_emphasis_style;
     dest->visibility = source->visibility;
     dest->line_break = source->line_break;
     dest->word_break = source->word_break;
@@ -6757,7 +7000,7 @@ public:
 
     void addSpaceToContext( int starty, int endy, int line_h,
             bool split_avoid_before, bool split_avoid_inside, bool split_avoid_after,
-            bool skip_float_checks=false, bool float_clearance=false ) {
+            bool skip_float_checks=false, bool take_page_break=false ) {
         // Add vertical space by adding multiple lines of height line_h
         // (as an alternative to adding a single huge line), ensuring
         // given split_avoid flags, and avoiding split on the floats met
@@ -6811,7 +7054,7 @@ public:
                 flags |= RN_SPLIT_BEFORE_AVOID | RN_SPLIT_AFTER_AVOID;
             if ( !skip_float_checks && (hasFloatRunningAtY(y0) || hasCarriedInitialLetterAtY(y0)) )
                 flags |= RN_SPLIT_BEFORE_AVOID;
-            if ( is_first && float_clearance )
+            if ( is_first && take_page_break )
                 flags = takePendingPageBreak(flags, y0, line_dir_flag);
             flags |= line_dir_flag;
             context.AddLine(y0, y1, flags);
@@ -6924,8 +7167,10 @@ public:
             // but this has to be done if not done by pushVerticalMargin()
             resetFloatsLevelToTopLevel();
         }
+        // Blaze: this space can be all that a box shows, such as an empty box with
+        // a height. A forced page break above the box comes before the space.
         addSpaceToContext( flowPos(), flowPos() + height, line_h,
-                           split_avoid_before, split_avoid_inside, split_avoid_after );
+                           split_avoid_before, split_avoid_inside, split_avoid_after, false, true );
         advanceFlowPos( height );
         last_split_after_flag = split_avoid_after ? RN_SPLIT_AVOID : RN_SPLIT_AUTO;
         if ( !seen_content_since_page_split ) {
@@ -7144,6 +7389,11 @@ public:
         // Compute the single margin to add along our flow y and to pages context.
         int margin = getCurrentVerticalMargin();
         vm_back_usable_as_margin = 0;
+        // Blaze: A forced page break separates the boxes on both sides, so a
+        // negative margin has nothing to pull closer. The branch for negative
+        // margins below would drop the break.
+        if ( is_main_flow && margin < 0 && vm_active_pb_flag == RN_SPLIT_ALWAYS )
+            margin = 0;
         // printf("pushing vertical margin %d (%x %d)\n", margin, vm_target_node, vm_target_level);
 
         // A nested child may have produced a carried initial after an outer
@@ -7812,6 +8062,9 @@ public:
             int inline_extent = getVerticalImageInlineExtent(node, width);
             if ( inline_extent > width )
                 width = inline_extent;
+            // Blaze: text in a float can also use the whole length of the columns.
+            if ( RENDER_RECT_HAS_FLAG(fmt, VERTICAL_USED_INLINE_SIZE_SET) )
+                width = std::max( width, fmt.getVerticalUsedInlineSize() );
         }
         int x = fmt.getX();   // a floatBox has no margin and no padding, but x carries the container's padding left
         int y = fmt.getY();   // (but y must be =0, as padding_top has already been accounted in c_y
@@ -8167,7 +8420,9 @@ void BlockFloatFootprint::generateEmbeddedFloatsFromFloatIds( ldomNode * node,  
     // a carried initial-letter inlineBox so we can rebuild its
     // dedicated exclusion geometry.
     lvRect rc;
-    node->getAbsRect( rc, true ); // get formatted text abs coordinates
+    // Blaze: a float and its text share the same box, so compare them in its axes.
+    ldomNode * box = NULL;
+    node->getBoxRect( rc, true, box ); // get formatted text abs coordinates
     int node_x = rc.left;
     int node_y = rc.top;
     initial_letter_active = false;
@@ -8227,7 +8482,7 @@ void BlockFloatFootprint::generateEmbeddedFloatsFromFloatIds( ldomNode * node,  
         // used in the flow's _floats when rendering. We can check if this
         // is not the case (so a bug) by uncommenting a few things below.
         RenderRectAccessor fmt(fbox);
-        fbox->getAbsRect( rc );
+        fbox->getBoxRect( rc, false, box );
         /* Uncomment for checking reproducible results:
             int bf0, bf1, bf2, bf3, bf4;
             bf0=floats[floats_cnt][0]; bf1=floats[floats_cnt][1]; bf2=floats[floats_cnt][2];
@@ -8415,6 +8670,9 @@ int BlockFloatFootprint::getTopShiftX(int final_width, bool get_right_shift)
 // Blaze: flex row layout, used by renderBlockElementEnhanced() and getRenderedWidths().
 #include "../../extensions/flex_rows.inc"
 
+// Blaze: a block with a crossing writing mode as one box in the flow.
+#include "../../extensions/vertical/orthogonal_box.inc"
+
 // Enhanced block rendering
 void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int container_width, lUInt32 flags, int flex_alignment, int flex_width )
 {
@@ -8432,6 +8690,9 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         enode->getDocument()->koblazeChangeRendMethod(enode, erm_invisible);
         return;
     }
+
+    if ( renderOrthogonalBox(flow, enode, x, container_width, flags) )
+        return;
 
     css_style_ref_t style = enode->getStyle();
     lUInt16 nodeElementId = enode->getEffectiveNodeId();
@@ -8664,7 +8925,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     bool margin_left_auto = css_margin_left.type == css_val_unspecified && css_margin_left.value == css_generic_auto;
     bool margin_right_auto = css_margin_right.type == css_val_unspecified && css_margin_right.value == css_generic_auto;
 
-    if ( style->display == css_d_table_cell ) {
+    // Blaze: the flow around a crossing box adds the margins of the box.
+    if ( style->display == css_d_table_cell || isOrthogonalBox(enode) ) {
         // https://www.w3.org/TR/CSS2/tables.html#table-layout:
         // "Internal table elements do not have margins."
         margin_left = margin_right = margin_top = margin_bottom = 0;
@@ -8718,6 +8980,13 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 is_length_relative_unit(style->height.type) ) ) {
         resolved_content_height = lengthToPx(enode, style->height, 0);
     }
+    // Blaze: the layout of a vertical box already used the height as its line length.
+    const bool is_vertical_box = isOrthogonalBox(enode)
+            && css_wm_is_vertical(blaze::resolveEffectiveWritingMode(enode));
+    // In vertical text, the height of an image runs along the column.
+    const bool height_is_inline = is_vertical_box || (is_image && flow->isVertical());
+    if ( height_is_inline )
+        resolved_content_height = -1;
     if ( resolved_content_height >= 0 ) {
         if ( style->box_sizing != css_bs_content_box ) { // border-box height
             resolved_content_height -= padding_top + padding_bottom;
@@ -8741,7 +9010,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 
     // Get any style height to ensure. For height:NN%, use the just-resolved
     // content-box height; for other values, use the usual CSS length handling.
-    if ( is_floating || is_inline_box ) {
+    if ( is_floating || is_inline_box || height_is_inline ) {
         // Nothing special to do: the child style height will be
         // enforced by subcall to renderBlockElement(child)
     }
@@ -9014,6 +9283,14 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     else { // regular element (non-float)
         bool apply_style_width = false;
         css_length_t style_width = style->width;
+        const bool is_orthogonal = isOrthogonalBox(enode);
+        // Blaze: the line length of a crossing box already includes the style.
+        const bool has_box_length = is_orthogonal
+                && (is_vertical_box ? style->height : style->width).type != css_val_unspecified;
+        if ( is_orthogonal ) {
+            style_width.type = css_val_unspecified;
+            style_width.value = css_generic_auto;
+        }
         bool is_fit_content_width = style_width.type == css_val_unspecified && style_width.value == css_generic_fit_content;
         // table sub-elements widths are managed by the table layout algorithm
         // (but trust width if the table sub element is one of our boxing elements)
@@ -9039,7 +9316,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 // a width will not shrink and will fit container width.
                 // (This should allow our table style tweaks to work
                 // when !ENSURE_STYLE_WIDTH.)
-                table_shrink_to_fit = true;
+                table_shrink_to_fit = !has_box_length;
             }
             else if ( is_fit_content_width ) {
                 // Also only if ENSURE_STYLE_WIDTH as we may prefer having
@@ -9102,7 +9379,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 auto_width = false;
             }
         }
-        if ( BLOCK_RENDERING(flags, ENSURE_STYLE_WIDTH) ) {
+        if ( BLOCK_RENDERING(flags, ENSURE_STYLE_WIDTH) && !is_orthogonal ) {
             // Whether there was a style width or not, we need to ensure the computed
             // width fits between min-width and max-width if any specified.
             // (we do that here only for regular elements - for floatBox and floatBox child,
@@ -9460,10 +9737,13 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     // restored by the parent's child loop after this call returns.
     // crengine stores css_wm_inherit (0) for inheriting elements, so this only
     // fires on the few elements that explicitly set writing-mode.
-    if ( (m == erm_block || m == erm_final)
-            && style->writing_mode != css_wm_inherit
-            && css_wm_is_vertical(style->writing_mode) != flow->isVertical() ) {
-        flow->switchWritingMode( style->writing_mode );
+    // A chapter without a declaration is horizontal, also in a vertical book.
+    const int block_writing_mode = enode->getNodeId() == el_DocFragment
+            ? enode->getDocument()->koblazeChapterWritingMode(enode) : style->writing_mode;
+    if ( (m == erm_block || m == erm_final || m == erm_table)
+            && block_writing_mode != css_wm_inherit
+            && css_wm_is_vertical(block_writing_mode) != flow->isVertical() ) {
+        flow->switchWritingMode( block_writing_mode );
         break_before = RN_SPLIT_ALWAYS;
         break_after = RN_SPLIT_ALWAYS;
     }
@@ -9587,6 +9867,17 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 //   table {width: 100% !important} to have tables take the full available width
                 //   table {width: auto !important} to have tables shrink to their content
                 int table_width = width;
+                // Blaze: the width of a vertical chapter is not the length of its columns.
+                if ( flow->isMainFlow() && flow->isVertical() ) {
+                    const int room = mainFlowColumnRoom(flow, enode, container_width) - margin_left - margin_right;
+                    const css_length_t & author_width = enode->getStyle()->width;
+                    if ( table_shrink_to_fit )
+                        table_width = room;
+                    else if ( author_width.type == css_val_percent )
+                        table_width = std::min( lengthToPx(enode, author_width, room), room );
+                    else
+                        table_width = std::min( width, room );
+                }
                 int fitted_width = -1;
                 bool is_ruby_table = false;
                 if ( parent && parent->isEffectiveBoxingInlineBox() && parent->getEffectiveParentNode()
@@ -9869,7 +10160,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                             flow->switchWritingMode( fork_wm_before );
                         if ( flow->isVertical() ) {
                             RenderRectAccessor child_fmt(child);
-                            int child_inline_size = child_fmt.getWidth();
+                            int child_inline_size = blaze::OrthogonalBox::is(child_fmt)
+                                    ? child_fmt.getHeight() : child_fmt.getWidth();
                             if ( RENDER_RECT_HAS_FLAG(child_fmt, VERTICAL_USED_INLINE_SIZE_SET) ) {
                                 int used_inline_size = child_fmt.getVerticalUsedInlineSize();
                                 if ( used_inline_size > child_inline_size )
@@ -10032,7 +10324,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 fmt.setHeight( h );
                 fmt.setTopOverflow( top_overflow );
                 fmt.setBottomOverflow( bottom_overflow );
-                if ( flow->isVertical() && auto_width ) {
+                // Blaze: also for a style width, which is not the length of the columns.
+                if ( flow->isVertical() ) {
                     int used_inline_size = vertical_children_inline_end + padding_right;
                     if ( used_inline_size > fmt.getWidth() ) {
                         RENDER_RECT_SET_FLAG(fmt, VERTICAL_USED_INLINE_SIZE_SET);
@@ -10211,7 +10504,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 int final_h = enode->renderFinalBlock( txform, &fmt, inner_width,
                                                        &float_footprint, flow->getWritingMode() );
                 int vertical_used_inline_size = 0;
-                if ( flow->isVertical() && auto_width ) {
+                if ( flow->isVertical() ) {
                     int used_end = 0;
                     int text_line_count = 0;
                     bool debug_vert_bg = blaze::shouldDebugForkVerticalBoxNode(enode);
@@ -10238,6 +10531,9 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     if ( used_end > 0 ) {
                         vertical_used_inline_size = used_end + padding_left + padding_right;
                     }
+                    // Blaze: the columns can be longer than a style width, but do not shorten it.
+                    if ( !auto_width && vertical_used_inline_size < width )
+                        vertical_used_inline_size = 0;
                     if ( debug_vert_bg ) {
                         fprintf(stderr,
                             "KO_DEBUG_VERT_BG format path=%s block_width=%d inner_width=%d "
@@ -10280,12 +10576,13 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                         // too (at this time, its x/y are set - they may be shifted later, but so
                         // would the inlineBox: their difference will stay the same).
                         lvRect final_abs_rect;
-                        enode->getAbsRect(final_abs_rect, true);
+                        ldomNode * outer_box = NULL;
+                        enode->getBoxRect(final_abs_rect, true, outer_box);
                         lvRect initial_letter_abs_rect;
                         if ( !getInitialLetterInlineBoxInkRect(initial_letter_inline_box, initial_letter_abs_rect) ) {
                             // Fallback to the host inlineBox rect when precise ink geometry cannot be rebuilt;
                             // it is less exact but still provides a safe conservative overflow bound.
-                            initial_letter_inline_box->getAbsRect(initial_letter_abs_rect);
+                            initial_letter_inline_box->getBoxRect(initial_letter_abs_rect, false, outer_box);
                         }
                         int initial_letter_top = initial_letter_abs_rect.top - final_abs_rect.top;
                         int initial_letter_bottom = initial_letter_abs_rect.bottom - final_abs_rect.top;
@@ -10656,62 +10953,13 @@ int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int
             int usable_left_overflow, int usable_right_overflow, int direction, int * baseline, lUInt32 rend_flags, int flex_width )
 {
     if ( BLOCK_RENDERING(rend_flags, ENHANCED) ) {
-        // Extract writing mode from node style for vertical text support.
-        // The root node we're called on (typically a DocFragment/document root)
-        // doesn't usually have writing-mode set — it's only declared on <body>
-        // (e.g. via the user's `body { writing-mode: vertical-rl }` style tweak).
-        // CSS writing-mode is INHERITED, but ldomNode::getStyle() on the root
-        // returns the root's own (default-horizontal) style, not body's.
-        // So we walk a few levels down looking for the first element with
-        // a vertical writing-mode, and use it for the page-splitter setup.
-        int writing_mode = enode->getStyle()->writing_mode;
-        // crengine stores the CSS specified value, not the cascaded value:
-        // for elements that inherit writing-mode (the common case for the
-        // document root and body), this returns css_wm_inherit (=0) even
-        // when the document is rendered vertically.  As a result the page
-        // splitter never received the vertical page_width and produced
-        // pages of size m_dy (screen height) instead of m_dx (screen width),
-        // making content past column ~(m_dx-margin) invisible on every page
-        // and leaving a "missing content between pages" gap.
-        // Workaround: when the root's writing_mode is not vertical, walk
-        // descendants looking for any element whose stored writing_mode
-        // resolved to vertical_rl/lr (cascade does resolve `inherit` for
-        // elements that the CSS engine processed for layout — typically
-        // inline-rendered descendants of body).
-        if (!css_wm_is_vertical(writing_mode)) {
-            ldomNode * stack[16];
-            int depths[16];
-            int sp = 0;
-            stack[sp] = enode;
-            depths[sp] = 0;
-            sp++;
-            int max_visited = 64;
-            while (sp > 0 && max_visited-- > 0) {
-                sp--;
-                ldomNode * n = stack[sp];
-                int d = depths[sp];
-                if (!n || !n->isElement()) continue;
-                css_style_ref_t ns = n->getStyle();
-                if (!ns.isNull()) {
-                    int wm = ns->writing_mode;
-                    if (css_wm_is_vertical(wm)) {
-                        writing_mode = wm;
-                        break;
-                    }
-                }
-                if (d >= 6) continue;
-                int cnt = n->getChildCount();
-                for (int i = 0; i < cnt && sp < 15; i++) {
-                    ldomNode * c = n->getChildNode(i);
-                    if (c && c->isElement()) {
-                        stack[sp] = c;
-                        depths[sp] = d + 1;
-                        sp++;
-                    }
-                }
-            }
-        }
-        int page_width = (css_wm_is_vertical(writing_mode))
+        // Blaze: the main flow gets its writing mode from the chapters. Floats,
+        // table cells and inline boxes have no page list and inherit theirs.
+        const bool is_main = context.getPageList() != NULL;
+        const int writing_mode = is_main ? blaze::mainWritingMode(enode) : blaze::resolveEffectiveWritingMode(enode);
+        // A horizontal main flow can still meet a vertical block, whose pages
+        // are as long as the screen is wide.
+        int page_width = is_main || css_wm_is_vertical(writing_mode)
                          ? enode->getDocument()->getPageWidth() : 0;
         // Create a flow state (aka "block formatting context") for the rendering
         // of this block and all its children.
@@ -10792,6 +11040,13 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
         RenderRectAccessor fmt( enode );
         doc_x += fmt.getX();
         doc_y += fmt.getY();
+        // Blaze: continue in the axes of a crossing box, with its corner as the origin.
+        std::unique_ptr<OrthogonalDrawing> crossing;
+        if ( blaze::OrthogonalBox::is(fmt) ) {
+            if ( doc_y + fmt.getWidth() <= 0 || doc_y >= dy )
+                return; // out of range
+            crossing.reset( new OrthogonalDrawing(drawbuf, enode, fmt, x0, y0, dx, dy, doc_x, doc_y) );
+        }
         lUInt32 rend_flags = enode->getDocument()->getRenderBlockRenderingFlags();
         // A few things differ when done for TR, THEAD, TBODY and TFOOT
         // (erm_table_row_group, erm_table_header_group, erm_table_footer_group, erm_table_row)
@@ -11043,8 +11298,19 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
                     // Blaze: format a horizontal marker with the page height of the text,
                     // as its list item: a line taller than that page loses some of its
                     // leading, and the marker must lose the same to stay on its baseline.
+                    // The page height of vertical text is the length of its columns. A bullet
+                    // can stand in a slot of one em, which is more than its measured width.
+                    if ( css_wm_is_vertical(marker_writing_mode) && txt_flags == LTEXT_ALIGN_RIGHT && !is_rtl )
+                        list_marker_width += enode->getFont()->getSize();
                     const int marker_page_height = css_wm_is_vertical(marker_writing_mode)
-                            ? page_height : enode->getDocument()->getPageHeight();
+                            ? list_marker_width : enode->getDocument()->getPageHeight();
+                    if ( css_wm_is_vertical(marker_writing_mode) ) {
+                        // The strut is the width of a column. Use that of the text.
+                        LVFontRef marker_font = enode->getFont();
+                        const int marker_line_h = getLineHeightPx(enode, style.get(), marker_font);
+                        txform->setStrut(marker_line_h, marker_font->getBaseline()
+                                + (marker_line_h - marker_font->getHeight()) / 2);
+                    }
                     txform->Format( (lUInt16)list_marker_width, (lUInt16)marker_page_height,
                                     direction, marker_writing_mode );
                     if ( is_rtl ) {
@@ -11248,8 +11514,19 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
                     // Blaze: format a horizontal marker with the page height of the text,
                     // as its list item: a line taller than that page loses some of its
                     // leading, and the marker must lose the same to stay on its baseline.
+                    // The page height of vertical text is the length of its columns. A bullet
+                    // can stand in a slot of one em, which is more than its measured width.
+                    if ( css_wm_is_vertical(marker_writing_mode) && txt_flags == LTEXT_ALIGN_RIGHT && !is_rtl )
+                        list_marker_width += enode->getFont()->getSize();
                     const int marker_page_height = css_wm_is_vertical(marker_writing_mode)
-                            ? page_height : enode->getDocument()->getPageHeight();
+                            ? list_marker_width : enode->getDocument()->getPageHeight();
+                    if ( css_wm_is_vertical(marker_writing_mode) ) {
+                        // The strut is the width of a column. Use that of the text.
+                        LVFontRef marker_font = enode->getFont();
+                        const int marker_line_h = getLineHeightPx(enode, style.get(), marker_font);
+                        txform->setStrut(marker_line_h, marker_font->getBaseline()
+                                + (marker_line_h - marker_font->getHeight()) / 2);
+                    }
                     txform->Format( (lUInt16)list_marker_width, (lUInt16)marker_page_height,
                                     direction, marker_writing_mode );
                     if ( is_rtl ) {
@@ -11338,9 +11615,9 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
                         crop_rc.top -= fmt.getTopOverflow();
                         crop_rc.bottom += fmt.getBottomOverflow();
                         ldomMarkedRangeList nmarks( marks, rc, &crop_rc );
-                        txform->Draw( &drawbuf, draw_x, draw_y, &nmarks, nbookmarks );
+                        txform->Draw( &drawbuf, draw_x, draw_y, &nmarks, nbookmarks, enode );
                     } else {
-                        txform->Draw( &drawbuf, draw_x, draw_y, marks, nbookmarks );
+                        txform->Draw( &drawbuf, draw_x, draw_y, marks, nbookmarks, enode );
                     }
                     if (nbookmarks)
                         delete nbookmarks;
@@ -11423,7 +11700,17 @@ inline bool inheritLength( css_length_t & val, css_length_t & parent_val, int pa
     return true;
 }
 
+static void setNodeStyleWithMode( ldomNode * enode, css_style_ref_t parent_style, LVFontRef parent_font,
+                                  int docFragmentIdx, css_writing_mode_t own_writing_mode );
+
 void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef parent_font, int docFragmentIdx )
+{
+    setNodeStyleWithMode( enode, parent_style, parent_font, docFragmentIdx, css_wm_inherit );
+}
+
+// Blaze: own_writing_mode is css_wm_inherit, or the mode that the style sheets give this element.
+static void setNodeStyleWithMode( ldomNode * enode, css_style_ref_t parent_style, LVFontRef parent_font,
+                                  int docFragmentIdx, css_writing_mode_t own_writing_mode )
 {
     //lvdomElementFormatRec * fmt = node->getRenderData();
     css_style_ref_t style( new css_style_rec_t );
@@ -11586,6 +11873,7 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     //////////////////////////////////////////////////////
     // apply style sheet
     //////////////////////////////////////////////////////
+    pstyle->writing_mode = own_writing_mode;
     doc->applyStyle( enode, pstyle );
 
     //////////////////////////////////////////////////////
@@ -11602,9 +11890,17 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
             // would be needed to resolve "background-image: url(...)" relative
             // file path... So these won't work when defined in a style= attribute.
             if ( decl.parse( s, false, doc ) ) {
-                decl.apply( pstyle );
+                decl.apply( pstyle, enode );
             }
         }
+    }
+
+    // Blaze: logical margins and padding get their side while each rule is applied, by default
+    // from the parent. Apply the rules again when the element turns out to have another direction.
+    if ( own_writing_mode == css_wm_inherit && pstyle->writing_mode != css_wm_inherit
+            && css_wm_is_vertical(pstyle->writing_mode) != css_wm_is_vertical(parent_style->writing_mode) ) {
+        setNodeStyleWithMode( enode, parent_style, parent_font, docFragmentIdx, pstyle->writing_mode );
+        return;
     }
 
     #if MATHML_SUPPORT==1
@@ -11720,6 +12016,12 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
             //   below, which may change it to css_d_block for rendering purpose)
             if ( pstyle->display != css_d_none ) {
                 pstyle->display = css_d_inline;
+                // Blaze: initial-letter measures a horizontal line. In vertical text
+                // the letter keeps the size and float that the style gives it.
+                const int writing_mode = pstyle->writing_mode != css_wm_inherit
+                        ? (int)pstyle->writing_mode : blaze::resolveEffectiveWritingMode(enode->getParentNode());
+                if ( css_wm_is_vertical(writing_mode) )
+                    pstyle->initial_letter = css_length_t(css_val_unspecified, css_generic_normal);
                 if ( hasAppliedInitialLetter(pstyle) ) {
                     // But with CSS initial-letter, our support for that
                     // is done with inline-block: force disable any float.
@@ -11960,10 +12262,6 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     // Vertical text: writing-mode and text-orientation are inherited per CSS spec
     UPDATE_STYLE_FIELD( writing_mode, css_wm_inherit );
     UPDATE_STYLE_FIELD( writing_mode_warning, css_wmw_inherit );
-    // Note: text_orientation has initial value css_to_mixed (not css_to_inherit),
-    // so this propagation is currently inert, and no rendering code consumes the
-    // field yet — it is parsed-but-unused.  Left in place for when 'upright' is
-    // wired up; do not rely on it inheriting until the initial value matches.
     UPDATE_STYLE_FIELD( text_orientation, css_to_inherit );
     // text-emphasis-style inherits per CSS Text Decoration L3; without this a
     // <span> child of an emphasised <p> would lose its kenten/bouten marks.
@@ -12668,6 +12966,13 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
         int m = node->getRendMethod();
         if (m == erm_invisible)
             return;
+        // Blaze: only a layout tells how much room a crossing block takes.
+        const int crossing = measureOrthogonalBox(node, ignoreMargin, direction, rendFlags);
+        if ( crossing >= 0 ) {
+            maxWidth = std::max(maxWidth, crossing);
+            minWidth = std::max(minWidth, crossing);
+            return;
+        }
 
         if ( isStartNode ) {
             lang_cfg = TextLangMan::getTextLangCfg( node ); // Fetch it from node or its parents
@@ -12704,6 +13009,11 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
             // of none or auto, so as if there wasn't any.
             // https://drafts.csswg.org/css-sizing-3/#cyclic-percentage-contribution
             getStyledImageSize( node->getEffectiveNode(), img_width, unused_height );
+            // Blaze: use the same limit as lvtextfm.cpp, so the image does not take the
+            // room of the cell next to it.
+            if ( css_wm_is_vertical(blaze::resolveEffectiveWritingMode(node))
+                    && !STYLE_HAS_CR_HINT(style, NO_CAP_IMAGE_SIZE) )
+                img_width = std::min( img_width, blaze::verticalImageRoom(node->getEffectiveNode()) );
                 // We got a single width (the normal image width, constrained
                 // between min-width and max-width if any): we use it to update
                 // both minWidth/maxWidth in here (the CSS properties with the
@@ -12850,6 +13160,9 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
         int _minWidth = 0;
 
         bool is_boxing_elem = nodeElementId <= EL_BOXING_END && nodeElementId >= EL_BOXING_START;
+        // Blaze: a crossing box applies its own sizes, so only measure its content.
+        if ( node == orthogonalMeasured )
+            ignoreStyleWidth = true;
         bool use_style_width = false;
         css_length_t style_width = style->width;
         // ('width: fit-content' is actually what this function returns as maxWidth)
@@ -13233,7 +13546,8 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
         // this point only. Now if box-sizing:content-box, later if border-box (after we've computed paddings)
         int ensured_min_width_late = -1;
         int ensured_max_width_late = -1;
-        if ( BLOCK_RENDERING(rendFlags, ENSURE_STYLE_WIDTH) && (style->display <= css_d_table || is_boxing_elem) ) {
+        if ( BLOCK_RENDERING(rendFlags, ENSURE_STYLE_WIDTH) && (style->display <= css_d_table || is_boxing_elem)
+                && node != orthogonalMeasured ) {
             // We ignore width for table sub-elements (except if it is one of our boxing elements, see above why).
             // Table themselves, even if css_bs_content_box, follow the border box model,
             // so we'll apply them later.
@@ -13569,6 +13883,14 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
             !BLOCK_RENDERING_N(node, ENHANCED));
         auto runs = emphasis.isNull() ? std::vector<LVBionicRun>()
             : lvBionicRuns(txt, text.length(), blaze::bionicContinuation(node));
+        // Blaze: letters in vertical text have other widths than in horizontal text.
+        // Use the same hints as lvtextfm.cpp, or the text does not fit its own width.
+        lUInt32 hints = 0;
+        if ( css_wm_is_vertical(blaze::resolveEffectiveWritingMode(parent)) ) {
+            hints = LFNT_HINT_DIRECTION_KNOWN;
+            if ( parent_style->text_orientation != css_to_sideways )
+                hints |= LFNT_HINT_IS_VERTICAL | LFNT_HINT_DIRECTION_IS_TTB;
+        }
         while (true) {
             int chunk_len = len > MAX_TEXT_CHUNK_SIZE ? MAX_TEXT_CHUNK_SIZE : len;
             int chars_measured = 0;
@@ -13585,7 +13907,7 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
                     auto chosen = run.emphasized ? emphasis : font;
                     int measured = chosen->measureText(txt + from, count,
                         widths + chars_measured, flags + chars_measured,
-                        0x7FFF - total, '?', lang_cfg, letter_spacing, false);
+                        0x7FFF - total, '?', lang_cfg, letter_spacing, false, hints);
                     for (int j = 0; j < measured; ++j) widths[chars_measured + j] += total;
                     chars_measured += measured;
                     if (measured) total = widths[chars_measured - 1];
@@ -13593,7 +13915,7 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
                 }
             } else {
                 chars_measured = font->measureText(txt + start, chunk_len, widths, flags,
-                    0x7FFF, '?', lang_cfg, letter_spacing, false);
+                    0x7FFF, '?', lang_cfg, letter_spacing, false, hints);
             }
                     // todo: provide direction and hints
             #if (USE_LIBUNIBREAK==1)
@@ -13611,6 +13933,10 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
                 }
                 bool is_collapsable_space = (c == ' '); // We only collapse the classic ASCII spaces in lvtextfm.cpp
                 lChar32 next_c = *(txt + start + i + 1); // might be 0 at end of string
+                // Blaze: vertical text has a quarter em between ideographs and other characters.
+                if ( (hints & LFNT_HINT_IS_VERTICAL) && next_c && lStr_isCJK(c) != lStr_isCJK(next_c)
+                        && c != ' ' && next_c != ' ' )
+                    w += em / 4;
                 if ( lang_cfg->hasLBCharSubFunc() ) {
                     next_c = lang_cfg->getLBCharSubFunc()(&lbCtx, txt+start, i+1, len-1 - (i+1));
                 }

@@ -1,3 +1,4 @@
+#include "ui/controls/page_scrubber.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -358,10 +359,10 @@ void DesktopTests::hybridColumnPairs()
     QVERIFY(turn());
     QCOMPARE(column(), 3);
     QVERIFY(fixture.state().contains("book_fraction"));
-    // Left alone, the reader builds the whole book. Each turn after that
-    // must show the next two columns, whether it switches or not.
-    QTRY_VERIFY_WITH_TIMEOUT(ready, 15000);
-    bool whole = false;
+    // The worker reports the layout before the reader can adopt it.
+    // Turning before the reader receives it cancels that update.
+    QTRY_VERIFY_WITH_TIMEOUT(ready && fixture.state().value("whole_book_ready").toBool(), 15000);
+    QVERIFY(fixture.state().contains("book_fraction"));
     for (int screen = 0; screen < 5; ++screen) {
         const int first = column();
         QVERIFY(turn());
@@ -371,77 +372,83 @@ void DesktopTests::hybridColumnPairs()
                                     .arg(first)
                                     .arg(column())
                                     .arg(fixture.state().contains("book_fraction"))));
-        whole = whole || !fixture.state().contains("book_fraction");
+        // Matching pairs switch on the first turn. Shifted pairs stay in the chapter.
+        const bool whole = !fixture.state().contains("book_fraction");
+        QCOMPARE(whole, before % 2 == 0);
     }
-    // With matching pairs the switch takes place on one of these turns.
-    QCOMPARE(whole, before % 2 == 0);
 }
 
 void DesktopTests::hybridReopensCounted_data()
 {
     QTest::addColumn<int>("slicePages");
-    QTest::newRow("whole-chapters") << 0;
-    QTest::newRow("slices") << 2;
+    QTest::addColumn<bool>("suspend");
+    QTest::newRow("whole-chapters") << 0 << false;
+    QTest::newRow("slices") << 2 << false;
+    QTest::newRow("suspended-whole-chapters") << 0 << true;
+    QTest::newRow("suspended-slices") << 2 << true;
 }
 
 void DesktopTests::hybridNavigateHandoff_data()
 {
+    QTest::addColumn<bool>("alreadyReady");
+    QTest::addColumn<bool>("turn");
     QTest::addColumn<bool>("touch");
-    QTest::newRow("thumbnail") << true;
-    QTest::newRow("page-button") << false;
+    QTest::newRow("while-counting") << false << false << false;
+    QTest::newRow("default-after-count") << true << false << false;
+    QTest::newRow("thumbnail") << false << true << true;
+    QTest::newRow("page-button") << false << true << false;
 }
 
+// Navigate adopts the finished layout without a turn and scrubs without moving the reader.
 void DesktopTests::hybridNavigateHandoff()
 {
+    QFETCH(bool, alreadyReady);
+    QFETCH(bool, turn);
     QFETCH(bool, touch);
     Fixture fixture(false);
     QVERIFY(fixture.prepared);
-    if (touch) {
-        // The whole-book bar restores this preference on the handoff.
+    if (touch || alreadyReady) {
+        // An older profile can still contain the retired page jump setting.
         auto preferences = storage::readJson(fixture.paths.preferences());
-        preferences["navigation_bar_buttons"] = "pages";
+        if (touch)
+            preferences["navigation_bar_buttons"] = "pages";
+        if (alreadyReady)
+            preferences["default_menu_view"] = "seek";
         QVERIFY(storage::writeJson(fixture.paths.preferences(), preferences));
     }
-    QTemporaryDir logs;
-    QVERIFY(logs.isValid());
-    const auto ready = std::make_shared<std::atomic_bool>(false);
-    initializeDiagnostics(logs.path());
-    pauseDiagnostics(false);
-    setDiagnosticObserver([ready](const QJsonObject &event) {
-        if (event.value("event") == "full-document-ready")
-            ready->store(true);
-    });
     renderingMode::setOverride(2);
     const auto quiet = renderingMode::buildQuietMilliseconds();
-    renderingMode::setBuildQuietMilliseconds(400);
+    renderingMode::setBuildQuietMilliseconds(alreadyReady ? 400 : 2500);
     const auto restore = qScopeGuard([quiet] {
         renderingMode::setOverride(-1);
         renderingMode::setBuildQuietMilliseconds(quiet);
-        setDiagnosticObserver({});
-        pauseDiagnostics(true);
     });
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
     fixture.window.openBook(book);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     auto *reader = fixture.window.readerWindow();
-    for (int turn = 0; turn < 4; ++turn) {
+    for (int i = 0; i < 4; ++i) {
         const auto before = fixture.state().value("position");
         test::skipPageTurnWindow();
         reader->pageButton(1);
         QTRY_VERIFY(!fixture.state().value("busy").toBool()
                     && fixture.state().value("position") != before);
     }
-    QTRY_VERIFY_WITH_TIMEOUT(ready->load(), 15000);
+    if (alreadyReady)
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.state().value("whole_book_ready").toBool(), 15000);
     QVERIFY(fixture.state().contains("book_fraction"));
+    auto origin = fixture.state().value("position");
     QVERIFY(fixture.press("readingPage"));
-    QVERIFY(fixture.press("navigationSeek"));
+    if (!alreadyReady)
+        QVERIFY(fixture.press("navigationSeek"));
     auto *navigate = dynamic_cast<ui::PageScrubber *>(fixture.widget("pageScrubber"));
     QVERIFY(navigate);
-    QTRY_VERIFY(navigate->previewReady());
-    QVERIFY(fixture.visible("bookPositionIndicator"));
-    for (int turn = 0; turn < 3 && fixture.state().contains("book_fraction"); ++turn) {
-        const auto before = fixture.state().value("position");
+    if (!alreadyReady) {
+        QTRY_VERIFY(navigate->previewReady());
+        QVERIFY(fixture.visible("bookPositionIndicator"));
+    }
+    if (turn) {
         if (touch) {
             auto *next = fixture.widget("previewNextPage");
             QVERIFY(next && next->isVisible());
@@ -451,11 +458,16 @@ void DesktopTests::hybridNavigateHandoff()
             reader->pageButton(1);
         }
         QTRY_VERIFY(!fixture.state().value("busy").toBool()
-                    && fixture.state().value("position") != before);
+                    && fixture.state().value("position") != origin);
+        origin = fixture.state().value("position");
         QVERIFY(navigate->isVisible());
         QTRY_VERIFY(navigate->previewReady());
     }
-    QVERIFY(!fixture.state().contains("book_fraction"));
+    renderingMode::setBuildQuietMilliseconds(0);
+    QTRY_VERIFY_WITH_TIMEOUT(!fixture.state().contains("book_fraction"), 15000);
+    QCOMPARE(fixture.state().value("position"), origin);
+    QVERIFY(navigate->isVisible());
+    QTRY_VERIFY(navigate->previewReady());
     QVERIFY(!fixture.visible("bookPositionIndicator"));
     QVERIFY(fixture.visible("bookPosition"));
     const int readingPage = fixture.state().value("page").toInt();
@@ -465,15 +477,19 @@ void DesktopTests::hybridNavigateHandoff()
     QTRY_COMPARE(navigate->selectedPage(), readingPage + 1);
     QTRY_VERIFY(navigate->previewReady());
     QCOMPARE(fixture.state().value("position"), readingPosition);
+    auto *slider = navigate->slider();
+    QVERIFY(fixture.click(slider, { slider->width() * 3 / 4, slider->height() / 2 }));
+    QTRY_VERIFY(navigate->selectedPage() > readingPage + 1 && navigate->previewReady());
+    QCOMPARE(fixture.state().value("position"), readingPosition);
 }
 
-// A book that Hybrid laid out as a whole opens again in the chapter with
-// the pages of the whole book, not with an estimate. With slices of two
-// pages the saved page is in a later slice of its chapter.
+// Closing releases the layout. Hybrid restores whole-book page numbers
+// from disk, even when the saved page is past the first slice.
 void DesktopTests::hybridReopensCounted()
 {
     using namespace headerfooter;
     QFETCH(int, slicePages);
+    QFETCH(bool, suspend);
     const auto previousPages = qgetenv("KOBALT_CHAPTER_PAGES");
     if (slicePages > 0)
         qputenv("KOBALT_CHAPTER_PAGES", QByteArray::number(slicePages));
@@ -497,13 +513,21 @@ void DesktopTests::hybridReopensCounted()
         else
             qputenv("KOBALT_CHAPTER_PAGES", previousPages);
     });
-    bool ready = false;
+    // The worker finishes the layout before it prepares the next turn.
+    // Turning on the first notification can cancel that preparation.
+    const auto ready = std::make_shared<std::atomic_bool>(false);
+    const auto prepared = std::make_shared<std::atomic_int>(0);
     QTemporaryDir logs;
     QVERIFY(logs.isValid());
     initializeDiagnostics(logs.path());
     pauseDiagnostics(false);
-    setDiagnosticObserver([&](const QJsonObject &event) {
-        ready = ready || event.value("event") == QLatin1String("full-document-ready");
+    setDiagnosticObserver([ready, prepared](const QJsonObject &event) {
+        if (event.value("event") == QLatin1String("full-document-ready"))
+            *ready = true;
+        if (event.value("event") == QLatin1String("engine-work-end")
+            && event.value("work") == QLatin1String("Whole-book turn")
+            && event.value("completed").toBool())
+            ++*prepared;
     });
     const auto quietLog = qScopeGuard([] {
         setDiagnosticObserver({});
@@ -527,28 +551,30 @@ void DesktopTests::hybridReopensCounted()
     // Into the middle of a chapter of more than one slice.
     for (int turn = 0; turn < 8; ++turn)
         QVERIFY(turnOne());
-    QTRY_VERIFY_WITH_TIMEOUT(ready, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(ready->load(), 15000);
     bool whole = false;
     for (int turn = 0; turn < 3 && !whole; ++turn) {
+        QTRY_VERIFY_WITH_TIMEOUT(prepared->load() > turn, 10000);
         QVERIFY(turnOne());
         whole = !fixture.state().contains("book_fraction");
     }
     QVERIFY(whole);
     // Past the first slice of the chapter, which ends after the nominal
     // slice size.
-    for (int turn = 0; turn < 5; ++turn)
+    for (int turn = 0; turn < 2; ++turn)
         QVERIFY(turnOne());
     auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
     QVERIFY(page);
     // The book page and the chapter page of the whole book, here and on
-    // the next two pages.
+    // the next pages.
+    const int more = 5;
     QStringList bookPages{ page->slotContents[2].text }, chapterPages{ page->slotContents[5].text };
-    for (int turn = 0; turn < 2; ++turn) {
+    for (int turn = 0; turn < more; ++turn) {
         QVERIFY(turnOne());
         bookPages.append(page->slotContents[2].text);
         chapterPages.append(page->slotContents[5].text);
     }
-    for (int turn = 0; turn < 2; ++turn) {
+    for (int turn = 0; turn < more; ++turn) {
         const auto before = fixture.state().value("position").toString();
         test::skipPageTurnWindow();
         fixture.window.readerWindow()->pageButton(-1);
@@ -559,21 +585,21 @@ void DesktopTests::hybridReopensCounted()
     QCOMPARE(page->slotContents[2].text, bookPages.first());
     QVERIFY2(!bookPages.first().contains('~'), qPrintable(bookPages.first()));
 
+    const auto position = fixture.state().value("position").toString();
     fixture.window.readerWindow()->close();
-    QTRY_VERIFY(!fixture.window.readerWindow());
+    QTRY_VERIFY(fixture.window.idle());
+    if (suspend) {
+        qApp->applicationStateChanged(Qt::ApplicationSuspended);
+        qApp->applicationStateChanged(Qt::ApplicationActive);
+    }
     QSignalSpy reopened(&fixture.window, &desktop::Window::bookOpened);
     fixture.window.openBook(book);
     QTRY_COMPARE_WITH_TIMEOUT(reopened.count(), 1, 30000);
     page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
     QVERIFY(page);
-    // In the chapter, at once, with the pages of the whole book.
+    // The restored chapter must report the same position and page numbers.
+    QCOMPARE(fixture.state().value("position").toString(), position);
     QVERIFY(fixture.state().contains("book_fraction"));
-    if (slicePages > 0) {
-        // The page in the slice comes before the page in the chapter.
-        const int inChapter = chapterPages[0].section(' ', 0, 0).toInt();
-        QVERIFY2(fixture.state().value("page").toInt() + 1 < inChapter,
-                 qPrintable(chapterPages[0]));
-    }
     QCOMPARE(page->slotContents[2].text, bookPages[0]);
     QCOMPARE(page->slotContents[5].text, chapterPages[0]);
     for (int turn = 1; turn < bookPages.size(); ++turn) {
@@ -581,5 +607,12 @@ void DesktopTests::hybridReopensCounted()
         QVERIFY(fixture.state().contains("book_fraction"));
         QCOMPARE(page->slotContents[2].text, bookPages[turn]);
         QCOMPARE(page->slotContents[5].text, chapterPages[turn]);
+    }
+    // The turns went into a slice that starts inside the chapter, so the page
+    // in the slice comes before the page in the chapter.
+    if (slicePages > 0) {
+        const int inChapter = chapterPages.last().section(' ', 0, 0).toInt();
+        QVERIFY2(fixture.state().value("page").toInt() + 1 < inChapter,
+                 qPrintable(chapterPages.last()));
     }
 }

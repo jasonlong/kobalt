@@ -245,6 +245,8 @@ struct Fonts
     // Registrations already made, by path and expected family.
     QSet<QString> registrations;
     QSet<QString> failedRegistrationPaths;
+    // Files that could not be read the last time a letter needed them.
+    QSet<QString> failedLoads;
     // Changes whenever shaped text is cleared, so layouts that callers keep
     // can tell that the faces behind them changed.
     quint64 layoutGeneration = 0;
@@ -312,14 +314,20 @@ struct Fonts
             try {
                 data = read ? read() : QByteArray();
             } catch (const std::bad_alloc &) {
+                failedLoads.insert(file);
                 return nullptr;
             }
             if (data.isEmpty() || data.size() != size) {
+                failedLoads.insert(file);
                 diagnostic("font-load-failed", { { "file_bytes", double(size) } },
                            DiagnosticSeverity::Warning);
                 return nullptr;
             }
             sources.insert(file, data);
+            // Loading can fail once and work the next time. Text laid out in
+            // between has boxes for the letters of this font.
+            if (failedLoads.remove(file))
+                clearLayouts();
             setDiagnosticFontBytes(bytes());
             diagnostic("font-load-end",
                        { { "file_bytes", double(size) }, { "retained_bytes", double(bytes()) } },
@@ -683,7 +691,7 @@ bool initializePrivateInterfaceText(const AssetBundle &assets, bool opening,
     for (const auto *file : interfaceFontFiles)
         files.append(QLatin1String(file));
     files << "NotoSansMath-Regular.ttf"
-          << "NotoSerifCJK-Regular.ttc";
+          << "NotoSerifCJK-Regular.ttc" << emojiFontFile;
     for (const auto *file : serifFallbackFontFiles) {
         files.append(QLatin1String(file));
     }
@@ -710,6 +718,7 @@ bool initializePrivateInterfaceText(const AssetBundle &assets, bool opening,
     state.registered.clear();
     state.registrations.clear();
     state.failedRegistrationPaths.clear();
+    state.failedLoads.clear();
     state.sources.clear();
     state.sizes.clear();
     state.bundledPaths.clear();
@@ -772,6 +781,14 @@ bool keepPrivateInterfaceFamilies(const QStringList &families)
     return loaded;
 }
 
+void prepareReaderText()
+{
+    for (const auto &family : { QStringLiteral("Libron"), defaultHeaderFooterFontFamily() }) {
+        if (const auto *face = registeredFace(QFont(family)))
+            fonts().face(face->file, face->index);
+    }
+}
+
 void warmTextShaping(const QByteArray &font, const QString &text)
 {
     // A library of its own, so this never touches the GUI thread's faces.
@@ -807,6 +824,9 @@ namespace {
 // Controls and formatting marks take part in shaping but do not require a glyph.
 bool needsGlyph(uint character)
 {
+    // A variation selector needs no glyph. Books also keep the font of the symbol before it.
+    if (character >= 0xFE00 && character <= 0xFE0F)
+        return false;
     const auto category = QChar::category(character);
     return category != QChar::Other_Control && category != QChar::Other_Format;
 }
@@ -822,36 +842,26 @@ bool faceCoversText(FT_Face face, const uint *characters, int count)
 }
 } // namespace
 
+bool privateFontCovers(const QFont &font, const QString &text)
+{
+    if (!interfaceFamily(font) && !registeredFace(font))
+        return false;
+    const auto characters = text.toUcs4();
+    return faceCoversText(primaryFace(font), characters.constData(), characters.size());
+}
+
 QFont brandFontForText(int pixels, const QString &text)
 {
     const auto display = brandFont(pixels);
     if (!needsPrivateText(text, display))
         return display;
-    const auto characters = text.toUcs4();
-    const auto covers = [&](const QFont &font) {
-        return faceCoversText(primaryFace(font), characters.constData(), characters.size());
-    };
-    if (covers(display))
+    if (privateFontCovers(display, text))
         return display;
     auto fallback = display;
     const auto libron = QStringLiteral("Libron");
     fallback.setFamily(privateInterfaceFontRegistered(libron) ? libron
                                                               : QStringLiteral("IBM Plex Sans"));
-    return covers(fallback) ? fallback : display;
-}
-
-QByteArray nativeEditorFontData(const QFont &font, const QString &word)
-{
-    const auto *registered = registeredFace(font);
-    if (!registered)
-        return {};
-    const auto face = fonts().face(registered->file, registered->index);
-    if (!face || face->num_faces != 1 || QByteArray(FT_Get_Font_Format(face)) != "TrueType")
-        return {};
-    for (const auto character : word.toUcs4())
-        if (!FT_Get_Char_Index(face, character))
-            return {};
-    return fonts().sources.value(registered->file);
+    return privateFontCovers(fallback, text) ? fallback : display;
 }
 
 bool registerPrivateInterfaceFont(const QString &path, const QString &expectedFamily)
@@ -1036,7 +1046,9 @@ struct PrivateTextHit
     qreal x = -1;
     int offset = -1;
     int start = 0, end = 0;
-    QRectF bounds;
+    QRectF bounds{};
+    // The place of each shaped cluster, in visual order. Its end is not known yet.
+    QVector<PrivateTextCell> *cells = nullptr;
 };
 
 static PrivateText layoutPrivateText(const QString &input, const QFont &font, int weight,
@@ -1047,7 +1059,8 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
                                      const QVector<PrivateTextStyle> &styles = {},
                                      QRect *inkBounds = nullptr,
                                      TextDigits digits = TextDigits::Default,
-                                     PrivateTextHit *hit = nullptr)
+                                     PrivateTextHit *hit = nullptr,
+                                     const QPair<int, int> &part = {})
 {
     struct Rendering
     {
@@ -1073,12 +1086,15 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
         return result;
     }
     const int steps = weight < 0 ? defaultWeightSteps(font) : qBound(0, weight, 12);
+    // A font can load halfway through this line, after it failed for an
+    // earlier letter. Do not keep that line.
+    const auto generation = fonts().layoutGeneration;
     QByteArray cacheKey;
     if (!hit) {
         QDataStream key(&cacheKey, QIODevice::WriteOnly);
         key << quint8('L') << fonts().description(font) << quint8(steps) << rasterize
             << quint8(emphasis) << quint8(direction) << quint8(digits) << boldRanges
-            << underlineRanges << quint32(styles.size());
+            << underlineRanges << part << quint32(styles.size());
         for (const auto &style : styles)
             key << qint32(style.start) << qint32(style.length) << fonts().description(style.font)
                 << style.color << qint32(style.baselineShift) << style.image.cacheKey()
@@ -1172,13 +1188,20 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
         }
         FT_Face face = requested;
         const bool image = styleIndex >= 0 && !styles[styleIndex].image.isNull();
-        if (!image && !covers(face)) {
+        // Qt 5.2 ends a cluster after a joiner. Keep the parts of a joined emoji together.
+        const bool joined = firstCharacter > 0 && characters[firstCharacter - 1] == 0x200D;
+        if (!image && joined && !covers(face) && covers(characterFaces[firstCharacter - 1])) {
+            face = characterFaces[firstCharacter - 1];
+        } else if (!image && !covers(face)) {
             face = faceFor(cluster[0], QChar::script(cluster[0]), requested, *requestedFont);
             if (!covers(face)) {
                 QStringList files = fonts().pending.keys();
                 for (const auto &file : fonts().sources.keys() + fonts().paths.keys())
                     if (!files.contains(file))
                         files.append(file);
+                // Another face can have a text form of the same symbol.
+                if (files.removeOne(emojiFontFile))
+                    files.append(emojiFontFile);
                 for (const auto &file : files) {
                     if (file.endsWith("-Bold.ttf") || file.endsWith("-Italic.ttf")
                         || file.endsWith("-BoldItalic.ttf")) {
@@ -1240,6 +1263,8 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
     QRect bounds;
     qint64 pen = 0;
     int maximumLineDescent = 0;
+    // Without a part, the whole line is drawn.
+    const bool whole = part.first >= part.second;
     uint previousCluster = uint(-1);
     const auto retainBackground = [&](qint64 start, const PrivateTextStyle *style) {
         if (rasterize && style && style->background.isValid() && pen > start) {
@@ -1341,7 +1366,13 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
                 const qint64 stop =
                         qint64(qMax(1, measurePrivateText(QStringLiteral("        "), runFont)))
                         * 64;
-                pen = (pen / stop + 1) * stop;
+                const auto next = (pen / stop + 1) * stop;
+                if (hit && hit->cells) {
+                    const int offset = utf16Offsets[int(info[i].cluster)];
+                    hit->cells->append(
+                            { offset, offset, pen / 64.0, next / 64.0, bool(run.level & 1) });
+                }
+                pen = next;
                 continue;
             }
             bool bold = runFont.weight() >= QFont::Bold
@@ -1389,7 +1420,11 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
                     }
                 }
             }
-            if (rasterize && pen < 16384 * 64) {
+            const bool shown = whole
+                    ? pen < 16384 * 64
+                    : pen + positions[i].x_advance >= qint64(part.first - pixels) * 64
+                            && pen <= qint64(part.second + pixels) * 64;
+            if (rasterize && shown) {
                 const FT_Pos strength = !steps && !bold ? 0
                         : bold ? qMax(pixels * 64 * steps / 256, pixels * 64 / 24)
                                : pixels * 64 * steps / 256;
@@ -1421,7 +1456,17 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
             if (info[i].cluster < uint(count) && QChar::isSpace(characters[int(info[i].cluster)])) {
                 pen += qRound64(runFont.wordSpacing() * 64);
             }
-            if (hit && info[i].cluster < uint(count) && pen > glyphStart) {
+            if (hit && hit->cells && info[i].cluster < uint(count)) {
+                const int offset = utf16Offsets[int(info[i].cluster)];
+                const qreal left = glyphStart / 64.0, right = pen / 64.0;
+                auto &cells = *hit->cells;
+                if (!cells.isEmpty() && cells.last().start == offset) {
+                    cells.last().left = qMin(cells.last().left, left);
+                    cells.last().right = qMax(cells.last().right, right);
+                } else {
+                    cells.append({ offset, offset, left, right, bool(run.level & 1) });
+                }
+            } else if (hit && info[i].cluster < uint(count) && pen > glyphStart) {
                 const int offset = utf16Offsets[int(info[i].cluster)];
                 if (hit->x * 64 >= glyphStart && hit->x * 64 < pen) {
                     hit->offset = offset;
@@ -1439,11 +1484,16 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
     }
     result.advance = int(qMin<qint64>(2147483647, qMax<qint64>(0, (pen + 63) / 64)));
     if (!rasterize) {
-        if (!hit)
+        if (!hit && generation == fonts().layoutGeneration)
             cacheLayout(cacheKey, result);
         return result;
     }
-    bounds = bounds.united(QRect(0, -pixels, result.advance, pixels));
+    // A long line in a text field draws only the part that shows.
+    if (whole)
+        bounds = bounds.united(QRect(0, -pixels, result.advance, pixels));
+    else
+        bounds = bounds.intersected(QRect(part.first - pixels, bounds.top(),
+                                          part.second - part.first + 2 * pixels, bounds.height()));
     for (auto &background : backgrounds) {
         background.first = QRect(background.first.x(), -result.lineAscent, background.first.width(),
                                  result.lineHeight);
@@ -1467,7 +1517,8 @@ static PrivateText layoutPrivateText(const QString &input, const QFont &font, in
     }
     painter.end();
     result.measureInk(inkBounds);
-    cacheLayout(cacheKey, result);
+    if (generation == fonts().layoutGeneration)
+        cacheLayout(cacheKey, result);
     return result;
 }
 
@@ -1502,10 +1553,19 @@ PrivateText renderPrivateText(const QString &text, const QFont &font, int weight
                               const QVector<QPair<int, int>> &boldRanges,
                               const QVector<QPair<int, int>> &underlineRanges,
                               PrivateTextEmphasis emphasis, Qt::LayoutDirection direction,
-                              const QVector<PrivateTextStyle> &styles)
+                              const QVector<PrivateTextStyle> &styles, QRect *inkBounds)
 {
     return layoutPrivateText(text, font, weight, boldRanges, true, underlineRanges, emphasis,
-                             direction, styles);
+                             direction, styles, inkBounds);
+}
+
+PrivateText renderPrivateTextPart(const QString &text, const QFont &font, int left, int right,
+                                  const QVector<QPair<int, int>> &underlineRanges,
+                                  Qt::LayoutDirection direction)
+{
+    return layoutPrivateText(text, font, -1, {}, true, underlineRanges,
+                             PrivateTextEmphasis::Synthetic, direction, {}, nullptr,
+                             TextDigits::Default, nullptr, { left, qMax(left + 1, right) });
 }
 
 QMap<QString, QString> privateInterfaceFontFiles()
@@ -1721,6 +1781,60 @@ QRectF privateTextRangeBounds(const QString &text, const QFont &font, int start,
     return hit.bounds;
 }
 
+QVector<PrivateTextCell> privateTextCells(const QString &text, const QFont &font,
+                                          const QVector<QPair<int, int>> &underlineRanges,
+                                          Qt::LayoutDirection direction)
+{
+    QVector<PrivateTextCell> clusters;
+    PrivateTextHit hit;
+    hit.cells = &clusters;
+    layoutPrivateText(text, font, -1, {}, false, underlineRanges, PrivateTextEmphasis::Synthetic,
+                      direction, {}, nullptr, TextDigits::Default, &hit);
+    std::sort(clusters.begin(), clusters.end(),
+              [](const PrivateTextCell &a, const PrivateTextCell &b) { return a.start < b.start; });
+    for (int i = 0; i < clusters.size(); ++i)
+        clusters[i].end = i + 1 < clusters.size() ? clusters[i + 1].start : int(text.size());
+
+    // One cluster can hold several letters, such as a ligature, and Qt can see
+    // one letter where the font has several clusters. Give each letter a cell.
+    QVector<PrivateTextCell> cells;
+    QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme, text);
+    boundaries.toStart();
+    int next = 0;
+    for (int start = 0, end = boundaries.toNextBoundary(); end >= 0;
+         start = end, end = boundaries.toNextBoundary()) {
+        const int first = cells.size();
+        while (next < clusters.size() && clusters[next].start < end) {
+            const auto &cluster = clusters[next++];
+            if (cells.size() == first) {
+                cells.append({ start, end, cluster.left, cluster.right, cluster.rightToLeft });
+            } else {
+                cells.last().left = qMin(cells.last().left, cluster.left);
+                cells.last().right = qMax(cells.last().right, cluster.right);
+            }
+        }
+        if (cells.size() > first || cells.isEmpty())
+            continue;
+        // This letter shares the cluster of the one before it.
+        cells.append({ start, end, -1, -1, cells.last().rightToLeft });
+    }
+    // Divide each shared cluster evenly between its letters.
+    for (int i = 0; i < cells.size();) {
+        int after = i + 1;
+        while (after < cells.size() && cells[after].left < 0)
+            ++after;
+        const auto whole = cells[i];
+        const qreal part = (whole.right - whole.left) / (after - i);
+        for (int letter = i; after - i > 1 && letter < after; ++letter) {
+            const int place = whole.rightToLeft ? after - 1 - letter : letter - i;
+            cells[letter].left = whole.left + place * part;
+            cells[letter].right = whole.left + (place + 1) * part;
+        }
+        i = after;
+    }
+    return cells;
+}
+
 QSize measurePrivateTextSize(const QString &text, const QFont &font)
 {
     const auto measured = layoutPrivateText(text, font, -1, {}, false);
@@ -1820,6 +1934,31 @@ int interfaceLineHeight(const QFont &font)
                            : QFontMetrics(font).height();
 }
 
+int centeredTextBaseline(const QRect &area, const QFont &font)
+{
+    // Measure the font once, independent of the words and fallback glyphs in the line.
+    if (fonts().library) {
+        const auto line = measurePrivateTextLayout(QStringLiteral("Mg"), font);
+        return area.top() + (area.height() - line.lineHeight) / 2 + line.lineAscent;
+    }
+    const QFontMetrics metrics(font);
+    return area.top() + (area.height() - metrics.height()) / 2 + metrics.ascent();
+}
+
+void drawTextAtBaseline(QPainter &painter, int x, int baseline, const QString &text, int weight,
+                        TextDigits digits)
+{
+    if (!needsPrivateText(text, painter.font())) {
+        painter.drawText(QPoint(x, baseline), text);
+        return;
+    }
+    const auto rendered = layoutPrivateText(text, painter.font(), weight, {}, true, {},
+                                            PrivateTextEmphasis::Synthetic, Qt::LayoutDirectionAuto,
+                                            {}, nullptr, digits);
+    painter.drawImage(QPoint(x, baseline + rendered.origin.y()),
+                      tintedPrivateText(rendered.image, painter.pen().color()));
+}
+
 int interfaceTextWidth(const QString &text, const QFont &font, TextDigits digits)
 {
     if (!needsPrivateText(text, font)) {
@@ -1843,10 +1982,12 @@ QString elideInterfaceText(const QString &text, const QFont &font, int width, Te
 }
 
 namespace {
+enum class Placement { Image, Line, Optical, Segment };
+
 void drawPrivateText(QPainter &painter, const QRect &area, const QString &text,
                      Qt::Alignment alignment, int weight,
-                     const QVector<QPair<int, int>> &boldRanges, bool optical, TextDigits digits,
-                     bool shareBaseline = false)
+                     const QVector<QPair<int, int>> &boldRanges, Placement placement,
+                     TextDigits digits)
 {
     const auto rendered = layoutPrivateText(text, painter.font(), weight, boldRanges, true, {},
                                             PrivateTextEmphasis::Synthetic, Qt::LayoutDirectionAuto,
@@ -1855,17 +1996,17 @@ void drawPrivateText(QPainter &painter, const QRect &area, const QString &text,
         return;
     }
     QRect ink;
+    const bool optical = placement == Placement::Optical || placement == Placement::Segment;
     const auto image =
             tintedPrivateText(rendered.image, painter.pen().color(), optical ? &ink : nullptr);
     const int x = alignment.testFlag(Qt::AlignRight) ? area.right() + 1 - rendered.advance
             : alignment.testFlag(Qt::AlignHCenter)
             ? area.left() + (area.width() - rendered.advance) / 2
             : area.left();
-    int y = alignment.testFlag(Qt::AlignBottom) ? area.bottom() + 1 - rendered.image.height()
-            : alignment.testFlag(Qt::AlignVCenter)
-            ? area.top() + (area.height() - rendered.image.height()) / 2
-            : area.top();
-    if (!ink.isEmpty()) {
+    int y = area.top();
+    if (placement == Placement::Line) {
+        y = centeredTextBaseline(area, painter.font()) + rendered.origin.y();
+    } else if (!ink.isEmpty()) {
         // Center the rows that hold ink, as Qt's tight bounds do for native
         // text, so a line without descenders does not sit high.
         const int first = ink.top();
@@ -1876,9 +2017,13 @@ void drawPrivateText(QPainter &painter, const QRect &area, const QString &text,
         // a tenth of the height above the baseline or more, is left out.
         const int baseline = -rendered.origin.y();
         const int overshoot = qMax(1, (baseline - first) / 10);
-        if (shareBaseline && baseline > first && last >= baseline + overshoot)
+        if (placement == Placement::Segment && baseline > first && last >= baseline + overshoot)
             last = baseline - 1;
         y = qRound(area.top() + area.height() / 2.0 - (first + last + 1) / 2.0);
+    } else if (alignment.testFlag(Qt::AlignBottom)) {
+        y = area.bottom() + 1 - rendered.image.height();
+    } else if (alignment.testFlag(Qt::AlignVCenter)) {
+        y += (area.height() - rendered.image.height()) / 2;
     }
     painter.save();
     painter.setClipRect(area, Qt::IntersectClip);
@@ -1895,65 +2040,31 @@ void drawInterfaceText(QPainter &painter, const QRect &area, const QString &text
         painter.drawText(area, alignment, text);
         return;
     }
-    drawPrivateText(painter, area, text, alignment, weight, boldRanges, false, digits);
+    drawPrivateText(painter, area, text, alignment, weight, boldRanges, Placement::Image, digits);
+}
+
+void drawLineCenteredText(QPainter &painter, const QRect &area, const QString &text,
+                          Qt::Alignment alignment)
+{
+    if (!needsPrivateText(text, painter.font())) {
+        painter.drawText(area, (alignment & Qt::AlignHorizontal_Mask) | Qt::AlignVCenter, text);
+        return;
+    }
+    drawPrivateText(painter, area, text, alignment, -1, {}, Placement::Line, TextDigits::Default);
 }
 
 void drawOpticalPrivateText(QPainter &painter, const QRect &area, const QString &text,
                             Qt::Alignment alignment, int weight,
                             const QVector<QPair<int, int>> &boldRanges, TextDigits digits)
 {
-    drawPrivateText(painter, area, text, alignment, weight, boldRanges, true, digits);
+    drawPrivateText(painter, area, text, alignment, weight, boldRanges, Placement::Optical, digits);
 }
 
 void drawSegmentPrivateText(QPainter &painter, const QRect &area, const QString &text,
                             Qt::Alignment alignment)
 {
-    drawPrivateText(painter, area, text, alignment, -1, {}, true, TextDigits::Default, true);
+    drawPrivateText(painter, area, text, alignment, -1, {}, Placement::Segment,
+                    TextDigits::Default);
 }
 
-int PrivateTextLabel::textWidth(const QString &value) const
-{
-    return interfaceTextWidth(value, font());
-}
-
-QString PrivateTextLabel::elidedText(const QString &value, int width) const
-{
-    return elideInterfaceText(value, font(), width);
-}
-
-QSize PrivateTextLabel::sizeHint() const
-{
-    return needsPrivateText(text(), font()) ? measurePrivateTextSize(text(), font())
-                                            : QLabel::sizeHint();
-}
-
-QSize PrivateTextLabel::minimumSizeHint() const
-{
-    return needsPrivateText(text(), font()) ? QSize() : QLabel::minimumSizeHint();
-}
-
-void PrivateTextLabel::paintEvent(QPaintEvent *)
-{
-    QPainter painter(this);
-    if (!needsPrivateText(text(), font()) && !(wordWrap() && maximumLines > 0)) {
-        paintLabelText(painter, this);
-        return;
-    }
-    painter.setFont(font());
-    painter.setPen(palette().color(QPalette::WindowText));
-    const auto visual = QStyle::visualAlignment(
-            text().isRightToLeft() ? Qt::RightToLeft : Qt::LeftToRight, alignment());
-    if (wordWrap()) {
-        QVector<QRect> rectangles;
-        drawWrappedInterfaceText(painter, rect(), text(), visual, maximumLines, lineSpacing,
-                                 highlightStyle.isEmpty() ? nullptr : &rectangles);
-        QRegion region;
-        for (const auto &rectangle : rectangles)
-            region += rectangle;
-        if (!highlightStyle.isEmpty())
-            render::paintHighlightMark(painter, rectangles, region, highlightColor, highlightStyle,
-                                       darkTheme(this));
-    } else
-        drawInterfaceText(painter, rect(), text(), visual);
-}
 } // namespace kobalt::ui

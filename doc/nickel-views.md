@@ -82,7 +82,7 @@ Mangled names that a mod resolves with `dlsym`:
 3. `popView(viewOf(c))`, which hides the view and deletes it later.
 4. `prepareView(topController())`. This is how the bars return after a close: Nickel prepares the controller underneath again.
 
-Nickel deletes the controller after a pop. A controller that a mod pushed is destroyed with its view, so the mod must hold it in a `QPointer` and must not delete it.
+Nickel deletes the controller after a pop. A controller that a mod pushed is destroyed with its view, so the mod must hold it in a `QPointer` and must not delete it. The exception is `NickelPage::retire()`: it cancels the deletion of the view and then deletes the controller itself.
 
 `prepareView(c)` returns at once while a `ScopedMainWindowHide` is active. Otherwise it runs:
 
@@ -152,7 +152,7 @@ class PageController : public QObject, public AbstractController { /* ... */ };
 - Nickel's constructor only stores the vtable pointer and clears `m_view`, on fw4 and fw6, so a default constructor matches it and the plugin needs no symbol from libnickel for the class.
 - If one virtual function is declared but not defined, it becomes the key function and the plugin references libnickel's typeinfo. That works on fw4, but on fw6 the plugin then fails to load, because fw6 does not export the typeinfo.
 - On fw6, `push` calls `viewWillAppear` before `loadView`, so the view does not exist yet in that first `viewWillAppear`. On fw4, `loadView` runs first.
-- Nickel deletes the controller with its view. Hold the controller in a `QPointer`, never delete it after a pop, and keep the `destroyed` handlers of the view and its children small: the widget tree is half destroyed when they run.
+- Nickel deletes the controller with its view. Hold the controller in a `QPointer`, never delete it after a pop that also deletes the view, and keep the `destroyed` handlers of the view and its children small: the widget tree is half destroyed when they run.
 - The meaning of `push`'s `bool` argument is not known. `false` works.
 
 ## Status bar and nav footer
@@ -166,6 +166,9 @@ class PageController : public QObject, public AbstractController { /* ... */ };
 
 ## Nickel's reader
 
+- On 4.46.23852 and 6.1.286258, `ReadingController::setVolume` posts a `CPUAllocationEvent` to the application. The controller posts `-1` for the same context on destruction. The CPU allocator manages requests by context. Releasing one request leaves other clients' requests in place.
+  - On 4.38.23852 and 4.46.23852, the reader requests three cores for a book with the stylus enabled and one otherwise. The ARM event occupies 20 bytes and takes a context and a count (4.46.23852 at `0xf91fe0`, release at `0xf909fc`).
+  - On 6.1.286258, the ARM event occupies 36 bytes. The reader requests three cores. Both acquisition and release pass governor value `3` and `false` for disabling CPU idle (`0x179e442` and `0x179d746`).
 - `ReadingViewMixin::showReaderChapter` creates a `ReadingController` and calls `MainWindowController::show(controller)` when `isLocked()` is false. The stack becomes `[library, ReadingView]`, full height, with both bars hidden.
 - The reading menu (`ReadingMenuView`, header and footer) is a page of `ReadingView`'s own `QStackedLayout` in `StackAll` mode. It is not a window.
 - First-use hints are `ConfirmationDialog` children of `MainWindowView`.
@@ -192,7 +195,7 @@ On fw4 and fw6:
 - `currentView()` can lag: just after the power view is pushed it can still return the previous page. Do not use `currentView()` alone to follow these changes.
 - With a PIN set, `PinCodeInputDialog` appears over the power view at wake. After the correct PIN, the dialog hides, the power view is removed and `resumedFromSleep()` is emitted. fw4 emits it twice.
 - `AbstractPowerView` has signals `unlock()` and `unlockTimeout()`.
-- fw6 can suspend a few seconds after the last input, in the library and in the reader. Timers on the GUI thread stop while it is suspended. fw4 suspends only after the sleep view.
+- Nickel can request standby a few seconds after the last input in the library or reader on firmware 4.38.23852, 4.46.23852 and 6.x. This is separate from showing the sleep view. A request alone does not establish that the device entered suspend. GUI timers stop during suspend.
 
 ## Power-off and low battery
 
@@ -201,7 +204,7 @@ On fw4 and fw6:
 
 ## USB
 
-1. `PlugWorkflowManager` emits `usbPlugPermissionRequest` and `connectConfirmationPermissionRequest`.
+1. `PlugWorkflowManager::plugged()` records the charging event and emits `usbPlugPermissionRequest` and `connectConfirmationPermissionRequest`. If no listener refuses, it calls `doPluggedConnection()`, which calls `reject()` on every visible top-level dialog and shows the prompt. With a cable at startup, this happens before Kobalt’s coordinator exists. Disassembly of 4.46.23852 and five firmware 5 and 6 builds shows the same order.
 2. The "Computer detected" `ConfirmationDialog` shows over the current page. The page stays current.
 3. Connect emits `aboutToConnect`, then `aboutToClear`, then pushes the connected screen, a full-screen `DragonQuiltedView`.
 4. Unplug emits `aboutToUnplug`, then `aboutToClear` twice, rebuilds the nav footer and the library, then emits `doneProcessing`.
@@ -262,7 +265,15 @@ On fw4 Nickel's window is `RGB32`, so its paints are fast. On fw6 Kaleido panels
 
 - fw4 (MediaTek, i.MX and Allwinner): the screen image wraps the framebuffer itself. For each dirty rectangle, the compositor finds the topmost visible window that contains it and draws that window and every window above it with `QPainter::drawImage` in `SourceOver` mode, or `RasterOp_NotSource` when the screen's `invert` property is set. It never clears first, so transparent pixels show what the framebuffer held before. Only small top-level windows such as toasts and the keyboard rely on this.
 - fw6 (MediaTek): stock Qt's `QFbScreen::doRedraw` fills each dirty rectangle and draws every window bottom-up in `Source` mode into the screen image. `KoboScreen::doRedraw` then draws the screen image over the framebuffer in `SourceOver` mode. On Kaleido the window's alpha survives into the second step. On Carta the screen image is `RGB32` and the alpha is dropped.
-- The blit functions only issue ioctls: `hwtcon` on MediaTek, `MXCFB_SEND_UPDATE` on i.MX, `Disp::flush` on Allwinner. Grey conversion, colour filter processing and dithering happen in the kernel or the panel.
+- The blit functions only issue ioctls: `hwtcon` on MediaTek, `MXCFB_SEND_UPDATE` on i.MX, `Disp::flush` on Allwinner. Grey conversion, colour filter processing and hardware dithering happen in the kernel or the panel.
+- On 4.38.23852, 4.46.23852 and 6.1.286258, the stock image viewer requests ordered dithering in `ImageView::paintEvent`. `PanningViewMixin` also requests it on entry to and exit from animation mode. The firmware widget attribute is 149 on Qt 5 and 181 on Qt 6. Both map to bit 21. The Qt 5 SDK enum predates two waveform entries.
+- In `ReadingView::eventFilter`, 4.38.23852 checks for image-only content before applying the high quality dithering setting. On 4.46.23852 and 6.1.286258, `renderHybrid` gives text and image rectangles different automatic waveforms. Neither waveform sets the ordered dithering bit by itself.
+- When Nickel defers a redraw, `libkobo` can combine dirty rectangles from several flushes into one `QRegion`. At redraw it submits each rectangle of the resulting region separately. If a text update ends partway down an aligned image, the remaining dithered strip can have a height that is no longer a multiple of 8.
+- On a Libra 2 with 4.38.23852, a dithered i.MX6SLL update of 127 × 85 pixels appeared 3 pixels too high. The same update without dithering, or rounded out to 136 × 88 pixels, appeared in the right place. Kobalt rounds the final dithered rectangles out to 8-pixel blocks within the framebuffer.
+- To verify alignment, refresh an image and adjacent text in the same redraw. Check each final `MXCFB_SEND_UPDATE` ioctl for the rectangle and `dither_mode`. A trace of the original flushes misses any splits made during redraw.
+- On the Clara Colour with 6.1.286258, `hwtcon` passes the last column of the update to the colour renderer as the right boundary. The renderer stops before that column. With `EINK_NORMAL`, both 127 × 85 and aligned 128 × 88 updates left the last column unchanged, with and without dithering. Kobalt extends colour updates one pixel to the right. At the right edge of the screen there is no room to extend the update, so the last column can stay unchanged. The greyscale path (`HWTCON_FLAG_CFA_SKIP`) does not need the extra column.
+- Nickel enables hardware dithering on MediaTek and i.MX6SLL. The Nia uses i.MX6ULL. On 4.38.23852, the sleep view can set Kobo's Qt 5 `QPainter::Dithering` hint when hardware dithering is unavailable. Qt 6.5 on 6.1.286258 lacks that hint.
 - On fw4 MediaTek colour, `KoboScreenMTK::fbIsGray` runs `QImage::isGrayscale` on the store of the window that most recently began painting, to choose the waveform. Kobo added `isGrayscale(QRect, int, int)`. It compares red, green and blue only and never reads alpha.
+- On 6.1.286258, `KoboScreenMTK::initHwtcon` passes automatic image and text requests to `handleAutoWfm`. On colour hardware, `fbIsGray` checks the supplied image with `QImage::isGrayscale(rect, 10, 2)`. Light Auto Text chooses waveform 4 for gray and 11 for colour. Auto Image chooses 2 for gray in light mode, 8 for gray in dark mode and 10 for colour in both modes. Dark Auto Text uses 9 without a pixel check. Explicit waveform requests bypass this choice.
 - `beginPaint` clears the dirty rectangle with `CompositionMode_Clear` before Qt paints.
 - Nickel never reads backing store pixels. `ReadingView::eventFilter` uses the store only to pass hybrid blit rectangles through `IKoboBackingStoreEx`. Screenshots use `QScreen::grabWindow`, which reads the screen image.

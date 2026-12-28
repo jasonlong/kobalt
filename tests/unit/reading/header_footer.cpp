@@ -81,6 +81,15 @@ int main()
     auto lower = fromJson(qt::object({ { "uppercase", false } }), standard);
     require(!lower.uppercase[0] && !lower.uppercase[5],
             "A single uppercase value did not apply to every slot");
+    const auto mixed = fromJson(qt::object({ { "uppercase", qt::array({ true, "invalid", false }) },
+                                             { "align_to_margin", qt::array({ true, true, true }) },
+                                             { "greyscale", qt::array({ false, true }) } }),
+                                a);
+    require(mixed.uppercase[0] && mixed.uppercase[1] && !mixed.uppercase[2] && mixed.uppercase[3]
+                    && mixed.alignToMargin[0] && !mixed.alignToMargin[1] && mixed.alignToMargin[2]
+                    && !mixed.greyscale[0] && mixed.greyscale[1] && !mixed.greyscale[2]
+                    && fromJson(toJson(mixed), standard) == mixed,
+            "Partial slot flags lost defaults or allowed margin alignment in the center");
     const auto partial =
             fromJson(qt::object({ { "top_left", "author" }, { "footer_size", "huge" } }), standard);
     require(partial.slotFields[0] == Field::Author && partial.slotFields[1] == Field::Chapter
@@ -235,8 +244,8 @@ int main()
                                     strings::get("header_footer.page_of").arg(6).arg(20)),
             "Chapter and page is wrong");
     const auto combined = content(Field::ChapterAndPage, values, true);
-    require(combined.chapterTitle == values.chapter.toUpper()
-                    && combined.chapterPosition
+    require(combined.name == values.chapter.toUpper()
+                    && combined.position
                             == strings::get("header_footer.page_of").arg(6).arg(20).toUpper(),
             "Combined chapter parts lost their case or page count");
     auto missingChapter = values;
@@ -287,6 +296,9 @@ int main()
             "Publisher labels must keep their case and leave layout progress alone");
     auto screens = values;
     screens.useScreens = true;
+    require(content(Field::ChapterPage, screens, false).text == chapterPage
+                    && content(Field::ChapterAndPage, screens, true).position == combined.position,
+            "Chapter progress in the reading strips should omit the screen prefix");
     screens.chapterPage = 13;
     require(content(Field::ChapterPagesLeft, screens, false).text
                             == strings::get("header_footer.pages_left")
@@ -347,7 +359,7 @@ int main()
             "An estimated total beside a name needs its mark");
     auto missingTotal = values;
     missingTotal.chapterPages = 0;
-    require(content(Field::ChapterAndPage, missingTotal, false).chapterPosition.isEmpty()
+    require(content(Field::ChapterAndPage, missingTotal, false).position.isEmpty()
                     && content(Field::ChapterAndPage, missingTotal, false).text == values.chapter,
             "An unknown chapter total left a page suffix");
     require(content(Field::TitleAndPage, values, false).text
@@ -355,6 +367,18 @@ int main()
                                .arg(values.title,
                                     strings::get("header_footer.page_of").arg(6).arg(193)),
             "Title and page is wrong");
+    const auto titled = content(Field::TitleAndPage, values, false);
+    require(titled.name == values.title
+                    && titled.position == strings::get("header_footer.page_of").arg(6).arg(193),
+            "Title and page lost its parts, so a long title hides the page count");
+    // The count is embedded from left to right beside a right-to-left name.
+    auto arabic = values;
+    arabic.title = arabic.chapter = QString::fromUtf8("ألف ليلة وليلة");
+    for (const auto field : { Field::TitleAndPage, Field::ChapterAndPage }) {
+        const auto position = content(field, arabic, false).position;
+        require(position.startsWith(QChar(0x202A)) && position.endsWith(QChar(0x202C)),
+                "A page count beside an Arabic name is out of order");
+    }
     require(pageCount(Field::ChapterPage) && pageCount(Field::BookPage)
                     && !pageCount(Field::ChapterAndPage),
             "Only lone page counts keep half spaces");

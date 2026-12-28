@@ -7,6 +7,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QUrlQuery>
 #include <memory>
@@ -121,6 +122,40 @@ void Client::readwiseSessionWork(std::function<bool()> work, Done done)
     });
 }
 
+// Keep only matching metadata, and only for this sync. A later page can
+// disambiguate a middle initial or invalidate an earlier exact match.
+struct Client::SessionBatch
+{
+    struct Book
+    {
+        qint64 id;
+        QString author;
+        bool ebook;
+    };
+
+    QMultiHash<QString, Book> books;
+    QSet<QString> cursors, skipped;
+    QString deferred;
+    bool loaded = false;
+
+    qint64 match(const Session &record) const
+    {
+        qint64 exact = 0, ebook = 0;
+        const auto author = kobalt::readwise::normalized(record.author);
+        const auto editions = books.values(kobalt::readwise::normalized(record.title));
+        for (const auto &book : editions) {
+            if (book.author == author) {
+                if (book.id <= 0 || (exact && exact != book.id))
+                    return 0;
+                exact = book.id;
+            } else if (book.ebook && optionalMiddleInitial(book.author, author)) {
+                ebook = book.id > 0 && (!ebook || ebook == book.id) ? book.id : -1;
+            }
+        }
+        return exact ? exact : qMax<qint64>(0, ebook);
+    }
+};
+
 void Client::syncReadwiseSessions(Done done, int limit)
 {
     if (!readwise() || !signedIn() || busy()) {
@@ -128,22 +163,24 @@ void Client::syncReadwiseSessions(Done done, int limit)
         return;
     }
     readwiseSessionCount_ = 0;
-    readwiseSessionBatch(limit, std::move(done));
+    readwiseSessionBatch(std::make_shared<SessionBatch>(), limit, std::move(done));
 }
 
-void Client::readwiseSessionBatch(int remaining, Done done)
+void Client::readwiseSessionBatch(std::shared_ptr<SessionBatch> batch, int remaining, Done done)
 {
     if (remaining <= 0) {
-        done({});
+        done(batch->deferred);
         return;
     }
     auto record = std::make_shared<Session>();
     auto found = std::make_shared<bool>(false);
     readwiseSessionWork(
-            [directory = profileDirectory(accountPath_), record, found] {
-                return storage::nextReadwiseSession(directory, record.get(), found.get());
+            [directory = profileDirectory(accountPath_), record, found, skipped = batch->skipped] {
+                return storage::nextReadwiseSession(directory, record.get(), found.get(), skipped);
             },
-            [this, record, found, done, remaining](QString error) {
+            [this, batch, record, found, done, remaining](QString error) {
+                if (error.isEmpty() && !*found)
+                    error = batch->deferred;
                 if (!error.isEmpty() || !*found) {
                     done(error);
                     return;
@@ -153,53 +190,75 @@ void Client::readwiseSessionBatch(int remaining, Done done)
                     done(strings::get("readwise.session_account_changed"));
                     return;
                 }
-                const auto completed = [this, remaining, done](QString error) {
+                const auto completed = [this, batch, remaining, done,
+                                        id = record->id](QString error) {
+                    // Reconcile an uncertain POST on later passes. Never resend
+                    // it or hold up other books while confirmation is pending.
+                    if (error == strings::get("readwise.session_unconfirmed")) {
+                        batch->deferred = error;
+                        batch->skipped.insert(id);
+                        return readwiseSessionBatch(batch, remaining - 1, done);
+                    }
                     if (!error.isEmpty()) {
                         done(error);
                         return;
                     }
                     ++readwiseSessionCount_;
-                    readwiseSessionBatch(remaining - 1, done);
+                    readwiseSessionBatch(batch, remaining - 1, done);
                 };
-                if (record->delivery.value("request").isObject())
+                if (record->delivery.value("request").isObject()) {
                     checkReadwiseSession(*record, completed);
+                    return;
+                }
+                const auto resolve = [this, batch, record, remaining, done,
+                                      completed](QString error) {
+                    if (!error.isEmpty()) {
+                        done(error);
+                        return;
+                    }
+                    const auto book = batch->match(*record);
+                    if (!book) {
+                        if (batch->deferred.isEmpty())
+                            batch->deferred = strings::get("readwise.session_no_book");
+                        batch->skipped.insert(record->id);
+                        readwiseSessionBatch(batch, remaining, done);
+                        return;
+                    }
+                    record->delivery["account"] = accountIdentity(key_);
+                    record->delivery["request"] = sessionRequest(*record, book, deviceName());
+                    record->delivery["state"] = QStringLiteral("prepared");
+                    checkReadwiseSession(*record, completed);
+                };
+                if (batch->loaded)
+                    resolve({});
                 else
-                    findReadwiseSessionBook(*record, {}, 0, 0, {}, completed);
+                    fetchSessionBooks(batch, {}, resolve);
             });
 }
 
-void Client::findReadwiseSessionBook(Session record, const QString &cursor, qint64 match,
-                                     qint64 ebookMatch, QSet<QString> cursors, Done done)
+void Client::fetchSessionBooks(std::shared_ptr<SessionBatch> batch, const QString &cursor,
+                               Done done)
 {
     auto path = QStringLiteral("/books/api/v1/books?limit=100");
     if (!cursor.isEmpty())
         path += QStringLiteral("&cursor=") + encoded(cursor);
     transport_.request(
             "GET", path, server_, {}, key_, {},
-            [this, record, match, ebookMatch, cursors, done](int, QJsonObject result,
-                                                             QString error) mutable {
+            [this, batch, done](int, QJsonObject result, QString error) {
                 if (error.isEmpty()
                     && (!result.value("results").isArray()
                         || (!result.value("next").isNull() && !result.value("next").isString())))
                     error = strings::get("kosync.invalid_response");
                 for (const auto &value : result.value("results").toArray()) {
                     const auto book = value.toObject();
-                    if (book.value("status").toString() == "deleted"
-                        || kobalt::readwise::normalized(book.value("title").toString())
-                                != kobalt::readwise::normalized(record.title))
+                    if (book.value("status").toString() == "deleted")
                         continue;
-                    const auto id = qint64(book.value("id").toDouble());
-                    const auto author = book.value("author").toString();
-                    if (kobalt::readwise::normalized(author)
-                        == kobalt::readwise::normalized(record.author)) {
-                        if (id <= 0 || (match && match != id))
-                            error = strings::get("readwise.session_no_book");
-                        match = id;
-                    } else if (book.value("product").toObject().value("format").toString()
-                                       == "ebook"
-                               && optionalMiddleInitial(author, record.author)) {
-                        ebookMatch = id > 0 && (!ebookMatch || ebookMatch == id) ? id : -1;
-                    }
+                    batch->books.insert(
+                            kobalt::readwise::normalized(book.value("title").toString()),
+                            { qint64(book.value("id").toDouble()),
+                              kobalt::readwise::normalized(book.value("author").toString()),
+                              book.value("product").toObject().value("format").toString()
+                                      == "ebook" });
                 }
                 const auto next = result.value("next");
                 if (!error.isEmpty()) {
@@ -211,25 +270,17 @@ void Client::findReadwiseSessionBook(Session record, const QString &cursor, qint
                     const auto cursor = QUrlQuery(url).queryItemValue("cursor");
                     if (url.scheme() != "https" || url.host() != "readwise.io"
                         || url.path() != "/books/api/v1/books" || !url.userInfo().isEmpty()
-                        || cursor.isEmpty() || cursor.size() > 512 || cursors.contains(cursor)
-                        || cursors.size() >= 9) {
+                        || cursor.isEmpty() || cursor.size() > 512
+                        || batch->cursors.contains(cursor)) {
                         done(strings::get("readwise.library_limit"));
                         return;
                     }
-                    cursors.insert(cursor);
-                    findReadwiseSessionBook(record, cursor, match, ebookMatch, cursors, done);
+                    batch->cursors.insert(cursor);
+                    fetchSessionBooks(batch, cursor, done);
                     return;
                 }
-                if (!match && ebookMatch > 0)
-                    match = ebookMatch;
-                if (!match) {
-                    done(strings::get("readwise.session_no_book"));
-                    return;
-                }
-                record.delivery["account"] = accountIdentity(key_);
-                record.delivery["request"] = sessionRequest(record, match, deviceName());
-                record.delivery["state"] = QStringLiteral("prepared");
-                checkReadwiseSession(record, done);
+                batch->loaded = true;
+                done({});
             });
 }
 

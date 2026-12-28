@@ -1,18 +1,27 @@
 #include "reader_ui.h"
+#include "build_info.h"
 #include "input_helpers.h"
 #include "app/about/about_page.h"
+#include "app/about/update_settings_modal.h"
+#include "app/library/book_pages.h"
 #include "app/library/library_view.h"
+#include "app/library/library_settings.h"
 #include "app/about/acknowledgments.h"
 #include "library/arrangement.h"
 #include "library/library_store.h"
-#include "hosts/standalone/canvas.h"
-#include "hosts/standalone/start_screen.h"
-#include "hosts/standalone/window_geometry.h"
+#include "hosts/shared/canvas.h"
+#include "hosts/shared/start_screen.h"
+#include "hosts/shared/window_geometry.h"
+#include "support/diagnostics.h"
+#include "settings/preferences.h"
+#include "model/appearance.h"
 #include "support/strings.h"
 #include "tests/support/host_presentation.h"
-#include "ui/controls/buttons.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/buttons/caption_button.h"
 #include "ui/controls/loading.h"
 #include "ui/dialogs/action_menu.h"
+#include "ui/dialogs/choice_modal.h"
 #include "ui/style/look.h"
 #include "ui/style/metrics.h"
 #include "ui/style/theme.h"
@@ -137,6 +146,83 @@ void ReaderUiTests::libraryPressKeepsBookIdentity()
     pages->grab();
     QTest::mouseRelease(pages, Qt::LeftButton, Qt::NoModifier, row);
     QCOMPARE(opened, (QStringList{ first.key, second.key }));
+
+    // Changing the active folder replaces the old rows immediately, even mid-scan.
+    index.restrictedFolder = "/books";
+    index.books.clear();
+    first.key = "/books/series/one.epub";
+    index.books.insert(first.key, first);
+    view.refresh();
+    QTest::mouseClick(pages, Qt::LeftButton, Qt::NoModifier, row);
+    QCOMPARE(opened.last(), first.key);
+
+    // Count catalogue rebuilds separately from repaints. A scanner update
+    // must cost one rebuild even if several turns arrive before its timeout.
+    QTemporaryDir diagnostics;
+    QVERIFY(diagnostics.isValid());
+    initializeDiagnostics(diagnostics.path(), false);
+    pauseDiagnostics(false);
+    int rebuilds = 0;
+    setDiagnosticObserver([&](const QJsonObject &event) {
+        if (event.value("event") == "operation-start"
+            && event.value("operation") == "library-list-layout")
+            ++rebuilds;
+    });
+    const auto stop = qScopeGuard([] {
+        setDiagnosticObserver({});
+        pauseDiagnostics(true);
+    });
+    view.setScanning(false, 0);
+    index.restrictedFolder.clear();
+    index.books.clear();
+    for (int i = 0; i < 2000; ++i) {
+        library::Book book;
+        book.key = QString::number(i);
+        book.title = QString("Book %1").arg(i);
+        index.books.insert(book.key, book);
+    }
+    view.refresh();
+    auto *counter = view.findChild<QLabel *>("libraryPage");
+    QVERIFY(counter && counter->isVisible());
+    const auto initial = counter->text();
+    QVERIFY(rebuilds > 0);
+    rebuilds = 0;
+    for (int i = 0; i < 12; ++i) {
+        view.pageButton(1);
+        QVERIFY(counter->text() != initial);
+        view.pageButton(-1);
+        QCOMPARE(counter->text(), initial);
+    }
+    QCOMPARE(rebuilds, 0);
+    // A turn uses the displayed snapshot until the scanner signals a change.
+    view.setScanning(true, 2000);
+    view.refresh();
+    view.pageButton(1);
+    const auto kept = index.books.first();
+    index.books.clear();
+    index.books.insert(kept.key, kept);
+    view.pageButton(-1);
+    QCOMPARE(counter->text(), initial);
+    view.setScanning(true, 2001);
+    view.pageButton(1);
+    QCOMPARE(rebuilds, 1);
+    QVERIFY(counter->isVisible());
+    QVERIFY(counter->text() != initial);
+    QTest::mousePress(pages, Qt::LeftButton, Qt::NoModifier, row);
+    view.setScanning(true, 1);
+    view.refresh();
+    view.pageButton(1);
+    QCOMPARE(rebuilds, 2);
+    QVERIFY(!counter->isVisible());
+    pages->grab();
+    const int count = opened.size();
+    QTest::mouseRelease(pages, Qt::LeftButton, Qt::NoModifier, row);
+    QCOMPARE(opened.size(), count);
+}
+
+static void enableLibrarySettings(library::LibraryView &view)
+{
+    view.createSettings = [&view] { return new library::LibrarySettings(view, {}, {}, {}); };
 }
 
 // Checks the Library action buttons and More menu: frames, labels in each state, icons, accessible names, dismissal and callbacks.
@@ -152,6 +238,7 @@ void ReaderUiTests::libraryActionButtons()
     ui::setDensity(ppi);
     library::Index index;
     library::LibraryView view(index, {});
+    enableLibrarySettings(view);
     view.resize(ui::px(1072), ui::px(1448));
     view.setDark(dark);
     view.show();
@@ -167,7 +254,7 @@ void ReaderUiTests::libraryActionButtons()
         QVERIFY(button->isVisible());
         QCoreApplication::processEvents();
         const auto image = button->grab().toImage();
-        // Standalone actions have a complete frame, unlike footer cells.
+        // Separate actions have a complete frame, unlike footer cells.
         const QColor border(ui::themeColors(dark).outline);
         QCOMPARE(image.pixelColor(0, image.height() / 2), border);
         QCOMPARE(image.pixelColor(image.width() - 1, image.height() / 2), border);
@@ -205,6 +292,8 @@ void ReaderUiTests::libraryActionButtons()
     };
     QCoreApplication::processEvents();
     capture("empty");
+    QCOMPARE(view.findChild<QPushButton *>("libraryChooseFolder")->text(),
+             strings::get("library.add_folder"));
     checkButton("libraryChooseFolder", false);
     checkButton("libraryOpenBook", true);
     QVERIFY(!view.findChild<QPushButton *>("libraryLeave"));
@@ -253,6 +342,19 @@ void ReaderUiTests::libraryActionButtons()
         QCOMPARE(labeled.copy(0, 0, labelLeft, row->height()),
                  blank.copy(0, 0, labelLeft, row->height()));
     }
+    // A descender must not move the rest of the label above the icon.
+    auto *settings = menu->action("libraryMoreSettings");
+    QVERIFY(settings && settings->isVisible());
+    const auto image = settings->grab().toImage();
+    const int left = ui::metrics::chrome::inset + ui::metrics::control::iconSize
+            + ui::metrics::chrome::selectorGap;
+    QRect initial;
+    for (int y = settings->height() / 4; y < 3 * settings->height() / 4; ++y)
+        for (int x = left; x < left + ui::metrics::chrome::labelText / 2; ++x)
+            if (qAbs(qGray(image.pixel(x, y)) - paper.red()) > 96)
+                initial |= QRect(x, y, 1, 1);
+    QVERIFY(!initial.isEmpty());
+    QVERIFY(qAbs(initial.top() + initial.bottom() + 1 - settings->height()) <= 3);
     capture("more");
     QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier,
                       QPoint(ui::px(8), view.height() - ui::px(8)));
@@ -269,21 +371,174 @@ void ReaderUiTests::libraryActionButtons()
     QVERIFY(!menu->isVisible());
     capture("folders");
     checkButton("libraryFoldersAdd", true);
+    auto *scan = view.findChild<QPushButton *>("libraryFoldersRescan");
+    QCOMPARE(scan->text(), strings::get("library.check_books"));
     checkButton("libraryFoldersRescan", false);
     QTRY_COMPARE(added, 2);
     QCOMPARE(rescanned, 1);
+    index.books.clear();
+    view.refresh();
+    QVERIFY(!scan->isVisible());
+    index.folders.append(library::Folder{ "/books", "Books" });
+    view.refresh();
+    QVERIFY(scan->isVisible());
+    QCOMPARE(scan->text(), strings::get("library.rescan"));
+    view.findChild<QPushButton *>("libraryFoldersBack")->click();
+
+    // The question and explanation share a header that cannot be paged.
+    view.resize(ui::px(1480), ui::px(720));
+    book.folder = "/books";
+    book.title = QString("The Lantern Keeper and the Forgotten Shore ").repeated(30);
+    index.books.insert(book.key, book);
+    view.refresh();
+    auto *pages = dynamic_cast<library::BookPages *>(view.findChild<QWidget *>("libraryPages"));
+    QVERIFY(pages);
+    pages->holdRequested(book.key);
+    auto *remove = view.findChild<QPushButton *>("libraryBookMenuRemove");
+    QVERIFY(remove);
+    remove->click();
+    auto *confirm = view.findChild<QPushButton *>("libraryRemoveConfirm");
+    QVERIFY(confirm);
+    auto *modal = dynamic_cast<ui::ChoiceModal *>(confirm->parentWidget()->parentWidget());
+    QVERIFY(modal && modal->isVisible());
+    capture("remove-long-title");
+    QVERIFY(modal->titleLabel()->text().contains("The Lantern Keeper"));
+    for (auto *button : { modal->secondaryButton(), modal->primaryButton() }) {
+        const QRect bounds(button->mapTo(modal, QPoint()), button->size());
+        QVERIFY(button->isVisible());
+        QVERIFY2(modal->rect().contains(bounds),
+                 qPrintable(QString("%1 spans %2..%3 on a %4 px overlay")
+                                    .arg(button->objectName())
+                                    .arg(bounds.top())
+                                    .arg(bounds.bottom())
+                                    .arg(modal->height())));
+    }
+}
+
+void ReaderUiTests::librarySettingsCaptions()
+{
+    library::Index index;
+    library::LibraryView view(index, {});
+    enableLibrarySettings(view);
+    view.setReaderPreferences({ { "slightly_larger_text", true }, { "default_font_face", "" } });
+    view.resize(1072, 1448);
+    view.show();
+    const auto click = [&](const char *name) {
+        auto *button = view.findChild<QAbstractButton *>(name);
+        QVERIFY2(button && button->isVisible(), name);
+        button->click();
+    };
+    click("libraryMore");
+    click("libraryMoreSettings");
+    auto *size =
+            dynamic_cast<ui::CaptionButton *>(view.findChild<QPushButton *>("settingsTextSize"));
+    QVERIFY(size && size->caption().contains("115"));
+    click("settingsSystem");
+    auto *sleep =
+            dynamic_cast<ui::CaptionButton *>(view.findChild<QPushButton *>("settingsSleepScreen"));
+    QVERIFY(sleep && !sleep->isEnabled());
+    QCOMPARE(sleep->caption(), strings::get("settings.unsupported_caption"));
+    click("settingsTheming");
+    auto *dictionary = dynamic_cast<ui::CaptionButton *>(
+            view.findChild<QPushButton *>("settingsDictionaryFont"));
+    QVERIFY(dictionary);
+    QCOMPARE(dictionary->typefacePreview(), QString(defaultFontFace));
+    QVERIFY(view.dismiss());
+    auto *settings =
+            dynamic_cast<library::LibrarySettings *>(view.findChild<QWidget *>("librarySettings"));
+    QVERIFY(settings);
+    QJsonObject saved;
+    settings->save = [&](const QJsonObject &, const QJsonObject &next,
+                         std::function<void(bool)> done) {
+        saved = next;
+        done(true);
+    };
+    click("settingsDefaults");
+    click("settingsRestoreDefaults");
+    click("settingsConfirmDefaults");
+    click("settingsClose");
+    QVERIFY(!saved.isEmpty());
+    QVERIFY(!saved.contains("slightly_larger_text"));
+    QVERIFY(!saved.contains(appearance::interfaceTextSizeKey));
+}
+
+// A trial has no channel picker. Scheduling a check leaves the regular channel alone.
+void ReaderUiTests::libraryTrialUpdates()
+{
+    library::Index index;
+    library::LibraryView view(index, {});
+    enableLibrarySettings(view);
+    QJsonObject preferences{ { "update_channel", "beta" } };
+    view.updatePreference = updatePreferencesFor(
+            [&] { return preferences; },
+            [&](QString key, QJsonValue value) { preferences.insert(key, value); });
+    view.updatePreference.trial = true;
+    int checked = 0;
+    view.checkForUpdate = [&](UpdateChannel channel, UpdateCheckMode mode, UpdateOffer offer) {
+        QCOMPARE(channel, UpdateChannel::Trial);
+        QCOMPARE(mode, UpdateCheckMode::Manual);
+        ++checked;
+        offer(QStringLiteral("Current"), {});
+    };
+    view.resize(1072, 1448);
+    view.show();
+    const auto click = [&](const char *name) {
+        auto *button = view.findChild<QAbstractButton *>(name);
+        QVERIFY2(button && button->isVisible(), name);
+        button->click();
+    };
+    click("libraryMore");
+    click("libraryMoreSettings");
+    click("settingsAbout");
+    auto *badge = view.findChild<QLabel *>("aboutOtaTrial");
+    QVERIFY(badge && badge->isVisible());
+    QCOMPARE(badge->text(), QStringLiteral("OTA TRIAL"));
+    click("manageUpdates");
+    QVERIFY(!view.findChild<QWidget *>("updateChannels"));
+    auto *channel = view.findChild<QWidget *>("trialChannel");
+    QVERIFY(channel && channel->isVisible()
+            && channel->testAttribute(Qt::WA_TransparentForMouseEvents));
+    click("automaticUpdateChecks");
+    click("automaticUpdatesDaily");
+    QVERIFY(view.updatePreference.automatic());
+    click("checkForUpdate");
+    QCOMPARE(checked, 1);
+    QCOMPARE(preferences.value("update_channel").toString(), QStringLiteral("beta"));
 }
 
 void ReaderUiTests::libraryUpdateSettings()
 {
+    const auto channel = [](const QString &version, const QString &saved = {}) {
+        QJsonObject settings;
+        if (!saved.isNull())
+            settings.insert("update_channel", saved);
+        return updateChannelFromPreferences(settings, version);
+    };
+    QCOMPARE(channel("v1.0-beta.12"), UpdateChannel::Beta);
+    QCOMPARE(channel("v1.0-RC.1"), UpdateChannel::Stable);
+    QCOMPARE(channel("v1.0-RC.1", "unknown"), UpdateChannel::Stable);
+    QCOMPARE(channel("v1.0-RC.1", "beta"), UpdateChannel::Beta);
+    QCOMPARE(channel("v1.0-RC.1", "nightly"), UpdateChannel::Nightly);
+    QCOMPARE(channel("v1.0-nightly.1992"), UpdateChannel::Beta);
+    QCOMPARE(channel("v1.0"), UpdateChannel::Stable);
+    QCOMPARE(channel("v1.0.1", "unknown"), UpdateChannel::Stable);
+    QCOMPARE(channel("v1.0", "beta"), UpdateChannel::Beta);
+    QCOMPARE(channel("v1.0", "nightly"), UpdateChannel::Nightly);
+    QCOMPARE(channel("v1.0-RC.1", "stable"), UpdateChannel::Stable);
+    QCOMPARE(channel("v1.1-RC.1"), UpdateChannel::Stable);
+    QCOMPARE(channel("v1.1-beta.1"), UpdateChannel::Beta);
+    QCOMPARE(channel("v1.1-RC.1", "stable"), UpdateChannel::Stable);
+
     library::Index index;
     library::LibraryView view(index, {});
+    enableLibrarySettings(view);
     int installed = 0;
     int checked = 0;
     QJsonObject preferences;
     view.updatePreference = updatePreferencesFor(
             [&] { return preferences; },
             [&](QString key, QJsonValue value) { preferences.insert(key, value); });
+    QVERIFY(!view.updatePreference.automatic());
     view.checkForUpdate = [&](UpdateChannel channel, UpdateCheckMode mode, UpdateOffer offer) {
         QCOMPARE(channel, UpdateChannel::Nightly);
         QCOMPARE(mode, UpdateCheckMode::Manual);
@@ -296,6 +551,7 @@ void ReaderUiTests::libraryUpdateSettings()
     auto *menu = dynamic_cast<ui::ActionMenu *>(view.findChild<QWidget *>("libraryMoreSheet"));
     QVERIFY(menu);
     menu->actions().last()->click();
+    view.findChild<QPushButton *>("settingsAbout")->click();
     auto *manage = view.findChild<QPushButton *>("manageUpdates");
     QVERIFY(manage);
     manage->click();
@@ -306,6 +562,13 @@ void ReaderUiTests::libraryUpdateSettings()
         QVERIFY2(button && button->isVisible(), name);
         button->click();
     };
+    click("updateChannels");
+    const bool stable = view.updatePreference.read() == UpdateChannel::Stable;
+    auto *selected = modal->findChild<QAbstractButton *>(stable ? "updateStable" : "updateBeta");
+    QVERIFY(selected && selected->isChecked());
+    click(stable ? "updateStable" : "updateBeta");
+    QCOMPARE(preferences.value("update_channel").toString(),
+             stable ? QString("stable") : QString("beta"));
     click("updateChannels");
     click("updateNightly");
     QCOMPARE(preferences.value("update_channel").toString(), QStringLiteral("nightly"));
@@ -333,24 +596,29 @@ void ReaderUiTests::libraryAbout()
         const auto resetScale = qScopeGuard([] { ui::setLargeText(1); });
         library::Index index;
         library::LibraryView view(index, {});
+        enableLibrarySettings(view);
         view.setDark(dark);
         view.resize(ui::px(1072), ui::px(1448));
         view.show();
         int opened = 0;
         view.openBook = [&](const QString &) { ++opened; };
         view.openFile = [&] { ++opened; };
+        if (dark)
+            view.providerIds = QStringList{ "cbz", "example.reader", "zeta" };
         const auto showAbout = [&] {
             view.findChild<QPushButton *>("libraryMore")->click();
             auto *menu =
                     dynamic_cast<ui::ActionMenu *>(view.findChild<QWidget *>("libraryMoreSheet"));
             QVERIFY(menu);
-            QCOMPARE(menu->actions().last()->objectName(), QString("libraryMoreAbout"));
-            QCOMPARE(menu->actions().last()->accessibleName(), strings::get("library.about"));
+            QVERIFY(!menu->action("libraryMoreAbout"));
+            QCOMPARE(menu->actions().last()->objectName(), QString("libraryMoreSettings"));
+            QCOMPARE(menu->actions().last()->accessibleName(), strings::get("settings.title"));
             menu->actions().last()->click();
             QVERIFY(!menu->isVisible());
+            view.findChild<QPushButton *>("settingsAbout")->click();
         };
         showAbout();
-        auto *about = view.findChild<QWidget *>("libraryAbout");
+        auto *about = view.findChild<QWidget *>("librarySettings");
         QVERIFY(about && about->isVisible());
         const auto captureDirectory = qEnvironmentVariable("KOBALT_CAPTURE_MODALS");
         if (!captureDirectory.isEmpty() && scale == 1 && ppi == 300) {
@@ -361,6 +629,34 @@ void ReaderUiTests::libraryAbout()
         QWidget referenceHost;
         ui::styleRoot(&referenceHost);
         AboutPage reference(&referenceHost);
+        QVERIFY(!reference.findChild<QWidget *>("aboutProvidersHeading"));
+        QVERIFY(!reference.findChild<QWidget *>("aboutProvidersBottom"));
+        const auto *heading = about->findChild<QLabel *>("aboutProvidersHeading");
+        QCOMPARE(bool(heading), dark);
+        QCOMPARE(bool(about->findChild<QWidget *>("aboutProvidersBottom")), dark);
+        QStringList lines;
+        for (auto *line : about->findChildren<QLabel *>("aboutProviderIds"))
+            lines.append(line->text());
+        QCOMPARE(lines.join(" · "), view.providerIds.join(" · "));
+        if (heading)
+            QCOMPARE(heading->text(), strings::get("about.providers"));
+        const auto version = about->findChild<QLabel *>("aboutVersion")->text();
+        QVERIFY(!version.contains("(nightly "));
+        if (kobaltCommit[0] != '\0' && kobaltBuildNumber[0] != '\0') {
+            auto *details = about->findChild<QLabel *>("aboutCommit");
+            QVERIFY(details);
+            QCOMPARE(details->text(),
+                     QString::fromLatin1(kobaltCommit) + (KOBALT_COMMIT_MODIFIED ? "* · " : " · ")
+                             + strings::get("about.build_number")
+                                       .arg(QString::fromLatin1(kobaltBuildNumber)));
+        }
+        AboutPage longId(&referenceHost, {}, { QString(96, 'a') });
+        QString displayed;
+        for (auto *line : longId.findChildren<QLabel *>("aboutProviderIds")) {
+            QVERIFY(line->sizeHint().width() <= ui::metrics::about::ruleWidth);
+            displayed += line->text();
+        }
+        QCOMPARE(displayed, QString(96, 'a'));
         reference.ensurePolished();
         for (const auto *name : { "aboutVersion", "aboutPlatform", "aboutCommit" }) {
             auto *shown = about->findChild<QLabel *>(name);
@@ -378,41 +674,23 @@ void ReaderUiTests::libraryAbout()
             QVERIFY2(hit && (hit == about || about->isAncestorOf(hit)),
                      "About must remain above the empty Library after resizing");
             QCOMPARE(about->palette().color(QPalette::Window), QColor(ui::themeColors(dark).paper));
-            auto *back = about->findChild<QPushButton *>("libraryAboutBack");
-            QVERIFY(about->rect().contains(back->geometry()));
-            auto *title = about->findChild<QWidget *>("libraryAboutTitle");
-            QVERIFY(title);
-            const auto inkCenter = [dark](const QImage &image) {
-                int top = image.height(), bottom = -1;
-                const int paper = dark ? 0 : 255;
-                for (int y = 0; y < image.height(); ++y)
-                    for (int x = 0; x < image.width(); ++x)
-                        if (qAbs(qGray(image.pixel(x, y)) - paper) > 96) {
-                            top = qMin(top, y);
-                            bottom = qMax(bottom, y);
-                        }
-                return (top + bottom) / 2.0;
-            };
-            const auto arrow = back->grab().toImage();
-            // Ignore the Back cell's trailing vertical divider.
-            const auto arrowInk = arrow.copy(0, 0, arrow.width() - ui::px(8), arrow.height());
-            const qreal centerDifference =
-                    qAbs(inkCenter(title->grab().toImage()) - inkCenter(arrowInk));
-            QVERIFY2(centerDifference <= ui::px(2),
-                     qPrintable(QString("Title/arrow ink centers differ by %1 pixels")
-                                        .arg(centerDifference)));
             auto *body = about->findChild<QWidget *>("about");
             QVERIFY(body);
-            auto *clip = body->parentWidget();
+            auto *clip = about->findChild<QWidget *>("settingsPageClip");
+            QVERIFY(clip);
             const auto exposed = [clip](QWidget *widget) {
                 return clip->rect().contains(QRect(widget->mapTo(clip, QPoint()), widget->size()));
             };
-            auto *next = about->findChild<QPushButton *>("libraryAboutNext");
-            auto *previous = about->findChild<QPushButton *>("libraryAboutPrevious");
+            auto *next = about->findChild<QPushButton *>("settingsOptionsNext");
+            auto *previous = about->findChild<QPushButton *>("settingsOptionsPrevious");
             while (previous->isVisible() && previous->isEnabled())
                 previous->click();
             bool versionSeen = false, commitSeen = false, actionSeen = false, buildSeen = false;
+            bool providersSeen = !heading;
             for (int turns = 0; turns < 20; ++turns) {
+                if (heading)
+                    providersSeen |= exposed(about->findChild<QWidget *>("aboutProvidersHeading"))
+                            && exposed(about->findChild<QWidget *>("aboutProviderIds"));
                 versionSeen |= exposed(about->findChild<QWidget *>("aboutVersion"));
                 commitSeen |= exposed(about->findChild<QWidget *>("aboutCommit"));
                 actionSeen |= exposed(about->findChild<QWidget *>("openAcknowledgments"));
@@ -423,7 +701,7 @@ void ReaderUiTests::libraryAbout()
                 view.pageButton(1);
             }
             QVERIFY2(
-                    versionSeen && commitSeen && actionSeen && buildSeen,
+                    versionSeen && commitSeen && actionSeen && buildSeen && providersSeen,
                     qPrintable(
                             QString("%1x%2 scale %3: version %4, commit %5, action %6; body %7x%8, clip %9x%10")
                                     .arg(size.width())
@@ -437,44 +715,38 @@ void ReaderUiTests::libraryAbout()
                                     .arg(clip->width())
                                     .arg(clip->height())));
         }
-        auto *acknowledgments =
-                dynamic_cast<Acknowledgments *>(about->findChild<QWidget *>("acknowledgments"));
-        QVERIFY(acknowledgments);
         view.resize(ui::px(1072), ui::px(1448));
         QCoreApplication::processEvents();
-        showAbout();
         about->findChild<QPushButton *>("openAcknowledgments")->click();
+        auto *acknowledgments = about->findChild<QWidget *>("acknowledgments");
+        QVERIFY(acknowledgments);
         QVERIFY(acknowledgments->isVisible());
         view.resize(ui::px(1000), ui::px(600));
         QCoreApplication::processEvents();
-        auto *hint = about->findChild<QWidget *>("libraryAboutContinuationHint");
-        QVERIFY(hint && hint->isVisible());
-        const auto creditsFrame = about->grab().toImage();
-        hint->hide();
-        QCOMPARE(about->grab().toImage(), creditsFrame);
         acknowledgments->findChild<QPushButton *>("acknowledgment0")->click();
         QVERIFY(acknowledgments->findChild<QWidget *>("licenseText")->isVisible());
         view.resize(ui::px(1072), ui::px(1448));
         QCoreApplication::processEvents();
         view.resize(ui::px(1000), ui::px(600));
         QCoreApplication::processEvents();
-        QVERIFY(hint->isVisible());
-        const auto licenseFrame = about->grab().toImage();
-        hint->hide();
-        QCOMPARE(about->grab().toImage(), licenseFrame);
         QVERIFY(view.dismiss());
         QVERIFY(acknowledgments->isVisible());
         QVERIFY(!acknowledgments->findChild<QWidget *>("licenseText")->isVisible());
         QVERIFY(view.dismiss());
         QVERIFY(!acknowledgments->isVisible());
         QVERIFY(about->isVisible());
+        QVERIFY(about->findChild<QPushButton *>("settingsBack")->isVisible());
+        QVERIFY(view.dismiss());
+        QVERIFY(about->findChild<QPushButton *>("settingsAbout")->isVisible());
         QVERIFY(view.dismiss());
         QVERIFY(!about->isVisible());
         QVERIFY(!view.dismiss());
         QCOMPARE(opened, 0);
         QVERIFY(index.books.isEmpty() && index.folders.isEmpty());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         showAbout();
-        about->findChild<QPushButton *>("libraryAboutBack")->click();
+        about = view.findChild<QWidget *>("librarySettings");
+        about->findChild<QPushButton *>("settingsClose")->click();
         QVERIFY(!about->isVisible());
     }
 }
@@ -553,7 +825,7 @@ void ReaderUiTests::libraryListFillsPage()
     view.resize(ui::px(1480), ui::px(720));
     QCoreApplication::processEvents();
     QCOMPARE(counter->text(), strings::get("navigation.page_count").arg(1).arg(10));
-    const auto sorted = library::arrange(index, { index.settings.sort, false, {} });
+    const auto sorted = library::arrange(index, { index.settings.sort, library::Filter::All, {} });
     for (int page = 0; page < 2; ++page) {
         for (int i = 0; i < 4; ++i) {
             opened.clear();
@@ -604,7 +876,7 @@ void ReaderUiTests::libraryThemeSurface()
     host.setPalette(ui::readerPalette(host.palette(), !dark));
     host.resize(600, 800);
     host.setContentsMargins(0, 60, 0, 40);
-    standalone::StartScreen start(test::makeHostPresentation, store, {}, &host);
+    shell::StartScreen start(test::makeHostPresentation, store, {}, &host);
     start.setGeometry(host.contentsRect());
     host.show();
     start.show();
@@ -639,8 +911,8 @@ void ReaderUiTests::libraryCanvasChildUpdates()
         ++calls;
         return current;
     };
-    standalone::deferChildUpdateRepair(&host, pending, resolve);
-    standalone::deferChildUpdateRepair(&host, pending, resolve);
+    shell::deferChildUpdateRepair(&host, pending, resolve);
+    shell::deferChildUpdateRepair(&host, pending, resolve);
     QVERIFY(pending);
     QCOMPARE(calls, 0);
     current = &replacement;
@@ -651,7 +923,7 @@ void ReaderUiTests::libraryCanvasChildUpdates()
     QVERIFY(!disabled.updatesEnabled() && !nested.updatesEnabled());
 
     current = nullptr;
-    standalone::deferChildUpdateRepair(&host, pending, resolve);
+    shell::deferChildUpdateRepair(&host, pending, resolve);
     QTRY_VERIFY(!pending);
     QCOMPARE(calls, 2);
 }
@@ -674,8 +946,8 @@ void ReaderUiTests::libraryCanvasFollowsViewport()
     window.setWindowFlag(Qt::ExpandedClientAreaHint);
     auto *layout = new QStackedLayout(&window);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto *start = new standalone::StartScreen(test::makeHostPresentation, store, {}, nullptr, {},
-                                              QGraphicsItem::NoCache);
+    auto *start = new shell::StartScreen(test::makeHostPresentation, store, {}, nullptr, {},
+                                         QGraphicsItem::NoCache);
     start->setDark(dark);
     start->setLibrarySystemBarBorders(true);
     layout->addWidget(start);
@@ -693,7 +965,7 @@ void ReaderUiTests::libraryCanvasFollowsViewport()
         const int side = pixels.width() > pixels.height() ? 84 : 0;
         const bool rightCutout = side && pixels.width() == 600;
         const QMargins safePixels(rightCutout ? 0 : side, 84, rightCutout ? side : 0, 78);
-        standalone::fitWindowToSurface(window, pixels, safePixels);
+        shell::fitWindowToSurface(window, pixels, safePixels);
         const auto ratio = window.devicePixelRatioF();
         QCOMPARE(window.size(),
                  QSize(qRound(pixels.width() / ratio), qRound(pixels.height() / ratio)));
@@ -701,10 +973,10 @@ void ReaderUiTests::libraryCanvasFollowsViewport()
                  QMargins(qCeil(side / ratio), qCeil(84 / ratio), qCeil(side / ratio),
                           qCeil(78 / ratio)));
         QVERIFY(!window.testAttribute(Qt::WA_ContentsMarginsRespectsSafeArea));
-        QVERIFY(standalone::contentFitsSurface(window, pixels - QSize(2 * side, 84 + 78)));
-        QVERIFY(!standalone::contentFitsSurface(window, pixels));
+        QVERIFY(shell::contentFitsSurface(window, pixels - QSize(2 * side, 84 + 78)));
+        QVERIFY(!shell::contentFitsSurface(window, pixels));
         QWidget readerWindow;
-        standalone::fitWindowToSurface(readerWindow, pixels, QMargins(side, 0, side, 0));
+        shell::fitWindowToSurface(readerWindow, pixels, QMargins(side, 0, side, 0));
         QCOMPARE(window.contentsRect().left(), readerWindow.contentsRect().left());
         QCOMPARE(window.contentsRect().right(), readerWindow.contentsRect().right());
         QCoreApplication::processEvents();
@@ -750,17 +1022,17 @@ void ReaderUiTests::libraryCanvasFollowsViewport()
     // Insets change when entering/leaving a book even if surface size stays
     // the same. Cold launch must reserve them without a fullscreen toggle.
     const auto pixels = QSize(1264, 1680);
-    standalone::fitWindowToSurface(window, pixels, {});
+    shell::fitWindowToSurface(window, pixels, {});
     QCOMPARE(window.contentsMargins(), QMargins());
     QCoreApplication::processEvents();
     QCOMPARE(start->geometry(), window.rect());
-    standalone::fitWindowToSurface(window, pixels, QMargins(0, 84, 0, 78));
+    shell::fitWindowToSurface(window, pixels, QMargins(0, 84, 0, 78));
     QCoreApplication::processEvents();
     QCOMPARE(start->geometry(), window.contentsRect());
     QVERIFY(start->y() > 0);
     const auto previous = window.size();
-    standalone::fitWindowToSurface(window, QSize(0, 1680));
-    standalone::fitWindowToSurface(window, QSize(-1, -1));
+    shell::fitWindowToSurface(window, QSize(0, 1680));
+    shell::fitWindowToSurface(window, QSize(-1, -1));
     QCOMPARE(window.size(), previous);
     start->showOpening();
     QVERIFY(!canvas->isVisible());
@@ -829,6 +1101,44 @@ void ReaderUiTests::libraryOnboardingLayout()
     }
 }
 
+// A book whose file is gone is labelled in both views and can still be opened or removed.
+void ReaderUiTests::libraryUnavailableBook()
+{
+    ui::setDensity(300);
+    library::Index index;
+    library::Book book;
+    book.key = "/stick/book.epub";
+    book.title = "Invented River";
+    book.author = "A. Writer";
+    book.opened = 1;
+    book.percent = 40;
+    index.books.insert(book.key, book);
+    const auto capture = qEnvironmentVariable("KOBALT_CAPTURE_MODALS");
+    for (const auto mode : { library::View::List, library::View::Grid }) {
+        index.settings.view = mode;
+        QImage images[2];
+        for (const bool unavailable : { false, true }) {
+            index.books[book.key].unavailable = unavailable;
+            library::LibraryView view(index, {});
+            view.resize(ui::px(1072), ui::px(1448));
+            view.show();
+            auto *pages = view.findChild<QWidget *>("libraryPages");
+            QVERIFY(pages && pages->isVisible());
+            images[unavailable] = pages->grab().toImage();
+            if (unavailable && !capture.isEmpty())
+                QVERIFY(view.grab().save(capture
+                                         + (mode == library::View::List
+                                                    ? "/library-unavailable-list.png"
+                                                    : "/library-unavailable-grid.png")));
+        }
+        QVERIFY(images[0] != images[1]);
+    }
+    index.books[book.key].unavailable = true;
+    const QWidget theme;
+    const auto header = library::BookPages::menuHeader(index.books[book.key], {}, &theme);
+    QVERIFY(header.caption.contains(strings::get("library.status_unavailable")));
+}
+
 // Checks that the scan caption never overlaps the six-square indicator or its trailing gap.
 void ReaderUiTests::libraryScanCaption_data()
 {
@@ -854,6 +1164,14 @@ void ReaderUiTests::libraryScanCaption()
     QTRY_VERIFY(progress->isVisible() && sort->isVisible());
     const auto image = sort->grab().toImage();
     const QColor paper = dark ? Qt::black : Qt::white;
+    // The scan caption is enough while the first rows are still pending.
+    // The grid paints its own empty-folder message outside the onboarding panel.
+    auto *pages = view.findChild<QWidget *>("libraryPages");
+    QVERIFY(pages && pages->isVisible());
+    const auto grid = pages->grab().toImage();
+    auto blank = grid;
+    blank.fill(paper);
+    QVERIFY(grid == blank);
     // Render the caption without its sibling indicator. The indicator and
     // the padding after it must contain no caption pixels in any frame.
     const int right = progress->geometry().right() + ui::px(24);
@@ -868,6 +1186,7 @@ void ReaderUiTests::libraryScanCaption()
     QVERIFY(inkAfter > 20);
     view.setScanning(false, 99);
     QVERIFY(!progress->isVisible());
+    QVERIFY(pages->grab().toImage() != blank);
     const auto directory = qEnvironmentVariable("KOBALT_CAPTURE_MODALS");
     if (!directory.isEmpty()) {
         view.setScanning(true, 99);

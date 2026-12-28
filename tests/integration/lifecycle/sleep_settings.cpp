@@ -1,3 +1,4 @@
+#include "ui/controls/buttons/caption_button.h"
 #include "suite.h"
 #include "fixture.h"
 #include "render/sleep_paint.h"
@@ -204,6 +205,19 @@ void ReaderLifecycleTests::sleepNativePreviewFollowsSettings()
     }
 }
 
+static bool closeSleepSettings(Canvas &canvas, ReaderFixture &host)
+{
+    auto *window = host.window();
+    if (!click(canvas, window->findChild<QPushButton *>("sleepGalleryClose"))
+        || !QTest::qWaitFor([&] { return !window->findChild<QWidget *>("sleepGallery"); })
+        || !click(canvas, window->findChild<QPushButton *>("settingsClose")))
+        return false;
+    return QTest::qWaitFor([&] {
+        auto *panel = window->findChild<QWidget *>("settingsPanel");
+        return !panel || !panel->isVisible();
+    });
+}
+
 void ReaderLifecycleTests::sleepSettingsShowWhereToAddPngs()
 {
     QTemporaryDir directory;
@@ -247,18 +261,16 @@ void ReaderLifecycleTests::sleepSettingsShowWhereToAddPngs()
     auto *follow = gallery->findChild<QPushButton *>("sleepFollowOrientation");
     QVERIFY(follow);
     QVERIFY(click(canvas, follow));
-    QTRY_COMPARE(
-            storage::readPreferences(paths.preferences()).object.value(sleep::followOrientationKey),
-            QJsonValue(false));
+    QVERIFY(!storage::readPreferences(paths.preferences())
+                     .object.contains(sleep::followOrientationKey));
     auto *notice = gallery->findChild<QWidget *>("sleepOrientationNotice");
     QTRY_VERIFY(notice && notice->isVisible());
     auto *noticeText = notice->findChild<QLabel *>("buttonFeedbackText");
     QVERIFY(noticeText);
     QCOMPARE(noticeText->text(), strings::get("sleep.rotation_disabled"));
     QVERIFY(click(canvas, follow));
-    QTRY_COMPARE(
-            storage::readPreferences(paths.preferences()).object.value(sleep::followOrientationKey),
-            QJsonValue(true));
+    QVERIFY(!storage::readPreferences(paths.preferences())
+                     .object.contains(sleep::followOrientationKey));
     QTRY_COMPARE(noticeText->text(), strings::get("sleep.rotation_enabled"));
 
     auto *counter = gallery->findChild<QLabel *>("sleepGalleryPage");
@@ -297,6 +309,9 @@ void ReaderLifecycleTests::sleepSettingsShowWhereToAddPngs()
     const auto text = strings::get("settings.sleep_overlay_description");
     QVERIFY(text.contains(".adds/kobalt/screensaver"));
     QVERIFY(text.contains(".adds/screensaver"));
+    auto *hint = help->findChild<QLabel *>("sleepOverlayHelpHint");
+    QVERIFY(hint && hint->isVisible());
+    QCOMPARE(hint->text(), text);
     if (!capture.isEmpty())
         QVERIFY(host.window()->grab().save(capture + "/sleep-overlay-help.png"));
     // The card has no other action, so its button closes it. A tap on the
@@ -317,6 +332,71 @@ void ReaderLifecycleTests::sleepSettingsShowWhereToAddPngs()
     QVERIFY(clickAt(canvas, help->mapTo(canvas.surface(), QPoint(help->width() / 2, 4))));
     QTRY_VERIFY(!host.window()->findChild<QWidget *>("sleepOverlayHelpPopup"));
     QVERIFY(gallery->isVisible());
+    QVERIFY(closeSleepSettings(canvas, host));
+    QCOMPARE(
+            storage::readPreferences(paths.preferences()).object.value(sleep::followOrientationKey),
+            QJsonValue(true));
+}
+
+void ReaderLifecycleTests::openSettingsSavedBeforeLeaving_data()
+{
+    QTest::addColumn<bool>("asleep");
+    QTest::addColumn<bool>("direct");
+    QTest::newRow("sleep") << true << false;
+    QTest::newRow("background") << false << false;
+    QTest::newRow("checkpoint") << false << true;
+}
+
+// Sleep and the background save choices that already took effect while Settings is open.
+void ReaderLifecycleTests::openSettingsSavedBeforeLeaving()
+{
+    QFETCH(bool, asleep);
+    QFETCH(bool, direct);
+    const auto paths = testPaths();
+    const auto state = std::make_shared<test::SleepPresentationState>();
+    ReaderFixture host(paths, testFonts, testPlaceholder);
+    host.configureServices = [state](ReaderHostServices &services) {
+        services.display.presentation = [state](QWidget *) {
+            return std::make_unique<test::HostPresentation>(state);
+        };
+    };
+    CloseHost cleanup{ host };
+    QSignalSpy opened(&host, &ReaderFixture::opened);
+    host.open(textBook, nativeSize);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
+    Canvas canvas(host.window(), nativeSize);
+    canvas.resize(900, 900);
+    canvas.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&canvas));
+    QTRY_VERIFY(host.window()->readyForPresentation());
+    QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
+    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("readingMenuSettings")));
+    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsSystem")));
+    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsSleepScreen")));
+    auto *follow = host.window()->findChild<QPushButton *>("sleepFollowOrientation");
+    QTRY_VERIFY(follow && follow->isVisible());
+    const bool before = follow->isChecked();
+    QVERIFY(click(canvas, follow));
+    QCOMPARE(follow->isChecked(), !before);
+    const auto stored = [&] {
+        return storage::readPreferences(paths.preferences())
+                .object.value(sleep::followOrientationKey);
+    };
+    QVERIFY(stored() != QJsonValue(!before));
+    if (asleep) {
+        host.window()->sleepReader();
+        host.window()->sleepViewReady();
+        QTRY_COMPARE(stored(), QJsonValue(!before));
+        host.window()->wakeReader();
+    } else if (direct) {
+        host.window()->checkpoint();
+        QTRY_COMPARE(stored(), QJsonValue(!before));
+    } else {
+        bool saved = false;
+        host.window()->checkpointForBackground([&](bool ok) { saved = ok; });
+        QTRY_VERIFY(saved);
+        QCOMPARE(stored(), QJsonValue(!before));
+    }
 }
 
 // Activity must recheck the book before returning a cached cover.
@@ -547,15 +627,24 @@ void ReaderLifecycleTests::sleepGreetingEditor()
     canvas.show();
     QVERIFY(QTest::qWaitForWindowExposed(&canvas));
     QTRY_VERIFY(host.window()->readyForPresentation());
-    QVERIFY(clickAt(canvas, QPoint(size.width() / 2, size.height() / 2)));
-    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("readingMenuSettings")));
-    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsSystem")));
-    QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsSleepScreen")));
-    auto *gallery = host.window()->findChild<QWidget *>("sleepGallery");
-    QVERIFY(gallery && gallery->isVisible());
-    for (int page = 0; page < 2; ++page)
-        QVERIFY(click(canvas, gallery->findChild<QPushButton *>("sleepGalleryNext")));
-    auto *grid = gallery->findChild<QWidget *>("sleepGalleryGrid");
+    QWidget *gallery = nullptr;
+    QWidget *grid = nullptr;
+    const auto openGallery = [&] {
+        auto *settings = host.window()->findChild<QPushButton *>("readingMenuSettings");
+        QVERIFY(settings);
+        if (!settings->isVisible())
+            QVERIFY(clickAt(canvas, QPoint(size.width() / 2, size.height() / 2)));
+        QVERIFY(click(canvas, settings));
+        QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsSystem")));
+        QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("settingsSleepScreen")));
+        gallery = host.window()->findChild<QWidget *>("sleepGallery");
+        QVERIFY(gallery && gallery->isVisible());
+        for (int page = 0; page < 2; ++page)
+            QVERIFY(click(canvas, gallery->findChild<QPushButton *>("sleepGalleryNext")));
+        grid = gallery->findChild<QWidget *>("sleepGalleryGrid");
+        QVERIFY(grid);
+    };
+    openGallery();
     QVERIFY(grid);
     const auto openEditor = [&] {
         // Night is the lower-right entry on page three. Await the real hold timer.
@@ -592,8 +681,13 @@ void ReaderLifecycleTests::sleepGreetingEditor()
     editor->setText("  Sleep well  ");
     QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("sleepGreetingSave")));
     QTRY_VERIFY(!host.window()->findChild<QWidget *>("sleepGreeting"));
-    QTRY_COMPARE(storage::readJson(paths.preferences()).value(sleep::greetingKey).toString(),
-                 QString("Sleep well"));
+    QVERIFY(!storage::readJson(paths.preferences()).contains(sleep::greetingKey));
+    QVERIFY(closeSleepSettings(canvas, host));
+    QCOMPARE(storage::readJson(paths.preferences()).value(sleep::greetingKey).toString(),
+             QString("Sleep well"));
+    grid = nullptr;
+    openGallery();
+    QVERIFY(grid);
     QVERIFY(openEditor());
     editor = host.window()->findChild<QLineEdit *>("sleepGreetingInput");
     QVERIFY(editor);
@@ -601,12 +695,14 @@ void ReaderLifecycleTests::sleepGreetingEditor()
     editor->clear();
     QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("sleepGreetingSave")));
     QTRY_VERIFY(!host.window()->findChild<QWidget *>("sleepGreeting"));
-    QTRY_VERIFY(!storage::readJson(paths.preferences()).contains(sleep::greetingKey));
+    QCOMPARE(storage::readJson(paths.preferences()).value(sleep::greetingKey).toString(),
+             QString("Sleep well"));
     QVERIFY(openEditor());
     editor = host.window()->findChild<QLineEdit *>("sleepGreetingInput");
     editor->setText("Do not save");
     QVERIFY(click(canvas, host.window()->findChild<QPushButton *>("sleepGreetingCancel")));
     QTRY_VERIFY(!host.window()->findChild<QWidget *>("sleepGreeting"));
+    QVERIFY(closeSleepSettings(canvas, host));
     QVERIFY(!storage::readJson(paths.preferences()).contains(sleep::greetingKey));
 }
 

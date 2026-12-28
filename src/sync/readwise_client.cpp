@@ -92,8 +92,9 @@ void Client::loginReadwise(const QString &link, const QString &token, Done done)
                 mapping["id"] = id;
                 if (!id.isEmpty())
                     readwiseBooks_[hash] = mapping;
-                if (!save(server, QStringLiteral("Readwise"), key, true, {}, deviceName_, false,
-                          false, manualExplanation_, schedule_, QStringLiteral("readwise"))) {
+                if (!save(server, QStringLiteral("Readwise"), key, Mode::Automatic, {}, deviceName_,
+                          false, false, manualExplanation_, schedule_, QStringLiteral("readwise"),
+                          ServerType::Automatic)) {
                     readwiseBooks_ = previous;
                     done(strings::get("kosync.storage_error"));
                     return;

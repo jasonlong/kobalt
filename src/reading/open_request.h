@@ -5,6 +5,8 @@
 #include <QMap>
 
 namespace kobalt {
+struct InspectedSource;
+
 // Prepared by the host after its eligibility and source-open checks. The
 // factory runs on the engine worker and owns values, never borrowed handles.
 // Path is a materialized local archive used for revision/legacy hash checks.
@@ -45,7 +47,11 @@ struct OpenRequest
     // A new window for the open book, such as after a text size change.
     // A finished book keeps its place instead of starting again.
     bool keepPosition = false;
-    // Only the standalone last-book record needs a thumbnail.
+    // Only the local last-book record needs a thumbnail.
     bool captureThumbnail = false;
+    // The host checked this publication for this opening and lease.
+    std::shared_ptr<const InspectedSource> inspected{};
+    // A window calls readerPresented(). Headless sessions have no paint event.
+    bool waitForFirstPaint = false;
 };
 } // namespace kobalt

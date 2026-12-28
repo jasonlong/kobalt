@@ -1,5 +1,6 @@
 #include "bookmark_store.h"
 #include "support/main_thread.h"
+#include "profile_database.h"
 #include "reader_storage.h"
 #include <QDir>
 #include <QCryptographicHash>
@@ -224,8 +225,8 @@ bool bookmarkFromJson(const QJsonObject &object, Bookmark *bookmark)
     if (position.isEmpty() || position.size() > 4096)
         return false;
     bookmark->position = position;
-    bookmark->chapter = object.value("chapter").toString().left(512);
-    bookmark->excerpt = object.value("excerpt").toString().left(512);
+    bookmark->chapter = storage::boundedText(object.value("chapter").toString(), 512);
+    bookmark->excerpt = storage::boundedText(object.value("excerpt").toString(), 512);
     bookmark->created =
             QDateTime::fromString(object.value("created").toString(), Qt::ISODate).toUTC();
     for (const auto &key : { "name", "icon" })
@@ -284,10 +285,10 @@ bool BookmarkStore::readFolder(const QString &folder, QString *error)
             *error = problem;
         return false;
     }
-    // An explicit list with the wrong type is damaged data, not an empty list.
-    // Preserve its bytes by refusing edits after this failed load.
+    // Legacy lists can lack a version. Never replace a newer format on edit.
+    const auto version = object.value("version");
     const auto list = object.value("bookmarks");
-    if (!list.isUndefined() && !list.isArray()) {
+    if ((!version.isUndefined() && version != QJsonValue(formatVersion)) || !list.isArray()) {
         if (error)
             *error = "invalid";
         return false;
@@ -370,7 +371,10 @@ bool BookmarkStore::load(QString *error)
             if (name == key_) {
                 continue;
             }
-            const auto saved = QFileInfo(candidate + "/bookmarks.json").lastModified();
+            const QFileInfo file(candidate + "/bookmarks.json");
+            if (!file.exists())
+                continue;
+            const auto saved = file.lastModified();
             if (newest.isEmpty() || saved > modified) {
                 newest = name;
                 modified = saved;
@@ -503,13 +507,12 @@ bool BookmarkStore::merge(const std::function<int(const QString &)> &page,
                           const std::function<Bookmark(int, const QDateTime &)> &atPage)
 {
     QMap<int, QVector<Bookmark>> pages;
-    QVector<Bookmark> unresolved;
+    QVector<Bookmark> retained;
     for (const auto &bookmark : bookmarks_) {
         const int number = page(bookmark.position);
-        // Named shortcuts retain their exact anchors across reflow, even when
-        // several shortcuts now resolve to the same page.
-        if (number < 0 || bookmark.pinned())
-            unresolved.append(bookmark);
+        // A synced name can belong to a bookmark without a local shortcut.
+        if (number < 0 || bookmark.pinned() || !bookmark.name.isEmpty())
+            retained.append(bookmark);
         else
             pages[number].append(bookmark);
     }
@@ -525,20 +528,19 @@ bool BookmarkStore::merge(const std::function<int(const QString &)> &page,
             if (bookmark.created.isValid() && (!oldest.isValid() || bookmark.created < oldest))
                 oldest = bookmark.created;
         const auto replacement = atPage(it.key(), oldest);
-        const bool pinnedAnchor =
-                std::any_of(unresolved.begin(), unresolved.end(), [&](const Bookmark &bookmark) {
-                    return bookmark.pinned() && bookmark.position == replacement.position;
+        // Position identifies rows in the session and editor.
+        const bool occupied =
+                std::any_of(retained.cbegin(), retained.cend(), [&](const Bookmark &bookmark) {
+                    return bookmark.position == replacement.position;
                 });
-        // Position identifies rows in the session and editor. A retained pin
-        // already represents this anchor; do not create a second identity.
-        if (!pinnedAnchor)
+        if (!occupied)
             result.append(replacement);
         changed = true;
     }
     // Keep the stored order when nothing merged.
     if (!changed)
         return false;
-    bookmarks_ = result + unresolved;
+    bookmarks_ = result + retained;
     return true;
 }
 } // namespace kobalt

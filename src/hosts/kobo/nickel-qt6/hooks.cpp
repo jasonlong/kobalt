@@ -1,5 +1,6 @@
 #include "../common/uninstall_marker.h"
 #include "hooks.h"
+#include "periodic_sync.h"
 #include "hosts/kobo/common/native_event_history.h"
 #include "hosts/kobo/common/native_tile_cover.h"
 #include "hosts/kobo/common/book_menu.h"
@@ -13,7 +14,7 @@
 #include "hosts/kobo/common/native_light.h"
 #include "hosts/kobo/common/native_wifi_power.h"
 #include "hosts/kobo/display/page_animation.h"
-#include "hosts/kobo/nickel-qt6/native_types.h"
+#include "native_types.h"
 #include <NickelHook.h>
 #include <QMetaType>
 #include <dlfcn.h>
@@ -82,7 +83,7 @@ static nh_hook readerHooks[] = {
       .sym_new = "kobalt_power_write",
       .lib = "libQt6Core.so.6",
       .out = nh_symoutptr(kobalt::nativePowerWrite),
-      .desc = "Observe native power writes when diagnostics are enabled",
+      .desc = "Count suspend writes and trace power writes in detailed diagnostics",
       .optional = true },
     { .sym = "_ZN6IOUtil12stringToFileERK7QStringS2_",
       .sym_new = "kobalt_observe_power_string_to_file",
@@ -224,11 +225,17 @@ static nh_hook readerHooks[] = {
       .out = nh_symoutptr(nativeUnplugged),
       .desc = "Track the end of USB connection and processing",
       .optional = false },
+    { .sym = "_ZNK21PeriodicSyncScheduler18preconditionsCheckEv",
+      .sym_new = "kobalt_periodic_sync_ready",
+      .lib = "libnickel.so.1.0.0",
+      .out = nh_symoutptr(nativePeriodicSyncReady),
+      .desc = "Defer scheduled sync before the Library holds Wi-Fi off",
+      .optional = true },
     { .sym = "_ZN23WirelessWorkflowManager23connectWirelessSilentlyEv",
       .sym_new = "kobalt_connect_wireless_silently",
       .lib = "libnickel.so.1.0.0",
       .out = nh_symoutptr(kobalt::nativeConnectWirelessSilently),
-      .desc = "Keep Nickel's background connections off for the Wi-Fi power saver and Standalone Mode",
+      .desc = "Keep Nickel's background connections off for the Wi-Fi power saver and Kobalt Library",
       .optional = true },
     { .sym = "_ZNK25PrerenderToPersistManager25isAllowedToDoPrerenderingEv",
       .sym_new = "kobalt_prerender_allowed",

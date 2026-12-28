@@ -1,5 +1,6 @@
 #include "player.h"
 #include "resources.h"
+#include "sync_server.h"
 #include "app/reader_window.h"
 #include "reading/rendering_mode.h"
 #include "sync/kosync.h"
@@ -55,13 +56,6 @@ public:
         return met || done();
     }
 };
-
-// Other host predicates have no change notification. Limit how often the
-// player samples them so a slow operation can leave the reader thread asleep.
-bool waitUntil(const std::function<bool()> &done, int timeout)
-{
-    return done() || WaitLoop().until(done, timeout);
-}
 
 // Diagnostics events from any thread, in the order they were written.
 class Events
@@ -123,10 +117,13 @@ public:
             // for an explicit event step and check host state on the GUI thread.
             state->notify = [&](const QJsonObject &event) {
                 if (event.value("event").toString() == QLatin1String("book-close"))
-                    qt::invoke(&loop, [&] {
-                        if (done())
-                            loop.quit();
-                    }, Qt::QueuedConnection);
+                    qt::invoke(
+                            &loop,
+                            [&] {
+                                if (done())
+                                    loop.quit();
+                            },
+                            Qt::QueuedConnection);
             };
         }
         request();
@@ -255,7 +252,8 @@ QJsonValue pick(const QJsonValue &value, int repetition)
 
 // The point to press: the given fraction of the widget, or its centre. When a
 // panel covers the centre, try higher up, as a person would.
-bool pointIn(QWidget *target, const QJsonValue &at, QPoint &point)
+bool pointIn(QWidget *target, const QJsonValue &at, QPoint &point,
+             const ReaderAutomation *page = nullptr)
 {
     auto *window = target->window();
     const auto hits = [&](const QPoint &candidate) {
@@ -269,9 +267,11 @@ bool pointIn(QWidget *target, const QJsonValue &at, QPoint &point)
         return hits(point);
     }
     const auto centre = target->rect().center();
-    for (const int y : { centre.y(), target->height() / 3, target->height() / 4 }) {
+    // A card beside a word near the top can cover the first three.
+    for (const int y :
+         { centre.y(), target->height() / 3, target->height() / 4, target->height() * 3 / 4 }) {
         point = QPoint(centre.x(), y);
-        if (hits(point))
+        if (hits(point) && (!page || !page->selectionContains(point)))
             return true;
     }
     return false;
@@ -305,9 +305,24 @@ QString text(const QJsonValue &value)
 class Runner
 {
 public:
-    Runner(const Host &host, Events &events, QString open)
-        : host(host), events(events), current(std::move(open))
+    Runner(const Host &host, Events &events, const Options &options)
+        : host(host), events(events), isClosing(options.closing), current(options.openBook)
     {
+    }
+
+    // A nested event loop can dispatch USB or shutdown before a step returns.
+    // Once observed, cancellation also applies to the scenario's teardown.
+    bool closing()
+    {
+        if (!stopped && isClosing)
+            stopped = isClosing();
+        return stopped;
+    }
+
+    bool waitUntil(const std::function<bool()> &done, int timeout)
+    {
+        const auto ready = [&] { return closing() || done(); };
+        return (ready() || WaitLoop().until(ready, timeout)) && !closing();
     }
 
     // Runs one step for the given repetition. Returns an empty string or the reason it failed.
@@ -329,7 +344,8 @@ public:
         }
         if (step.contains("press")) {
             const auto name = pick(step.value("press"), repetition).toString();
-            return press(find(host, name), name, pick(step.value("at"), repetition));
+            return press(find(host, name), name, pick(step.value("at"), repetition),
+                         step.value("ms").toInt());
         }
         if (!host.busy && (step.contains("hold") || step.contains("settle"))) {
             unsupported = true;
@@ -351,7 +367,7 @@ public:
             }
             if (host.reader())
                 return "close the book before removing caches";
-            if (!host.forget(step.value("forget").toString()))
+            if (closing() || !host.forget(step.value("forget").toString()))
                 return "could not clear the book caches";
             return {};
         }
@@ -440,7 +456,7 @@ public:
             // Count real time. A Kobo in standby stops the process's timers,
             // so check again at least every second of awake time.
             const auto end = host.realMilliseconds() + wait;
-            for (qint64 left = wait; left > 0; left = end - host.realMilliseconds()) {
+            for (qint64 left = wait; left > 0 && !closing(); left = end - host.realMilliseconds()) {
                 WaitLoop().wait(int(qMin<qint64>(left, 1000)));
             }
             return {};
@@ -459,6 +475,18 @@ public:
             kosync::overrideAccount(account);
             kosync::pauseAutomatic(account.isEmpty());
             return {};
+        }
+        // Controls the sync server of the check scenarios. A book chooses its
+        // network when it opens, so the open book closes before a change.
+        if (step.contains("sync_server")) {
+            const auto action = step.value("sync_server").toString();
+            auto *reader = host.reader ? host.reader() : nullptr;
+            if (reader && action != "other-device") {
+                events.skip();
+                if (!close(reader))
+                    return "the open book did not close";
+            }
+            return controlSyncServer(action);
         }
         // Starts the host's own store sync and does not wait for it. A sync
         // that is still running from an earlier sample ends first, so each
@@ -508,6 +536,8 @@ public:
                 widgetValues.remove(name);
             return {};
         }
+        if (step.contains("restore"))
+            return restore(step);
         if (step.contains("expect") || step.contains("widget"))
             return expect(step);
         if (step.contains("reveal"))
@@ -520,9 +550,12 @@ public:
             auto *field = find(host, name);
             if (!field || !field->isVisible())
                 return name + " is not visible";
-            if (field->metaObject()->indexOfProperty("text") < 0)
+            const auto *property = field->metaObject()->indexOfProperty("text") >= 0 ? "text"
+                    : field->metaObject()->indexOfProperty("plainText") >= 0         ? "plainText"
+                                                                                     : nullptr;
+            if (!property)
                 return name + " takes no text";
-            field->setProperty("text", step.value("type").toString());
+            field->setProperty(property, step.value("type").toString());
             return {};
         }
         if (step.contains("choose"))
@@ -537,6 +570,9 @@ public:
         if (!reader)
             return "no book is open";
         state = reader->automation().inspect();
+        const auto server = syncServerState();
+        if (!state.isEmpty() && !server.isEmpty())
+            state["sync_server"] = server;
         return state.isEmpty() ? QStringLiteral("the reader reported no state") : QString();
     }
 
@@ -553,6 +589,19 @@ public:
             return name + " has no property " + key;
         value = QJsonValue::fromVariant(variant);
         return {};
+    }
+
+    // Presses a toggle that is not as it was remembered. A control that is
+    // gone, or that the scenario never reached, needs nothing.
+    QString restore(const QJsonObject &step)
+    {
+        const auto name = step.value("widget").toString();
+        const auto reference = step.value("restore").toString();
+        QJsonValue actual;
+        if (!remembered.contains(reference) || !visible(host, name)
+            || !property(step, actual).isEmpty() || actual == remembered[reference].value("value"))
+            return {};
+        return press(find(host, name), name, {});
     }
 
     // Compares a value of the reader's state, or a widget property, with a
@@ -605,6 +654,8 @@ public:
         bool passed = holds();
         while (!passed && waited.elapsed() < step.value("timeout").toInt(5000)) {
             WaitLoop().wait(100);
+            if (closing())
+                return "reader closed";
             passed = holds();
         }
         const auto subject = widget
@@ -636,8 +687,14 @@ public:
             QPoint point;
             return target && target->isVisible() && pointIn(target, {}, point);
         };
+        // Settings clips an already laid out list. Its pager moves the rows
+        // during the press, so waiting for each missing row would time the
+        // player's timeout as part of opening the panel.
+        const bool synchronous =
+                next == QLatin1String("settingsOptionsNext") && visible(host, name);
+        const auto found = [&] { return synchronous ? shown() : waitUntil(shown, 500); };
         QString failure;
-        if (page(next, previous, [&] { return waitUntil(shown, 500); }, failure))
+        if (page(next, previous, found, failure, synchronous))
             return {};
         return failure.isEmpty() ? name + " is not on any page" : failure;
     }
@@ -646,14 +703,17 @@ public:
     // with `next` until `found` holds. Returns whether it held; `failure` is
     // set when a press failed.
     bool page(const QString &next, const QString &previous, const std::function<bool()> &found,
-              QString &failure)
+              QString &failure, bool synchronous = false)
     {
         const auto turn = [&](const QString &name) {
+            if (closing())
+                return false;
             auto *button = name.isEmpty() ? nullptr : find(host, name);
             if (!button || !button->isVisible() || !button->isEnabled())
                 return false;
             failure = press(button, name, {});
-            WaitLoop().wait(50);
+            if (!synchronous)
+                WaitLoop().wait(50);
             return failure.isEmpty();
         };
         int back = 0;
@@ -730,12 +790,18 @@ public:
     QString steps(const QJsonArray &list, int repetition)
     {
         for (int index = 0; index < list.size(); ++index) {
+            if (closing())
+                return "reader closed";
             const auto failure = step(list.at(index).toObject(), repetition);
             if (!failure.isEmpty())
                 return QString("step %1: %2").arg(index + 1).arg(failure);
         }
-        return {};
+        return closing() ? QStringLiteral("reader closed") : QString();
     }
+
+    // A failed timing can leave a panel over the page. Make the next scenario
+    // that needs a book go through open(), even if it asks for the same one.
+    void invalidateOpenBook() { current.clear(); }
 
     // An inherited book has no known rendering mode until the player opens it.
     QString book(const QString &key, const QString &rendering)
@@ -761,8 +827,12 @@ public:
         }
         if (auto *reader = host.reader(); reader && !close(reader))
             return "the open book did not close";
+        if (closing())
+            return "reader closed";
         if (fresh && !host.forget(key))
             return "could not clear the book caches";
+        if (closing())
+            return "reader closed";
         events.skip();
         if (!host.open(key)) {
             unsupported = true;
@@ -783,36 +853,59 @@ public:
 
     bool close(QWidget *reader)
     {
-        return events.waitForClose(
+        // Near the end of a book, the reader first asks whether it is finished.
+        // Look for that rarely, so that it does not add to a timed close.
+        QElapsedTimer asked;
+        asked.start();
+        const bool closed = events.waitForClose(
                 [this, reader] {
                     reader->close();
                     current.clear();
                 },
-                [this] { return !host.reader() && (!host.idle || host.idle()); }, 60000);
+                [this, &asked] {
+                    if (closing())
+                        return true;
+                    if (host.reader() && asked.elapsed() >= 1000) {
+                        asked.restart();
+                        auto *stay = qobject_cast<QAbstractButton *>(find(host, "stillReading"));
+                        if (stay && stay->isVisible())
+                            stay->click();
+                    }
+                    return !host.reader() && (!host.idle || host.idle());
+                },
+                60000);
+        return closed && !closing();
     }
 
     // Presses `target` at `at`, a fraction of its size, or at its centre.
-    QString press(QPointer<QWidget> target, const QString &name, const QJsonValue &at)
+    QString press(QPointer<QWidget> target, const QString &name, const QJsonValue &at,
+                  int milliseconds = 0)
     {
-        if (!target || !target->isVisible() || !target->isEnabled())
+        if (!target || !target->isVisible())
             return name + " is not visible";
+        if (!target->isEnabled())
+            return name + " is not enabled";
+        QPointer<ReaderWindow> reader =
+                dynamic_cast<ReaderWindow *>(host.reader ? host.reader() : nullptr);
+        // A selected word is part of the page, so childAt alone cannot exclude it.
+        const auto *page = reader && name == "readingPage" ? &reader->automation() : nullptr;
         QPoint point;
-        if (!pointIn(target, at, point))
+        if (!pointIn(target, at, point, page))
             return name + " is covered";
         // Tap no faster than a person after a close, so the close guard
         // does not swallow the press. The wait comes before the sample.
-        QPointer<ReaderWindow> reader =
-                dynamic_cast<ReaderWindow *>(host.reader ? host.reader() : nullptr);
         if (reader) {
             const auto gone = [&] { return !target || !reader || host.reader() != reader.data(); };
+            // The close guard's 400 ms timer starts after the close repaint and
+            // display flush finish, which can exceed 800 ms on slow e-ink panels.
             if (!waitUntil([&] { return gone() || !reader->automation().closeGuardActive(); },
-                           2 * ui::metrics::contents::closeGuardMilliseconds))
+                           ui::metrics::contents::closeGuardMilliseconds + 3000))
                 return name + " stayed behind the close guard";
             if (gone())
                 return name + " disappeared before the press";
         }
         events.skip();
-        if (click(target, point, 0))
+        if (click(target, point, milliseconds))
             return {};
         return name + (target ? " has no window" : " disappeared before release");
     }
@@ -851,13 +944,13 @@ public:
     // Presses, holds for `milliseconds` and releases.
     bool click(QPointer<QWidget> widget, const QPoint &point, int milliseconds)
     {
-        if (!widget)
+        if (!widget || closing())
             return false;
         if (host.press) {
             host.press(widget, point, true);
             if (milliseconds > 0)
                 WaitLoop().wait(milliseconds);
-            if (!widget)
+            if (!widget || closing())
                 return false;
             host.press(widget, point, false);
             return true;
@@ -870,7 +963,7 @@ public:
         qt::sendMouse(window, input.second, true);
         if (milliseconds > 0)
             WaitLoop().wait(milliseconds);
-        if (!window)
+        if (!window || closing())
             return false;
         qt::sendMouse(window, input.second, false);
         return true;
@@ -969,6 +1062,8 @@ private:
     QMap<QString, QString> labels;
     const Host &host;
     Events &events;
+    const std::function<bool()> &isClosing;
+    bool stopped = false;
     QMap<QString, QJsonObject> matched;
     QElapsedTimer mark;
     // Nanoseconds from `mark` to `mark_end`, or -1.
@@ -1000,9 +1095,56 @@ bool wanted(const QString &id, const QString &filter)
 }
 } // namespace
 
+Options fileOptions(const QJsonObject &file)
+{
+    Options options;
+    options.filter = file.value("filter").toString();
+    // A check that only needs to see each scenario work can run fewer repetitions.
+    if (file.value("repeat_scale").toDouble() > 0)
+        options.repeatScale = file.value("repeat_scale").toDouble();
+    // An installed package validates the build: the timings, then the checks.
+    // A filter, a paired run and `"checks": false` leave the checks out.
+    options.checks = options.filter.isEmpty() && file.value("pair_id").toString().isEmpty()
+            && !file.value("chapter_variants").toBool() && file.value("checks").toBool(true);
+    return options;
+}
+
+bool needsScratchProfile(const QJsonObject &file, const Options &options)
+{
+    const QLatin1String checks("check.");
+    if (options.checks || file.value("isolated_profile").toBool()
+        || !file.value("pair_id").toString().isEmpty()
+        || (!options.filter.isEmpty() && wanted(checks, options.filter)))
+        return true;
+    for (const auto &scenario : selected(file, options))
+        if (scenario.value("isolated_profile").toBool()
+            || scenario.value("kind").toString() == QLatin1String("check")
+            || scenario.value("id").toString().startsWith(checks))
+            return true;
+    return false;
+}
+
+QVector<QJsonObject> selected(const QJsonObject &file, const Options &options)
+{
+    QVector<QJsonObject> timed, checks;
+    for (const auto &value : file.value("scenarios").toArray()) {
+        const auto scenario = value.toObject();
+        if (!wanted(scenario.value("id").toString(), options.filter))
+            continue;
+        if (!options.filter.isEmpty() || !scenario.value("opt_in").toBool())
+            timed.append(scenario);
+        else if (options.checks && scenario.value("kind").toString() == QLatin1String("check"))
+            checks.append(scenario);
+    }
+    return timed + checks;
+}
+
 QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Options &options)
 {
     QVector<QJsonObject> results;
+    if ((options.closing && options.closing())
+        || (!options.scratchProfile && needsScratchProfile(file, options)))
+        return results;
     // Keep normal warning/error and lifecycle syncs in the measurements.
     // Older baselines that disabled them are not directly comparable.
     // Nor may a run reach a sync server: it would measure the network and
@@ -1030,16 +1172,16 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
     } restore{ syncPaused, host };
 
     Events events;
-    Runner runner(host, events, options.openBook);
-    for (const auto &value : file.value("scenarios").toArray()) {
-        const auto scenario = value.toObject();
+    Runner runner(host, events, options);
+    for (const auto &scenario : selected(file, options)) {
+        if (runner.closing())
+            break;
         const auto id = scenario.value("id").toString();
-        if (!wanted(id, options.filter))
-            continue;
-        if (scenario.value("opt_in").toBool() && options.filter.isEmpty())
-            continue;
-        if (options.started)
-            options.started(id);
+        if (options.started && (!options.started(id) || runner.closing()))
+            break;
+
+        QElapsedTimer duration;
+        duration.start();
 
         // A scenario that measures with standby lets the device suspend until
         // it ends, however it ends.
@@ -1062,6 +1204,16 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
                                    { "paths", scenario.value("paths") },
                                    { "unit", scenario.value("unit").toString("ms") },
                                    { "fixture", scenario.value("fixture").toObject() } });
+        // Keep the cost of setup, warmups and teardown separate from the samples.
+        const auto finish = [&] {
+            // The rest of the scenario only failed because the reader went away.
+            if (runner.closing())
+                return;
+            result["duration_ms"] = duration.nsecsElapsed() / 1e6;
+            results.append(result);
+            if (options.finished)
+                options.finished(result);
+        };
         // A resource scenario tells the comparison which stages are system
         // counters and event counts, and which counts must stay at a limit.
         const auto sampleSpec = scenario.value("sample").toObject();
@@ -1080,11 +1232,11 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
         } logging{ resources, resources && setDiagnosticFileWrites(false) };
 
         if (resources) {
-            if (!waitUntil(diagnosticWriterIdle, 30000)) {
+            if (!runner.waitUntil(diagnosticWriterIdle, 30000)) {
                 result["status"] = QStringLiteral("failed");
                 result["reason"] =
                         QStringLiteral("Diagnostic writer did not drain before sampling");
-                results.append(result);
+                finish();
                 continue;
             }
             result["diagnostic_file_writes"] = false;
@@ -1102,7 +1254,7 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
             result["reason"] = QStringLiteral("the host has no sleep persistence benchmark");
             result["samples"] = samples;
             result["stages"] = stages;
-            results.append(result);
+            finish();
             continue;
         }
 
@@ -1124,7 +1276,7 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
             result["reason"] = QStringLiteral("the host cannot start its own sync");
             result["samples"] = samples;
             result["stages"] = stages;
-            results.append(result);
+            finish();
             continue;
         }
         if (needs(scenario, "wifi-control") && !(host.wifiControl && host.wifiControl())) {
@@ -1132,17 +1284,18 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
             result["reason"] = QStringLiteral("the host cannot turn Wi-Fi on and off");
             result["samples"] = samples;
             result["stages"] = stages;
-            results.append(result);
+            finish();
             continue;
         }
 
-        // A scenario's KOSync account ends with it, also after a failure.
+        // A scenario's KOSync account and server end with it, also after a failure.
         struct AccountCleanup
         {
             ~AccountCleanup()
             {
                 kosync::overrideAccount({});
                 kosync::pauseAutomatic(true);
+                controlSyncServer("stop");
             }
         } accountCleanup;
 
@@ -1151,7 +1304,7 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
             result["reason"] = QStringLiteral("no dictionary is installed");
             result["samples"] = samples;
             result["stages"] = stages;
-            results.append(result);
+            finish();
             continue;
         }
 
@@ -1173,20 +1326,19 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
             const auto mode = scenario.value("rendering").toString();
             renderingMode::setOverride(mode == "hybrid" ? 2 : mode == "fast" ? 1 : 0);
         }
-        if (needs(scenario, "light") && !(host.light && host.light())) {
+        const char *missing = needs(scenario, "light") && !(host.light && host.light())
+                ? "the device has no front light"
+                : needs(scenario, "rotation") && !(host.rotation && host.rotation())
+                ? "the host cannot turn the screen"
+                : needs(scenario, "sleep-screens") && !(host.sleepScreens && host.sleepScreens())
+                ? "this device has no Kobalt sleep screens"
+                : nullptr;
+        if (missing) {
             result["status"] = QStringLiteral("skipped");
-            result["reason"] = QStringLiteral("the device has no front light");
+            result["reason"] = QString::fromLatin1(missing);
             result["samples"] = samples;
             result["stages"] = stages;
-            results.append(result);
-            continue;
-        }
-        if (needs(scenario, "rotation") && !(host.rotation && host.rotation())) {
-            result["status"] = QStringLiteral("skipped");
-            result["reason"] = QStringLiteral("the host cannot turn the screen");
-            result["samples"] = samples;
-            result["stages"] = stages;
-            results.append(result);
+            finish();
             continue;
         }
 
@@ -1194,6 +1346,8 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
         // A wait of the main thread during a check fails it too.
         const bool check = scenario.value("kind").toString() == QLatin1String("check");
         const int blocked = events.counts().value("main-thread-blocked");
+        if (runner.closing())
+            break;
         runner.unsupported = false;
         runner.start();
         QString failure = runner.book(scenario.value("book").toString(),
@@ -1217,6 +1371,10 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
                 failure = "no sample";
             if (failure.isEmpty())
                 failure = runner.steps(scenario.value("after").toArray(), index);
+            // The player runs inside one event callback. Its nested waits do
+            // not release sheets dismissed by a synchronous tap. Let Qt
+            // delete them after timing, before another sample can retain more.
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
             if (needs(scenario, "sleep-persistence")) {
                 auto detail = runner.details();
                 detail["trial"] = index;
@@ -1240,6 +1398,8 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
         }
         // Leave the reader as the next scenario expects it. A check undoes
         // its changes also after a failure, so the next check starts clean.
+        if (runner.closing())
+            break;
         if (failure.isEmpty())
             failure = runner.steps(scenario.value("teardown").toArray(), 0);
         else if (check && !runner.unsupported) {
@@ -1249,6 +1409,8 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
         }
         if (check && failure.isEmpty() && events.counts().value("main-thread-blocked") > blocked)
             failure = QStringLiteral("the main thread was blocked during the check");
+        if (!check && !failure.isEmpty() && !runner.unsupported)
+            runner.invalidateOpenBook();
         result["status"] = QString(failure.isEmpty()            ? "completed"
                                            : runner.unsupported ? "skipped"
                                                                 : "failed");
@@ -1260,7 +1422,7 @@ QVector<QJsonObject> run(const QJsonObject &file, const Host &host, const Option
             result["checks"] = runner.checks;
         if (!details.isEmpty())
             result["details"] = details;
-        results.append(result);
+        finish();
     }
     return results;
 }

@@ -1,8 +1,10 @@
 #pragma once
 #include "usb_removal.h"
+#include "standby_diagnostics.h"
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
+#include <atomic>
 #include <functional>
 
 namespace kobalt {
@@ -37,6 +39,12 @@ private:
     QPointer<QObject> usb;
 };
 
+struct PackagePermit
+{
+    quint64 stock;
+    quint64 active;
+};
+
 // Construct only after firmwareSupported() accepts Nickel. Nickel owns power and storage;
 // this adapter prepares Kobalt before those native transitions continue.
 class NativeLifecycle : public QObject
@@ -46,8 +54,23 @@ public:
     enum class Shutdown { PowerOff, BatteryLow, Reboot };
     explicit NativeLifecycle(QObject *parent);
     static bool powerAvailable();
+
+    PackagePermit packagePermit() const { return { stockStorageGeneration(), generation }; }
+
+    // A scenario can span sleep, but never a USB handoff, even after remount.
+    bool canRunScenarios(PackagePermit permit) const
+    {
+        return !storageBlocked() && !shuttingDown() && permitCurrent(permit);
+    }
+
+    bool canRestartPackage(PackagePermit permit) const;
+    // Reports whether the installed package may restart the device. During
+    // sleep the answer waits for the wake.
+    void whenPackageCanRestart(PackagePermit permit, std::function<void(bool)> ready);
+    void holdChangedPackage();
 #ifdef KOBALT_PACKAGE_READER
-    static void restartForPackageUpdate(bool progressWindowVisible = false);
+    static void restartForPackageUpdate();
+    bool restartInstalledPackage(PackagePermit permit);
 #endif
     bool requestRestart(const QString &message);
     // requestRestart on the running lifecycle, for callers that do not own it.
@@ -61,6 +84,9 @@ public:
     // handed to USB or Nickel begins its final shutdown.
     static bool nativeSessionSaveAllowed();
     static bool stockStorageBlocked();
+    // GUI thread only. USB preparation can block new reads before the
+    // last queued writes finish. Sleep alone still permits settings reads.
+    static bool onboardSettingsAvailable();
     // A boot worker may read through this generation. A stock handoff retires
     // it, even when storage returns before the worker reports its result.
     // Zero means USB or shutdown currently owns storage.
@@ -78,6 +104,10 @@ public:
     // The completion is consumed once, when doneProcessing is emitted.
     bool scanLibrary(std::function<void()> done);
 
+    // Defer installation validation during an import for up to five minutes from startup.
+    static bool importIdle();
+    static bool shouldWaitForImport(qint64 elapsedSinceStartupMs);
+
     bool blocked() const { return asleep || storageBlocked() || poweringOff || removalPending; }
 
     bool shuttingDown() const { return poweringOff; }
@@ -94,7 +124,7 @@ public:
     // True while a book opens, from the request until the reader is shown.
     // canSuspend then answers false. A dialog that waits for the user is not
     // opening work.
-    std::function<bool()> openingWorkPending, openingSaveParked;
+    std::function<bool()> openingWorkPending, readerSaveParked;
     std::function<void()> usbCancelled;
     static void finishSleepView();
     std::function<void(std::function<void()>)> prepareUsb;
@@ -102,6 +132,13 @@ public:
     // Saves the reader before Nickel shuts down. Nickel continues when the
     // continuation runs or after shutdownSaveMilliseconds, whichever is first.
     std::function<void(Shutdown, std::function<void()>)> prepareShutdown;
+    // Sample only on explicit sleep, wake and shutdown. Never on a standby request.
+    std::function<void(QJsonObject &)> batterySnapshot;
+    std::function<void(QJsonObject &)> radioSnapshot;
+    // Read counters without taking another sample or scheduling any work.
+    std::function<void(QJsonObject &)> batteryWriteStats;
+    // Frozen at shutdown. Runs on the profile worker after closing the database.
+    std::function<void(const std::atomic_bool &)> saveBatteryHistory;
     // A static reason keeps the device awake until reader work finishes.
     std::function<const char *()> beforeStandby;
     std::function<void()> afterStandby;
@@ -136,6 +173,10 @@ private slots:
 
 private:
     static const char *standbyBlocker();
+    void powerEvent(const char *event, QJsonObject fields);
+    void recordRadioState(const char *phase);
+    SleepEvidence sleepStart;
+    bool measuringSleep = false;
     std::function<void()> scanDone;
     bool eventFilter(QObject *object, QEvent *event) override;
     void beginSleep(const char *source);
@@ -153,9 +194,13 @@ private:
     void finishUsb();
     void finishWake();
     QTimer wakeRetry;
+    int wakeChecks = 0;
     quint64 generation = 0;
     UsbRemoval usbRemoval;
     bool removalPending = false;
+    std::function<void()> packageRestart;
+    bool permitCurrent(PackagePermit permit) const;
+    bool packageChanged = false;
     bool restartAfterRemoval();
 };
 } // namespace kobalt

@@ -1,7 +1,8 @@
+#include "ui/controls/panel.h"
 #include "reading_card.h"
 #include "support/reading_density.h"
 #include "support/strings.h"
-#include "ui/controls/buttons.h"
+#include "ui/controls/buttons/cell_button.h"
 #include "ui/controls/paged_text.h"
 #include "ui/style/fonts.h"
 #include <QPainter>
@@ -143,9 +144,9 @@ int ReadingCard::bodyLineHeight(int percent, bool customFont)
 }
 
 void ReadingCard::setBodyFont(ui::PagedText &text, const QString &bookFamily,
-                              const QString &customFamily, int percent)
+                              const QString &customFamily, int percent, int weight)
 {
-    text.setTextFont(bodyFont(customFamily.isEmpty() ? bookFamily : customFamily, percent));
+    text.setTextFont(bodyFont(customFamily.isEmpty() ? bookFamily : customFamily, percent), weight);
     text.setMinimumLineHeight(bodyLineHeight(percent, !customFamily.isEmpty()));
 }
 
@@ -226,7 +227,8 @@ bool ReadingCard::placeCard(QRect area, const QRect &anchor, bool vertical, QSiz
         compactFits = true;
         if (expanded)
             return false;
-        const QSize size = preferred.boundedTo(room.size());
+        QSize size = preferred.boundedTo(room.size());
+        size.setHeight(fittedCardHeight(size));
         const auto center = anchor.center();
         int x = qBound(room.left(), center.x() - size.width() / 2, room.right() - size.width() + 1);
         int y = qBound(room.top(), center.y() - size.height() / 2,

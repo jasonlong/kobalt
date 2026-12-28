@@ -31,7 +31,7 @@ struct ReadingEstimates
 };
 
 // GUI-thread services for a platform's existing reading database and activity
-// recorder. A standalone reader has no bridge; local state still belongs to
+// recorder. A application reader has no bridge; local state still belongs to
 // ReadingBook. The bridge never owns the engine session or publication access.
 class ReadingBridge
 {
@@ -48,6 +48,8 @@ public:
     virtual bool allowsUnmappedPosition() const { return false; }
 
     virtual NativeSyncPolicy nativeSyncPolicy() const { return {}; }
+
+    virtual void requestBookmark(std::function<void(const ReadingProgress &)>) { }
 
     virtual ReadingProgress read(QString *error = nullptr) const = 0;
 

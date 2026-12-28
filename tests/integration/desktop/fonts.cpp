@@ -1,3 +1,9 @@
+#include "app/reader/settings/dialogs/settings_font_sheet.h"
+#include "app/reader/panels/choice_screen.h"
+#include "app/reader/panels/choice.h"
+#include "ui/controls/options/radio_list.h"
+#include "ui/controls/options/described_option.h"
+#include "ui/controls/buttons/caption_button.h"
 #include "suite.h"
 #include "app/reader/settings/settings_panel.h"
 
@@ -162,7 +168,7 @@ void DesktopTests::kfFontVariants()
     QVERIFY(fixture.press("navigationText"));
     QVERIFY(fixture.press("appearanceFont"));
     QTRY_VERIFY(fixture.visible("choices"));
-    QVERIFY(!ui::nativeEditorFontData(QFont("KF Bitter")).isEmpty());
+    QVERIFY(ui::privateFontCovers(QFont("KF Bitter"), "Reading"));
     auto *picker = fixture.widget("choices");
     bool selected = false;
     for (auto *button : picker->findChildren<QAbstractButton *>())
@@ -289,7 +295,7 @@ void DesktopTests::publisherFontDefault()
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel") && !fixture.state().value("busy").toBool());
     const auto other = fixture.directory.path() + "/publisher-default.epub";
-    QVERIFY(QFile::copy(book, other));
+    QVERIFY(copyAsOtherBook(book, other));
     fixture.window.openBook(other);
     QTRY_COMPARE(opened.count(), 2);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());

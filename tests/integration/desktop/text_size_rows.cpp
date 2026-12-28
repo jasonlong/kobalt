@@ -1,6 +1,8 @@
+#include "ui/dialogs/modal_overlay.h"
 #include "suite.h"
 
 #include "fixture.h"
+#include <QScopeGuard>
 
 using namespace desktop_tests;
 
@@ -41,13 +43,24 @@ void DesktopTests::liveTextSizeCancelled()
     }
 }
 
+void DesktopTests::liveTextSizeRows_data()
+{
+    QTest::addColumn<int>("ppi");
+    QTest::newRow("standard") << 300;
+    QTest::newRow("elipsa") << 227;
+}
+
 // The Text size rows on the Display tab and in Theming open the same dialog with the same value.
 void DesktopTests::liveTextSizeRows()
 {
     if (largeTextVariant())
         QSKIP("This check starts at 100% interface text.");
+    QFETCH(int, ppi);
+    const auto restoreDensity =
+            qScopeGuard([previous = ui::density()] { ui::setDensity(previous); });
     Fixture fixture;
     QVERIFY(fixture.prepared);
+    ui::setDensity(ppi);
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
     fixture.window.openBook(book);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
@@ -83,9 +96,25 @@ void DesktopTests::liveTextSizeRows()
     QCOMPARE(textSizeCaption(fixture, "settingsTextSize"), strings::localizedPercent(120));
     QCOMPARE(storage::readJson(fixture.paths.preferences()).value("interface_text_size").toInt(),
              120);
+
+    // Apply can finish saving before the reader can replace its controls.
+    auto *reader = fixture.window.readerWindow();
+    const auto position = fixture.state().value("position");
+    auto block = blockOverlayRebuild(reader);
+    QVERIFY(chooseTextSize(fixture, 115, "settingsTextSize"));
+    QTRY_VERIFY(slightlyLargerTextSaved(fixture));
+    QTRY_VERIFY(!reader->pendingStorageSave() && !fixture.state().value("busy").toBool());
+    QCOMPARE(ui::textScale(), 1.2);
+    QVERIFY(fixture.visible("settingsTextSize"));
+    block.reset();
+    QTRY_COMPARE(ui::textScale(), 1.15);
+    QVERIFY(fixture.visible("settingsTextSize"));
+    QCOMPARE(textSizeCaption(fixture, "settingsTextSize"), strings::localizedPercent(115));
+    QCOMPARE(fixture.state().value("position"), position);
+    QCOMPARE(opened.count(), 1);
 }
 
-// Header and footer text at 125% fits its strip, from a larger system size or a chosen size.
+// The header and footer keep their sizes when the system or Settings enlarges interface text.
 void DesktopTests::liveTextSizeStripsFit_data()
 {
     QTest::addColumn<bool>("chosen");
@@ -119,8 +148,10 @@ void DesktopTests::liveTextSizeStripsFit()
     fixture.window.openBook(book);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
-    const int stripText = fixture.state().value("header_text_pixels").toInt();
-    const int topHeight = static_cast<ReadingPage *>(fixture.widget("readingPage"))->topHeight();
+    const auto *before = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(before);
+    const int headerText = before->headerTextPixels(), footerText = before->footerTextPixels();
+    const int topHeight = before->topHeight(), bottomHeight = before->bottomHeight();
     if (chosen) {
         QVERIFY(openTextSizeOption(fixture));
         QVERIFY(chooseTextSize(fixture, 125));
@@ -137,9 +168,10 @@ void DesktopTests::liveTextSizeStripsFit()
     }
     auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
     QVERIFY(page);
-    QCOMPARE(page->headerTextPixels(), qRound(stripText * 1.25));
-    // The strips keep their height; only their text grows.
+    QCOMPARE(page->headerTextPixels(), headerText);
+    QCOMPARE(page->footerTextPixels(), footerText);
     QCOMPARE(page->topHeight(), topHeight);
+    QCOMPARE(page->bottomHeight(), bottomHeight);
     if (largest) {
         QVERIFY(page->chrome.progressBar);
         QTRY_VERIFY(!page->shownTicks().isEmpty());
@@ -147,10 +179,10 @@ void DesktopTests::liveTextSizeStripsFit()
     QVERIFY(page->headerTextRect().height() > 0 && page->footerTextRect().height() > 0);
     QVERIFY2(ui::interfaceLineHeight(ui::headerFooterFont(page->headerTextPixels()))
                      <= page->headerTextRect().height(),
-             "125% header text is taller than its strip");
+             "Header text is taller than its strip");
     QVERIFY2(ui::interfaceLineHeight(ui::headerFooterFont(page->footerTextPixels()))
                      <= page->footerTextRect().height(),
-             "125% footer text is taller than its strip");
+             "Footer text is taller than its strip");
 }
 
 void DesktopTests::liveTextSizeLegacyOption_data()

@@ -1,6 +1,10 @@
 #include "hosts/kobo/common/native_sync_network.h"
 #include "hosts/kobo/common/native_wifi_power.h"
+#include "hosts/kobo/nickel-qt5/wifi_override.h"
+#include "storage/record_writer.h"
+#include "hosts/kobo/common/update_wifi.h"
 #include "support/main_thread.h"
+#include "support/diagnostics.h"
 #include "hosts/kobo/common/window_presentation.h"
 #include "hosts/kobo/common/native_ui.h"
 #include "hosts/kobo/common/native_dialog_overlay.h"
@@ -11,10 +15,14 @@
 #include <QDialog>
 #include <QPushButton>
 #include <QEventLoop>
+#include <QFile>
+#include <QJsonDocument>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QWindow>
 #include <QLabel>
 #include <limits>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -75,8 +83,10 @@ static void wifiNotifications()
     WirelessStatus wireless;
     wirelessStatus = &wireless;
     std::vector<kobalt::WifiStatus> states;
+    require(!kobalt::diagnosticsActive(), "Wi-Fi test must use normal logging");
     {
         QObject context;
+        const auto snapshot = kobalt::observeWifiDiagnostics(&context);
         kobalt::observeNativeWifi(&context,
                                   [&](kobalt::WifiStatus state) { states.push_back(state); });
         require(states.size() == 1 && !states.back().enabled,
@@ -89,6 +99,14 @@ static void wifiNotifications()
         emit wireless.linkQualityForConnectedNetwork(0.8);
         require(states.back().strength == 3,
                 "native normalized link quality maps to four signal levels");
+        for (int i = 0; i < 319; ++i)
+            emit wireless.linkQualityForConnectedNetwork(1.0);
+        QJsonObject fields;
+        snapshot(fields);
+        require(states.back().strength == 4 && fields.value("wifi_connected").toBool(),
+                "quality changes must reach the indicator while the snapshot stays connected");
+        emit wireless.networkDisconnected();
+        emit wireless.networkDisconnected();
         const auto before = states.size();
         emit wireless.linkQualityForConnectedNetwork(std::numeric_limits<double>::quiet_NaN());
         require(states.size() == before, "invalid link-quality reports do not alter the indicator");
@@ -99,6 +117,21 @@ static void wifiNotifications()
     }
     const auto before = states.size();
     emit wireless.networkConnected();
+    QFile log(kobalt::diagnosticLogPath());
+    require(kobalt::flushDiagnostics() && log.open(QIODevice::ReadOnly), "Missing release log");
+    std::vector<QJsonObject> changes;
+    while (!log.atEnd()) {
+        const auto event = QJsonDocument::fromJson(log.readLine()).object();
+        require(event.value("event") != "kosync-wifi-status", "Signal reports flooded the log");
+        if (event.value("event") == "wifi-state")
+            changes.push_back(event);
+    }
+    require(changes.size() == 5 && !changes[0].value("wifi_enabled").toBool(true)
+                    && changes[1].value("wifi_connected").isNull()
+                    && changes[2].value("wifi_connected").toBool()
+                    && !changes[3].value("wifi_connected").toBool(true)
+                    && !changes[4].value("wifi_enabled").toBool(true),
+            "Release log must record only startup, enable, connect, disconnect and radio off");
     require(states.size() == before, "the Wi-Fi subscription ends with the reader context");
     wirelessStatus = nullptr;
 }
@@ -260,13 +293,13 @@ static void wifiPowerSaver()
     std::function<void(BluetoothPower)> answer;
     kobalt::NativeWifiPowerBindings bindings;
     bindings.wifiOn = [&] { return wifi; };
-    bindings.nickelSyncing = [&] { return syncing; };
+    bindings.busy = [&] { return syncing; };
     bindings.bluetooth = [&](QObject *, std::function<void(BluetoothPower)> reply) {
         ++queries;
         answer = std::move(reply);
     };
     bindings.turnOff = [&] {
-        require(!kobalt::mainthread::interactive(), "Wi-Fi off runs inside a declared wait");
+        require(!kobalt::mainthread::interactive(), "Sleep must declare the Wi-Fi wait");
         ++turnedOff;
         wifi = false;
     };
@@ -277,12 +310,11 @@ static void wifiPowerSaver()
     bool result = true;
     QEventLoop bluetoothWait;
     const auto save = [&] {
-        kobalt::saveNativeWifiPower(&context, bindings, "wifi-off before reader input",
-                                    [&](bool value) {
-                                        ++replies;
-                                        result = value;
-                                        bluetoothWait.quit();
-                                    });
+        kobalt::saveNativeWifiPower(&context, bindings, [&](bool value) {
+            ++replies;
+            result = value;
+            bluetoothWait.quit();
+        });
     };
     wifi = false;
     save();
@@ -308,8 +340,8 @@ static void wifiPowerSaver()
     answer(BluetoothPower::Off);
     require(replies == 6 && result && turnedOff == 1 && !wifi,
             "Bluetooth off turns Wi-Fi off once");
-    require(violations == 0, "the declared wait is not reported as a violation");
-    // A Bluetooth stack that never answers must not hold the opening.
+    require(violations == 0, "Sleep must not report an interactive wait");
+    // A Bluetooth stack that never answers must time out.
     wifi = true;
     save();
     require(replies == 6, "the Bluetooth query waits for an answer");
@@ -319,6 +351,28 @@ static void wifiPowerSaver()
             "an unanswered Bluetooth query keeps Wi-Fi on after the deadline");
     answer(BluetoothPower::Off);
     require(replies == 7 && turnedOff == 1, "a late Bluetooth answer is ignored");
+    save();
+    {
+        kobalt::UpdateWifiUse check;
+        {
+            kobalt::UpdateWifiUse download;
+            answer(BluetoothPower::Off);
+            require(!result && wifi, "an OTA starting during the Bluetooth query keeps Wi-Fi on");
+        }
+        const auto before = queries;
+        save();
+        require(queries == before && !result, "overlapping updates keep the saver inactive");
+    }
+    require(!kobalt::UpdateWifiUse::active(), "the last update releases Wi-Fi");
+    auto *request = new QObject;
+    bindings.turnOff = [&] {
+        require(!kobalt::mainthread::interactive(), "Sleep must still declare the wait");
+        delete request;
+    };
+    kobalt::saveNativeWifiPower(request, bindings, [&](bool) { ++replies; });
+    answer(BluetoothPower::Off);
+    require(replies == 9, "shutdown that deletes the request must not call its completion");
+    require(violations == 0, "Sleep must not report an interactive wait");
     kobalt::mainthread::setViolationHandler({});
 }
 
@@ -334,15 +388,24 @@ static void countNickelConnection(void *)
 // for a connection of its own or Nickel's browser is open over the reader.
 static void wifiHold()
 {
+    QStringList sources;
+    kobalt::setDiagnosticObserver([&](const QJsonObject &event) {
+        if (event.value("event").toString() == "wifi-request")
+            sources.append(event.value("source").toString());
+    });
     kobalt::nativeConnectWirelessSilently = countNickelConnection;
     kobalt_connect_wireless_silently(nullptr);
     require(nickelConnections == 1, "without a reader Nickel connects as usual");
     bool holding = true;
     auto *reader = new QWidget;
-    kobalt::holdNativeWifiOff(reader, [&] { return holding; });
+    quintptr request = 0;
+    kobalt::holdNativeWifiOff(reader, [&](quintptr caller) {
+        request = caller;
+        return holding;
+    });
     kobalt_connect_wireless_silently(nullptr);
-    require(nickelConnections == 1 && kobalt::nativeWifiHeldOff(),
-            "the reader's hold skips Nickel's connection");
+    require(nickelConnections == 1 && request != 0,
+            "the hook passes the caller to the reader before skipping a connection");
     holding = false;
     kobalt_connect_wireless_silently(nullptr);
     require(nickelConnections == 2, "a reader that does not hold Wi-Fi off lets Nickel connect");
@@ -360,6 +423,9 @@ static void wifiHold()
         kobalt::NativeSyncNetwork network(bindings);
         network.prepare(true, [](bool) { });
         require(kobalt::NativeSyncNetwork::preparing(), "a running request counts as preparing");
+        kobalt::setDiagnosticObserver({});
+        require(sources == QStringList({ "nickel-silent", "nickel-silent", "kosync" }),
+                "Only actual connection requests should be attributed to Nickel and KOSync");
         kobalt_connect_wireless_silently(nullptr);
         require(nickelConnections == 3,
                 "Nickel's dialogs may connect while Kobalt waits for a connection");
@@ -380,16 +446,47 @@ static void wifiHold()
             "a call from another thread is passed on without asking the reader");
     delete reader;
     kobalt_connect_wireless_silently(nullptr);
-    require(nickelConnections == 6 && !kobalt::nativeWifiHeldOff(),
+    require(nickelConnections == 6 && !kobalt::nativeWifiHeldOff(request),
             "a deleted reader ends the hold");
 }
 
 // Checks the Kobo connection controller, Wi-Fi release, signal levels, the power saver, the hold on Nickel's background connections and native prompts above the reader, with fake native calls.
 int main(int argc, char **argv)
 {
+    QTemporaryDir logs;
     QApplication app(argc, argv);
+    require(logs.isValid(), "Cannot create temporary diagnostics directory");
+    kobalt::initializeDiagnostics(logs.path(), false);
     wifiNotifications();
     wifiManagerLifetime();
+    {
+        std::atomic<int> reads{ 0 };
+        std::atomic<quint64> generation{ 1 };
+        bool overrideOn = false;
+        kobalt::nickel_qt5::WifiOverride setting(
+                [&] { return generation.load(); },
+                [&] {
+                    ++reads;
+                    require(kobalt::storage::onWriterThread(),
+                            "Wi-Fi decisions must not read settings on the GUI thread");
+                    return overrideOn;
+                });
+        require(setting.keepOn() && reads == 0, "Unknown Wi-Fi preference must keep the radio on");
+        const auto refresh = [&] {
+            setting.refresh();
+            require(kobalt::storage::drainWriterThread(), "Drain the Wi-Fi settings read");
+        };
+        refresh();
+        require(!setting.keepOn() && !setting.keepOn() && reads == 1,
+                "Reuse the worker result on wake and sync release");
+        generation = 0;
+        require(setting.keepOn(), "USB handoff retires the setting");
+        generation = 2;
+        require(setting.keepOn(), "Remount must not reuse a previous generation");
+        overrideOn = true;
+        refresh();
+        require(setting.keepOn() && reads == 2, "ForceWifiOn vetoes shutdown after refresh");
+    }
     wifiPowerSaver();
     wifiHold();
     nativePrompt();
@@ -401,6 +498,7 @@ int main(int argc, char **argv)
     bindings.workflow = &workflow;
     bindings.ready = [&] { return ready; };
     bindings.disabled = [&] { return disabled; };
+    bindings.nickelSyncing = [] { return false; };
     bindings.connecting = [&] { return connecting; };
     bindings.request = [&](bool showUi) {
         ++requests;
@@ -417,6 +515,13 @@ int main(int argc, char **argv)
         result = connected;
     };
     kobalt::NativeSyncNetwork::Clock::time_point now{};
+    int idleProbes = 0;
+    auto observer = bindings;
+    observer.ready = [&] {
+        ++idleProbes;
+        return ready;
+    };
+    kobalt::NativeSyncNetwork idle(observer);
     kobalt::NativeSyncNetwork network(bindings, [&] { return now; });
     network.prepare(false, done);
     require(replies == 1 && result && requests == 0,
@@ -498,6 +603,17 @@ int main(int argc, char **argv)
         owned.release();
         require(turnedOff == 1, "a connection the user asked for stays on");
         ready = false;
+        owned.prepare(false, done);
+        ready = true;
+        connecting = false;
+        emit workflow.internetIsAccessible();
+        {
+            kobalt::UpdateWifiUse update;
+            owned.release();
+        }
+        owned.release();
+        require(turnedOff == 1 && ready, "a shared OTA connection outlives KOSync release");
+        ready = false;
         kobalt::NativeSyncNetwork without(bindings);
         without.prepare(false, done);
         ready = true;
@@ -566,6 +682,55 @@ int main(int argc, char **argv)
         emit workflow.internetIsAccessible();
         radioNetwork.release();
         require(turnedOff == 4 && radio, "an interactive request leaves the radio on");
+        radio = ready = false;
+        radioNetwork.prepare(false, done);
+        radioNetwork.cancel();
+        radioNetwork.release();
+        require(turnedOff == 5, "Skip can cancel before release while the radio is starting");
+        const int beforeSharing = cancelled;
+        radioNetwork.prepare(false, done);
+        kobalt::NativeSyncNetwork update(bindings);
+        update.prepare(true, done);
+        radioNetwork.cancel();
+        radioNetwork.release();
+        require(turnedOff == 5 && cancelled == beforeSharing && connecting,
+                "an update waiting for the same connection survives cancellation");
+        ready = radio = true;
+        connecting = false;
+        emit workflow.internetIsAccessible();
+        require(result && !kobalt::NativeSyncNetwork::preparing(), "the update connects");
+        bool syncing = false;
+        releasing.nickelSyncing = [&] { return syncing; };
+        kobalt::NativeSyncNetwork shared(releasing);
+        ready = radio = false;
+        shared.prepare(false, done);
+        ready = radio = true;
+        connecting = false;
+        emit workflow.internetIsAccessible();
+        syncing = true;
+        shared.release();
+        syncing = false;
+        shared.release();
+        require(turnedOff == 5 && radio, "Nickel's sync takes over the connection");
+        releasing.mayTurnOff = [] { return false; };
+        kobalt::NativeSyncNetwork forced(releasing);
+        ready = radio = false;
+        forced.prepare(false, done);
+        ready = radio = true;
+        connecting = false;
+        emit workflow.internetIsAccessible();
+        forced.release();
+        require(turnedOff == 5 && radio, "release respects a shutdown veto after connecting");
+        releasing.mayTurnOff = {};
+        releasing.nickelSyncing = {};
+        kobalt::NativeSyncNetwork unknown(releasing);
+        ready = radio = false;
+        unknown.prepare(false, done);
+        ready = radio = true;
+        connecting = false;
+        emit workflow.internetIsAccessible();
+        unknown.release();
+        require(turnedOff == 5 && radio, "a missing sync query leaves shutdown to Nickel");
         ready = connecting = false;
         replies = savedReplies;
         requests = savedRequests;
@@ -597,6 +762,8 @@ int main(int argc, char **argv)
     emit workflow.connectionCancelled();
     require(replies == 9 && !result,
             "explicit native cancellation wins even if an address became available");
+    require(idleProbes == 0 && !kobalt::NativeSyncNetwork::preparing(),
+            "a shared workflow must not probe idle controllers or leave a pending request");
 }
 
 #include "native_sync_network.moc"

@@ -27,6 +27,8 @@
 #include <utility>
 #include <tuple>
 
+class QThread;
+class ldomXPointer;
 class ldomXPointerEx;
 class ldomXRange;
 struct ldomNode;
@@ -54,6 +56,7 @@ public:
     const char *name() const override { return "crengine"; }
 
     bool initializeFonts() override;
+    void prepareLayoutFonts() override;
     QStringList fontFaces() override;
     QVector<ReadingFont> fontCatalog() override;
 
@@ -71,8 +74,8 @@ public:
     bool openResources(std::shared_ptr<ResourceCache> resources, const QMap<QString, qint64> &sizes,
                        QSize size, const QJsonObject &saved, QString *error,
                        OpeningProgress progress = {}, OpeningResult *result = nullptr,
-                       std::function<void()> coverReady = {},
-                       std::function<void()> cacheReady = {}) override;
+                       std::function<void()> coverReady = {}, std::function<void()> cacheReady = {},
+                       std::function<bool()> cancelled = {}) override;
     bool rebindResources(const std::shared_ptr<ResourceCache> &resources,
                          const QMap<QString, qint64> &sizes) override;
     // Set before opening. CREngine keeps parsed books and their pages in
@@ -175,7 +178,7 @@ public:
     QVector<PageLink> pageLinks() override;
     LinkDetails linkDetails(const QString &source, bool preview = true,
                             const std::function<bool()> &current = {},
-                            bool noteOnly = false) override;
+                            LinkLookup lookup = {}) override;
     SearchBatch searchPage(const QString &query, int page) override;
     // Worker-only, incremental preparation. The cache belongs to this layout.
     bool prepareSearch() override;
@@ -214,6 +217,10 @@ public:
     bool validMainTextRange(const QString &first, const QString &after,
                             bool *deferred = nullptr) const override;
     QPair<QString, QString> mainTextHints(bool forFrame = false) const override;
+    bool mainTextScanPending() const override;
+    bool prepareChapterImages(const std::function<bool()> &current) override;
+    bool prepareMainTextHints(const std::function<bool()> &current) override;
+    QJsonObject mainTextHintRecord() const override;
     QString chapterBoundaryPosition(const QVector<ChapterLink> &links, int index,
                                     bool *deferred = nullptr) const override;
     QString afterChapter(const QVector<ChapterLink> &links, int index,
@@ -278,8 +285,8 @@ public:
     }
 
     // With the koblaze fork only, experimental. A spine item that is shown
-    // alone is laid out in slices of about `pages` pages of text, so that no
-    // layout is longer than that. Each slice starts on a new page. Zero lays
+    // alone is laid out in slices of about `pages` pages of text. A slice can
+    // grow to reach a distant position or find a page to end on. Zero lays
     // out a spine item as a whole. Takes effect when a spine item is shown.
     void setChapterSlices(int pages)
     {
@@ -287,8 +294,7 @@ public:
         if (pages != slicePages_) {
             slicePages_ = pages;
             sliceExtra_ = 0;
-            for (auto &slice : sliceHistory_)
-                slice.extra = 0;
+            sliceTarget_ = -1;
         }
     }
 
@@ -323,14 +329,15 @@ public:
     // stayInChapter, it starts earlier near a chapter's end, so that a full screen stays in
     // the chapter. Without it, the text continues past the chapter to fill the screen.
     QImage imageFromAnchor(bool stayInChapter = true) override;
-    bool loadNextImage() override;
-    // The idle book keeps its active layout, not images or an alternate layout.
-    void releaseImages() override;
+    bool retryImage(int index) override;
+    bool loadNextImage(const std::function<bool()> &current = {}) override;
+    void releaseImages(bool keepCurrentPage = false) override;
     void keepImagesAt(const QStringList &positions) override;
     // The resource names of the images on these screens of this document, as
     // pagesOf() numbers them: every column of a two-column screen.
     QSet<QString> imagesOnPages(const QVector<int> &pages);
     void releaseRetired() override;
+    void dropSideDocuments() override;
 
     // Compares the cached images of two pages ahead of a turn between them.
     // Cache key of a page's cached image, or 0. Never draws.
@@ -403,6 +410,8 @@ public:
     QJsonObject settingsState() const override;
 
 private:
+    void restoreMainTextHints(const QJsonObject &record);
+    bool ensureBoundaryToc() const;
     bool resolveTocFragments(int item) const;
     enum class AppearanceAction { Validate, Apply };
     bool updateAppearance(const appearance::Patch &patch, QSize size, OpeningProgress progress,
@@ -410,6 +419,9 @@ private:
     // Sets the current and next entries of `links` around `position`.
     ChapterSelection chapterAround(const QVector<ChapterLink> &links,
                                    const QString &position) const;
+    // The same for one exact place in the source.
+    ChapterSelection chapterAt(const QVector<ChapterLink> &links,
+                               const ldomXPointerEx &current) const;
     int chapterEndPage(const QVector<ChapterLink> &links, int next) const;
     ChapterSelection chapterSelectionAt(const QVector<ChapterLink> &links, const QString &position,
                                         int page) const;
@@ -464,6 +476,7 @@ private:
     bool setSearchBounds(const SearchBounds &bounds);
     struct SourceIndex;
     friend struct ReaderSourceIndexProbe;
+    friend struct DocumentCacheProbe;
     friend struct ReaderFootnoteProbe;
     friend struct ReaderFigureProbe;
     friend struct ReaderLocationProbe;
@@ -508,6 +521,10 @@ private:
     // How many times more extra text the layout takes, after a search that
     // found no clean end, and whether the last search found one.
     int sliceExtra_ = 0;
+    // The place that the slice was laid out to reach, in characters of the
+    // spine item, or -1. One layout then reaches a place far in the spine
+    // item, instead of one slice after the other.
+    int sliceTarget_ = -1;
     // Where the first line of the slice's first page starts below the top
     // of that page in the layout that cut the slice before it, or -1. The
     // same for the page that starts the next slice. Whether the slice
@@ -519,17 +536,40 @@ private:
     bool sliceLookAheadHidden_ = false;
     // The characters that are laid out from the start of the slice.
     int sliceReach() const;
+    // Finds the end of the slice again after sliceExtra_ grew, and returns
+    // true, when the layout on screen already has every block up to there.
+    bool keepsLayoutAtNewEnd();
 
     // The starts of the slices that the reader passed going forward, so
     // that going backward shows the same pages.
-    // Keep the successful lookahead so returning to the same slice does
+    // Going back lays out the slice up to the page that was left, so it does
     // not repeat the shorter layouts that failed to find a break.
     struct SliceStart
     {
-        int first = 0, forcedEnd = 0, extra = 0, top = -1;
+        int first = 0, top = -1;
     };
 
     QVector<SliceStart> sliceHistory_;
+
+    // A page that starts a block: a slice can start there. Its first
+    // character and the top of its text, as in SliceStart.
+    struct SliceRestart
+    {
+        int page = 0, first = 0, top = -1;
+    };
+
+    // The last such page from `below` down, over at most `pages` pages.
+    SliceRestart sliceRestart(int below, int pages) const;
+    // Records where the slices start before the next one, which starts at
+    // `page` with the character `first`.
+    void leaveSlice(int page, int first);
+    // The same starts for the page map, which takes them when the next slice
+    // has its layout, and the start of the slice that their pages count from.
+    QVector<SliceRestart> slicePlaces_;
+    int slicePlacesFrom_ = 0;
+    // Lays out the slice before this one, up to and with the page `shown` of
+    // this one. `edge` is the page there that starts this slice, or -1.
+    bool layoutSliceBefore(int shown, int *edge);
 
     // True on the extra pages after the end of the slice. They are the
     // first pages of the next slice.
@@ -539,10 +579,27 @@ private:
     // `current`, the layout stops when that says other work waits: the
     // slice that was shown comes back, with its pages.
     bool enterNextSlice(const std::function<bool()> &current = {});
+    // The same for the slice before, when the reader goes back.
+    bool enterPreviousSlice(const std::function<bool()> &current);
+    bool replaceSlice(const std::function<bool()> &current, const std::function<bool()> &layout);
+    // The direction of the turn that reached this page, or 0 after a jump.
+    int lastTurn_ = 0;
+    // Shows the slice that starts at `start` again, or the one after it that
+    // has the place `before`.
+    bool showSliceFrom(const SliceStart &start, int before);
+    // How many pages after the start of the slice before it the last slice
+    // started.
+    int sliceMoved_ = 0;
     // Set while a slice is laid out ahead: true stops that layout.
     std::function<bool()> sliceInterrupt_;
-    // Finds the end of the slice after a layout.
-    void cutSlice();
+    // Set while a slice is replaced: the old one can still come back.
+    bool replacingSlice_ = false;
+    // Finds the end of the slice after a layout. With `searched`, the pages
+    // are those of the last search, which found none to end the slice at.
+    void cutSlice(bool searched = false);
+    // Lays out the next slice. With `target`, the layout reaches that place
+    // where it can. With `shown`, the slice has that page of this one.
+    bool advanceSlice(int target = -1, int shown = -1);
     // True when the page starts with the first text of a block.
     bool pageStartsBlock(int page, int *before) const;
     // How far below the top of the page its first text starts, or -1.
@@ -556,7 +613,7 @@ private:
     // rectangle at the end of the layout, which gives the last page.
     bool inWindow(ldomNode *node) const;
     // True when a contents entry can be ordered against a position: it has a
-    // page, or it is outside the window.
+    // page, or it is outside the window or the slice.
     bool hasChapterPlace(const ChapterLink &link, const ldomXPointerEx &pointer) const;
 
     // True when the one spine item of the window is laid out in slices.
@@ -567,6 +624,8 @@ private:
 
     // The characters of text in one slice, for the current font and page.
     int sliceSize() const;
+    int textHeight() const;
+    void resizePage();
     // Asks for a new layout of the document for another slice.
     void relayout();
     // One neighbouring unit, prepared in the background or retained after
@@ -579,6 +638,8 @@ private:
     // engine to each other. A page turn parks the build at its next stop
     // check, and the next quiet moment lets it go on from there, so that no
     // work is lost.
+    FullDocument prepareFullDocumentWith(const std::function<bool()> &current, bool cachedOnly,
+                                         void (*start)(QThread *));
     struct FullBuild;
     std::shared_ptr<FullBuild> building_;
     // The document of the whole book that prepareFullDocument() built, with
@@ -597,6 +658,7 @@ private:
     // Gives `next`, another document of this book, what the page estimate,
     // search and links learned about the text. None of it depends on the
     // layout, so a change of appearance does not measure the book again.
+    void carryBoundaries(EngineDocument &next) const;
     void carryTextKnowledge(EngineDocument &next) const;
     // Keeps `old`, which this document replaced, for releaseRetired().
     void retire(std::unique_ptr<EngineDocument> old);
@@ -646,9 +708,6 @@ private:
     // The kept document of the unit that starts at `first`, when it was
     // opened with `settings` for the page of this document.
     std::unique_ptr<EngineDocument> takeKept(int first, const QJsonObject &settings);
-    // Drops every other document of the book, including the one opened
-    // ahead and the kept ones.
-    void dropSideDocuments();
     // Opens another document of the same book with `settings`. Null when it
     // cannot open or `current` stops it.
     std::unique_ptr<EngineDocument> openSide(const QJsonObject &settings,
@@ -662,6 +721,8 @@ private:
     // slice.
     void prepareNextItem(const std::function<bool()> &current);
     void preparePreviousItem(const std::function<bool()> &current);
+    bool matchesAhead(int first, int last) const;
+    bool canPreviewAhead(int direction) const;
     const QVector<bool> &nonLinearSpineItems() const;
     int adjacentSpineItem(int direction) const;
     QPair<int, int> neighbouringUnit(int item, int direction) const;
@@ -702,6 +763,8 @@ private:
     int spineItemText() const;
     // The characters of the spine item before a position, or -1.
     int textBefore(const QString &position) const;
+    static int textBefore(const ldomXPointer &pointer);
+    static int textBeforeBlock(ldomNode *block);
     // Gives the slice to the engine before a layout.
     void applySlice();
     // Lays out more of the slice until it ends at a page that starts a
@@ -714,6 +777,13 @@ private:
     // Gives the pages of the text that has a layout to the page estimate.
     // Only after a layout that was not stopped.
     void observeLayout();
+    // The same for a slice: the part of it that has no real pages yet.
+    void observeSlice();
+    // The page of the slice that starts at the character `before` of the
+    // spine item, or -1. A page without text shares its count with the page
+    // after it. The page that starts a block there comes first, as a slice
+    // starts at one, and otherwise the last page with that count.
+    int pageAtText(int before) const;
 
     // The part of a spine item that the page on the screen belongs to: its
     // item, its first and last engine character of `characters`, and the
@@ -724,6 +794,17 @@ private:
     };
 
     RoughPlace roughPlace() const;
+    RoughPlace roughPlace(int page) const;
+    // After another slice took over the page at `from`: that page is now
+    // `page`. The next page number follows from it when it was placed last.
+    void movePlace(const RoughPlace &from, int page);
+    // Whether the page number was last placed at `place`.
+    bool placedAt(const RoughPlace &place) const;
+    void setPlace(const RoughPlace &place);
+    // A chapter that opens or gets another layout starts with its first slice.
+    // The page that was placed last can come from a later one. It then has
+    // another number in the slice that holds it now.
+    void movePlaceToSlice();
     // Forgets the pages that the layout gave before a change of settings.
     void forgetObservedPages();
     // A digest of everything that decides the pages, from settingsState().
@@ -755,7 +836,7 @@ private:
     void restorePageEstimate(const QJsonValue &saved);
     // Lays out the slice that starts at `first` characters. `top` is
     // where its first page starts its text in the layout that cut it, or -1.
-    bool layoutSlice(int first, int forcedEnd = 0, int extra = 0, int top = -1);
+    bool layoutSlice(int first, int forcedEnd = 0, int extra = 0, int top = -1, int target = -1);
     // Lays out the slice that holds `position` when it is another one.
     bool showSliceOf(const QString &position);
     // Lays out the slice that holds the character `before` of the spine item,
@@ -805,6 +886,8 @@ private:
     // with `policySheet_`: the page estimate asks for it on every turn.
     mutable QByteArray policySheet_, policyBase_, policy_;
     QByteArray documentCachePolicy() const;
+    int parserFormat() const;
+    quint32 parsedBookChecksum(int format) const;
     qint64 cacheBytes_ = 0;
     bool openedFromCache_ = false;
     bool bypassDocumentCache_ = false;
@@ -817,7 +900,8 @@ private:
     using ChapterPositions = QVector<ldomXPointerEx>;
     QVector<ChapterLink> chapterPages(QVector<ChapterLink> links,
                                       ChapterPositions *positions) const;
-    QVector<ChapterLink> tocChapters(ChapterPositions *positions = nullptr) const;
+    QVector<ChapterLink> tocChapters(ChapterPositions *positions = nullptr,
+                                     QVector<int> *pendingImages = nullptr) const;
 
     // Chapter entries resolved for one pagination: their pages, and the
     // entries with a page sorted by source position. Resolving every entry
@@ -827,6 +911,7 @@ private:
         quint64 layout = 0;
         bool toc = false;
         QVector<ChapterLink> source, links;
+        QVector<int> pendingImages;
         // Keep resolved DOM positions for this layout. Parsing indexed XPath
         // strings again walks sibling nodes in large single-file songbooks.
         std::shared_ptr<ChapterPositions> positions;
@@ -854,6 +939,9 @@ private:
     // redoes by itself.
     quint64 layoutSignature() const;
     void prepareChapterIndexes(const EngineDocument &shown, const std::function<bool()> &current);
+    // The place of each contents entry in the source, or nothing when stopped.
+    QStringList chapterSourcePositions(const QVector<ChapterLink> &chapters,
+                                       const std::function<bool()> &current) const;
     const ChapterIndex &chapterIndex(ChapterIndex &index, const QVector<ChapterLink> &source,
                                      bool toc) const;
     const ChapterIndex *chapterIndexFor(const QVector<ChapterLink> &links) const;
@@ -869,9 +957,15 @@ private:
     bool skipOpeningIndent_ = true;
     int margin_ = defaultMarginPixels(), topMargin_ = defaultVerticalMarginPixels(margin_),
         bottomMargin_ = defaultVerticalMarginPixels(margin_);
+    void configureFontParameters(const FontWeightAxis &axis, const FontOpticalSizeAxis &optical);
     void activateFontParameters() const;
+    int renderWeight_ = 400;
+    float renderOpticalSize_ = 0;
     // Capped at the measured crossover; no full-book text allocation is needed.
     static constexpr int fastShapingMinimum = 250000;
+    // Measured on opens: slices of up to about 30 pages can cost a fifth more
+    // with it, and a slice of 85 pages less than half.
+    static constexpr int fastSliceShapingMinimum = 60000;
     int shapingText_ = 0;
     int shapingOverride_ = -1;
     bool fastShaping() const;
@@ -900,6 +994,9 @@ private:
     int wordSpacing_ = 100;
     int justificationTracking_ = 0;
     bool hangingPunctuation_ = false;
+    QString ruledLines_ = QStringLiteral("off"), ruledShade_ = QStringLiteral("medium"),
+            ruledWidth_ = QStringLiteral("column");
+    int ruledOffset_ = 0;
     QString widowsOrphans_ = "publisher";
     QSize alternateViewport_;
     int alternateColumns_ = 1, alternateColumnSpacing_ = 0, layoutPpi_ = 0;
@@ -908,6 +1005,7 @@ private:
     bool swapOnly_ = false;
     QByteArray layoutCss_;
     QMap<int, QImage> cache_;
+    qint64 retainedPageKey_ = 0;
     // The pages whose last draw showed a placeholder for an image that was
     // not loaded yet.
     QSet<int> placeholderPages_;
@@ -947,7 +1045,7 @@ private:
     // Finds the body text size while Normalize body text size is on, and sets
     // the engine's root font and relative font sizes from it.
     void applyBodyFont();
-    void measureBodyFont();
+    void measureBodyFont(bool relativeStylesReady = false);
     void configure(QSize size, const QJsonObject &saved);
 };
 
@@ -956,7 +1054,7 @@ private:
 float unpackedStorageFactor(qint64 totalKib);
 // MemTotal from the text of /proc/meminfo, or -1.
 qint64 totalMemoryKib(const QByteArray &meminfo);
-// MemAvailable (or MemFree on older kernels) from /proc/meminfo, or -1.
+// MemAvailable (or MemFree plus Inactive(file) on older kernels) from /proc/meminfo, or -1.
 qint64 availableMemoryKib(const QByteArray &meminfo);
 // VmRSS from /proc/self/status, or -1.
 qint64 processRssKib(const QByteArray &status);

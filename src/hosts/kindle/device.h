@@ -29,7 +29,9 @@ public:
 
     const DeviceState &state() const { return state_; }
 
-    bool initialized() const { return initialized_ && (!lifecycle || powerKnown); }
+    bool powerReady() const { return lifecycle ? powerKnown : initialized_; }
+
+    bool initialized() const { return initialized_ && powerReady(); }
 
     void refresh();
     void stop();
@@ -56,6 +58,8 @@ public:
     static DeviceState decode(const QMap<QString, PropertyReply> &values);
     static int percentToLevel(int percent, int maximum);
     static int levelToPercent(int level, int maximum);
+    // The smallest change in percent that always reaches another level.
+    static int percentStep(int maximum);
 signals:
     void changed();
     void batteryChanged();
@@ -68,7 +72,7 @@ signals:
     void lifecycleFailed(QString error);
 
 private:
-    Properties properties;
+    Properties properties, powerProperties;
     QTimer poll;
     DeviceState state_;
     QMap<QString, PropertyReply> sample;

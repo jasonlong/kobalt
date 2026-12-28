@@ -3,24 +3,33 @@
 #include <QString>
 #include <QIODevice>
 #include <memory>
+#include <vector>
 
 class QFile;
 
 namespace kobalt {
-// One archive directory, bounded to 4 MiB and 4096 entries. It retains no
-// resource bytes or open files and is released with its publication owner.
+namespace zip {
+struct Directory;
+}
+
+// One archive directory, bounded to 4 MiB and 4096 entries. Copies share
+// the directory and, for inspected files, one descriptor that pins the inode.
 class ZipResourceIndex
 {
 public:
-    ZipResourceIndex();
-    ~ZipResourceIndex();
-    ZipResourceIndex(const ZipResourceIndex &) = delete;
-    ZipResourceIndex &operator=(const ZipResourceIndex &) = delete;
+    bool empty() const { return !data_; }
+
+    bool matches(QIODevice &source) const;
+    // A batch keeps the descriptor open, even if a parent directory moves.
+    bool matchesPath(const QString &path) const;
 
 private:
     friend class ZipResource;
     struct Data;
-    std::unique_ptr<Data> data_;
+    friend class Publication;
+    std::shared_ptr<const Data> data_;
+    bool assign(QIODevice &source, const zip::Directory &contents, std::vector<int> offsets,
+                bool inspected);
     bool prepare(QIODevice &source);
 };
 

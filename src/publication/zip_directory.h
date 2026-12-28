@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QIODevice>
+#include <QFile>
+#include <sys/stat.h>
 #include <QtEndian>
 #include <limits>
 
@@ -11,8 +12,44 @@ T field(const QByteArray &bytes, int offset)
     return qFromLittleEndian<T>(reinterpret_cast<const uchar *>(bytes.constData() + offset));
 }
 
+struct FileIdentity
+{
+    // On 32-bit Android, the POSIX typedefs are narrower than the fstat fields.
+    decltype(stat::st_dev) device;
+    decltype(stat::st_ino) inode;
+    decltype(stat::st_size) size;
+    timespec modified, changed;
+
+    bool operator==(const FileIdentity &other) const
+    {
+        return device == other.device && inode == other.inode && size == other.size
+                && modified.tv_sec == other.modified.tv_sec
+                && modified.tv_nsec == other.modified.tv_nsec
+                && changed.tv_sec == other.changed.tv_sec
+                && changed.tv_nsec == other.changed.tv_nsec;
+    }
+};
+
+inline bool identity(QIODevice &source, FileIdentity &result)
+{
+    auto *file = qobject_cast<QFile *>(&source);
+    struct stat info{};
+    if (!file || file->handle() < 0 || fstat(file->handle(), &info) != 0
+        || !S_ISREG(info.st_mode)) {
+        return false;
+    }
+#if defined(__APPLE__)
+    result = { info.st_dev, info.st_ino, info.st_size, info.st_mtimespec, info.st_ctimespec };
+#else
+    result = { info.st_dev, info.st_ino, info.st_size, info.st_mtim, info.st_ctim };
+#endif
+    return true;
+}
+
 struct Directory
 {
+    FileIdentity file{};
+    bool hasIdentity = false;
     QByteArray entries, endRecord;
     quint64 offset = 0;
     int count = 0;
@@ -35,20 +72,41 @@ bool matchesClassicEndField(T classic, quint64 extended)
     return classic == std::numeric_limits<T>::max() || classic == extended;
 }
 
+// Finds the end record in the last bytes of a file. Some downloads and copies leave
+// bytes after it, so a record without a file end is accepted when its directory
+// ends exactly at the record, or when a ZIP64 locator precedes it.
+inline int endRecordAt(const QByteArray &tail, qint64 start)
+{
+    int trailing = -1;
+    for (int at = tail.size() - 22; at >= 0; --at) {
+        if (field<quint32>(tail, at) != 0x06054b50)
+            continue;
+        const auto end = at + 22 + field<quint16>(tail, at + 20);
+        if (end == tail.size())
+            return at;
+        const quint64 directoryEnd =
+                quint64(field<quint32>(tail, at + 12)) + field<quint32>(tail, at + 16);
+        if (trailing < 0 && end < tail.size()
+            && (directoryEnd == quint64(start + at)
+                || (at >= 20 && field<quint32>(tail, at - 20) == 0x07064b50)))
+            trailing = at;
+    }
+    return trailing;
+}
+
 // EPUB archives use one disk. ZIP64 may be present even when all values fit in ZIP32.
 inline bool readDirectory(QIODevice &source, Directory &result)
 {
+    result.hasIdentity = identity(source, result.file);
     const qint64 length = source.size();
     const auto start = qMax<qint64>(0, length - 65557 - 20);
     if (source.isSequential() || length < 22 || !source.seek(start))
         return false;
     const auto tail = source.read(length - start);
-    int end = tail.size() - 22;
-    for (; end >= 0; --end)
-        if (field<quint32>(tail, end) == 0x06054b50
-            && end + 22 + field<quint16>(tail, end + 20) == tail.size())
-            break;
-    if (end < 0 || tail.size() != length - start)
+    if (tail.size() != length - start)
+        return false;
+    const int end = endRecordAt(tail, start);
+    if (end < 0)
         return false;
     quint64 count = field<quint16>(tail, end + 10);
     quint64 size = field<quint32>(tail, end + 12);
@@ -70,8 +128,7 @@ inline bool readDirectory(QIODevice &source, Directory &result)
         const auto entries = field<quint64>(header, 32);
         const auto bytes = field<quint64>(header, 40), location = field<quint64>(header, 48);
         if (!matchesClassicEndField(disk, 0) || !matchesClassicEndField(centralDisk, 0)
-            || field<quint64>(header, 24) != entries
-            || !matchesClassicEndField(diskCount, entries)
+            || field<quint64>(header, 24) != entries || !matchesClassicEndField(diskCount, entries)
             || !matchesClassicEndField(quint16(count), entries)
             || !matchesClassicEndField(quint32(offset), location)
             || !matchesClassicEndField(quint32(size), bytes))

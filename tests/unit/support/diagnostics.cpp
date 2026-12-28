@@ -4,10 +4,12 @@
 #include "support/crash_context.h"
 #include "support/strings.h"
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSemaphore>
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QThread>
@@ -24,10 +26,15 @@
 
 // Count actual sync requests, while still performing the filesystem sync.
 static std::atomic<int> syncCalls{ 0 };
+static std::atomic<bool> failNextSync{ false };
 
 extern "C" int fdatasync(int descriptor)
 {
     ++syncCalls;
+    if (failNextSync.exchange(false)) {
+        errno = EIO;
+        return -1;
+    }
     static const auto sync = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "fsync"));
     if (!sync)
         qFatal("Cannot resolve the filesystem sync for the log test");
@@ -42,22 +49,193 @@ static QByteArray read(const QString &path)
     return file.readAll();
 }
 
+static void checkRecoveryWarning(const QString &log)
+{
+    QTemporaryDir volume;
+    if (!volume.isValid())
+        qFatal("Cannot create test volume");
+    const QDir root(volume.path());
+    const auto write = [&](const QString &name) {
+        QFile file(root.filePath(name));
+        if (!file.open(QIODevice::WriteOnly) || file.write("private data") != 12)
+            qFatal("Cannot create test file");
+    };
+    if (!root.mkdir("books") || !root.mkdir("FSCK0000.REC"))
+        qFatal("Cannot create test folders");
+    write("books/FSCK0001.REC");
+    write("FSCK-not-a-recovery-file");
+    write("FSCK0001.REC.bak");
+    write("FSCK012.REC");
+    write("FILE0000.epub");
+    if (!QFile::link(root.filePath("FILE0000.epub"), root.filePath("FSCK0002.REC")))
+        qFatal("Cannot create test link");
+    kobalt::nickel::checkOnboardRecoveryFiles(volume.path());
+    if (!kobalt::flushDiagnostics() || read(log).contains("fat-recovery-files"))
+        qFatal("Unrelated entries triggered a recovery warning");
+
+    write("fsck0003.rec");
+    write("FsCk1234.000");
+    write("FILE0005.CHK");
+    kobalt::nickel::checkOnboardRecoveryFiles(volume.path());
+    if (!kobalt::flushDiagnostics())
+        qFatal("Cannot flush recovery warning");
+    const auto bytes = read(log);
+    if (bytes.count("fat-recovery-files") != 1 || bytes.contains("fsck0003")
+        || bytes.contains("private data") || bytes.contains(volume.path().toUtf8()))
+        qFatal("Missing, repeated or identifying recovery warning");
+    for (const auto &line : bytes.split('\n')) {
+        const auto entry = QJsonDocument::fromJson(line).object();
+        if (entry.value("event") == "fat-recovery-files"
+            && (entry.value("severity") != "warning" || entry.value("count").toInt() != 3
+                || entry.value("main_thread").toBool(true)))
+            qFatal("Wrong severity, recovery file count or thread");
+    }
+}
+
+// A stalled opening must reach storage without a GUI event loop or a close.
+static void checkOpeningDiagnostics()
+{
+    QTemporaryDir logs;
+    if (!logs.isValid())
+        qFatal("Could not create opening log directory");
+    kobalt::initializeDiagnostics(logs.path(), false);
+    const auto path = logs.filePath("events.jsonl");
+    if (!kobalt::flushDiagnostics())
+        qFatal("Could not prepare opening diagnostics");
+    const auto waitForBatch = [](int timeout) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!kobalt::diagnosticWriterIdle() && elapsed.elapsed() < timeout) {
+            kobalt::diagnosticInput();
+            QThread::msleep(10);
+        }
+        if (!kobalt::diagnosticWriterIdle())
+            qFatal("Opening diagnostics waited for idle input or a lifecycle flush");
+    };
+    const int before = syncCalls.load();
+    {
+        kobalt::OpeningDiagnostics opening;
+        for (int i = 0; i < 12; ++i)
+            kobalt::diagnostic("opening-step", { { "step", i } });
+        waitForBatch(3000);
+        if (syncCalls.load() != before + 1 || read(path).count("opening-step") != 12)
+            qFatal("Opening events were not synced in one batch");
+        std::thread engine([] { kobalt::diagnostic("open-start"); });
+        engine.join();
+        waitForBatch(3000);
+        if (syncCalls.load() != before + 2 || !read(path).contains("open-start"))
+            qFatal("The next opening batch did not reach storage");
+        kobalt::diagnostic("reader-shown");
+    }
+    waitForBatch(3000);
+    if (syncCalls.load() != before + 3 || !read(path).contains("reader-shown"))
+        qFatal("First paint did not sync the last opening batch");
+
+    // Hold the worker through cancellation. Ending the scope must never wait
+    // for the pending write, even when the worker is already busy.
+    QSemaphore started, resume;
+    if (!kobalt::diagnosticTask([&] {
+            started.release();
+            if (!resume.tryAcquire(1, 3000))
+                qFatal("Opening waited for the diagnostic worker");
+        })
+        || !started.tryAcquire(1, 3000))
+        qFatal("Diagnostic worker did not start");
+    {
+        kobalt::OpeningDiagnostics opening;
+        kobalt::diagnostic("opening-failed");
+    }
+    resume.release();
+    waitForBatch(3000);
+    if (syncCalls.load() != before + 4 || !read(path).contains("opening-failed"))
+        qFatal("Abandoning the opening lost its diagnostics");
+}
+
+// Clear the events queued before the button press, including those still in the writer's batch.
+static void checkClearLog()
+{
+    QTemporaryDir logs;
+    if (!logs.isValid())
+        qFatal("Could not create log directory");
+    kobalt::initializeDiagnostics(logs.path(), false);
+    const auto path = logs.filePath("events.jsonl");
+    if (!kobalt::flushDiagnostics() || !read(path).contains("startup"))
+        qFatal("Could not prepare the log");
+    const auto backup = path + ".previous.bak";
+    if (!QFile::copy(path, backup) || !QFile::copy(path, path + ".previous")
+        || !QFile::copy(path, path + ".previous.5"))
+        qFatal("Could not copy the log");
+
+    // Queue the whole sequence on the worker so it takes it in one batch.
+    QSemaphore queued;
+    if (!kobalt::diagnosticTask([&] {
+            kobalt::diagnostic("before-clear");
+            kobalt::clearDiagnosticLog();
+            kobalt::diagnostic("after-clear");
+            queued.release();
+        })
+        || !queued.tryAcquire(1, 3000) || !kobalt::flushDiagnostics())
+        qFatal("Could not run the clear request");
+    const auto events = read(path);
+    if (events.contains("startup") || events.contains("before-clear")
+        || events.count("after-clear") != 1)
+        qFatal("Clearing the log lost the order of queued events");
+    if (!QFile::exists(backup))
+        qFatal("Clearing the log removed a user backup");
+    if (QFile::exists(path + ".previous") || QFile::exists(path + ".previous.5"))
+        qFatal("Clearing the log left rotated logs behind");
+}
+
+// Only the complete model UUID identifies a family. Keep serial numbers out of every report.
+static void checkDeviceFields()
+{
+    using kobalt::nickel::diagnosticDeviceFields;
+    const QByteArray fields("PRIVATE-SERIAL-391,4.9.77,4.45.23646,4.9.77,4.9.77,");
+    const auto check = [&](const char *id, const char *family) {
+        const auto uuid =
+                QByteArray("00000000-0000-0000-0000-") + QByteArray(id).rightJustified(12, '0');
+        const auto device = diagnosticDeviceFields(fields + uuid + "\r\n");
+        if (device.value("hardware_uuid").toString() != QString::fromLatin1(uuid)
+            || device.value("hardware_family").toString() != QString::fromLatin1(family)
+            || device.value("firmware").toString() != "4.45.23646" || device.size() != 3
+            || QJsonDocument(device).toJson().contains("PRIVATE-SERIAL"))
+            qFatal("Invalid or identifying diagnostics for model %s", id);
+    };
+    for (const char *id : { "390", "391", "393", "395" })
+        check(id, "recent");
+    for (const char *id : { "310", "320", "330", "360", "375", "379", "382" })
+        check(id, "vintage");
+    for (const char *id : { "350", "370", "371", "372", "373", "374", "376", "377", "378", "380",
+                            "381", "383", "384", "386", "387", "388", "389" })
+        check(id, "legacy");
+    // Mini, unassigned models, Tolino, and values that alias a known ID if truncated.
+    for (const char *id : { "340", "385", "392", "690", "691", "693", "999", "1391", "4294967687" })
+        check(id, "unknown");
+
+    for (const char *invalid : { "391", "10000000-0000-0000-0000-000000000391",
+                                 "00000000-0000-0000-0000-00000000x391" }) {
+        const auto device = diagnosticDeviceFields(fields + invalid);
+        if (device.size() != 1 || device.value("firmware").toString() != "4.45.23646")
+            qFatal("Invalid model UUID changed firmware or supplied a hardware family");
+    }
+    const QByteArray clara("00000000-0000-0000-0000-000000000393");
+    const auto colour =
+            kobalt::nickel::parseDeviceVersion("PRIVATE-SERIAL,x,6.1.286258,x,x," + clara);
+    if (colour.family != kobalt::nickel::HardwareFamily::Recent || colour.firmware != "6.1.286258")
+        qFatal("Clara Colour classification depended on the firmware version");
+    if (!diagnosticDeviceFields("PRIVATE-SERIAL,broken").isEmpty()
+        || !diagnosticDeviceFields("PRIVATE-SERIAL,x,private firmware,x,x,PRIVATE-SERIAL").isEmpty()
+        || !diagnosticDeviceFields(fields + "x," + clara).isEmpty()
+        || !diagnosticDeviceFields(fields + '\n' + clara).isEmpty()
+        || !diagnosticDeviceFields(fields + '\0' + clara).isEmpty()) {
+        qFatal("Malformed device fields disclosed arbitrary data");
+    }
+}
+
 static void checkDiagnostics(QCoreApplication &app)
 {
     kobalt::setDiagnosticSystem(kobalt::platform::processDiagnosticSystem());
-    const auto device = kobalt::nickel::diagnosticDeviceFields(
-            "PRIVATE-SERIAL,4.9.77,4.45.23646,4.9.77,4.9.77,00000000-0000-0000-0000-000000000390\n");
-    if (device.value("hardware_uuid").toString() != "00000000-0000-0000-0000-000000000390"
-        || device.value("firmware").toString() != "4.45.23646" || device.size() != 2
-        || QJsonDocument(device).toJson().contains("PRIVATE-SERIAL")) {
-        qFatal("Device diagnostics lost model or disclosed serial");
-    }
-    if (!kobalt::nickel::diagnosticDeviceFields("PRIVATE-SERIAL,broken").isEmpty()
-        || !kobalt::nickel::diagnosticDeviceFields(
-                    "PRIVATE-SERIAL,x,private firmware,x,x,PRIVATE-SERIAL")
-                    .isEmpty()) {
-        qFatal("Malformed device fields disclosed arbitrary data");
-    }
+    checkDeviceFields();
     const auto code = QStringLiteral("error.native_publication_transfer_timed_out");
     if (kobalt::diagnosticErrorCode(kobalt::strings::get(code.toLatin1().constData())) != code
         || kobalt::diagnosticErrorCode(code) != code || !kobalt::diagnosticErrorCode({}).isEmpty()
@@ -96,6 +274,7 @@ static void checkDiagnostics(QCoreApplication &app)
     // profile/mode switch. Verbose retention is checked separately below.
     kobalt::initializeDiagnostics(directory.path(), false);
     const auto path = (directory.path() + "/" + "events.jsonl");
+    checkRecoveryWarning(path);
     auto writer = [] {
         for (int i = 0; i < 600; ++i) {
             errno = EDOM;
@@ -175,6 +354,8 @@ static void checkDiagnostics(QCoreApplication &app)
     kobalt::flushDiagnostics();
     if (read(target) != "sentinel")
         qFatal("Logging failure damaged file");
+    checkOpeningDiagnostics();
+    checkClearLog();
     const int beforeNormal = syncCalls.load();
     QTemporaryDir quiet;
     kobalt::initializeDiagnostics(quiet.path(), false);
@@ -201,7 +382,6 @@ static void checkDiagnostics(QCoreApplication &app)
         qFatal("Observer lost fields or sampled memory on the caller");
     kobalt::setDiagnosticObserver({});
     kobalt::setDiagnosticFontBytes(123456);
-    kobalt::setDiagnosticNativeFontBytes(654321);
     QJsonObject sampledMemory;
     std::atomic<bool> sampled{ false };
     kobalt::sampleDiagnosticMemory([&](QJsonObject fields) {
@@ -218,7 +398,6 @@ static void checkDiagnostics(QCoreApplication &app)
         || !sampledMemory.value("peak_rss_kib").isDouble())
         qFatal("Explicit performance memory sample was lost");
     if (sampledMemory.value("private_font_bytes").toInt() != 123456
-        || sampledMemory.value("native_fallback_font_bytes").toInt() != 654321
         || sampledMemory.value("fd_soft_limit").toDouble() <= 0
         || !sampledMemory.value("resource_sample_monotonic_ms").isDouble())
         qFatal("Resource sample lost published font counters, descriptor limit or timestamp");
@@ -262,7 +441,6 @@ static void checkDiagnostics(QCoreApplication &app)
     }
     kobalt::setDiagnosticSystem(kobalt::platform::processDiagnosticSystem());
     kobalt::setDiagnosticFontBytes(0);
-    kobalt::setDiagnosticNativeFontBytes(0);
     if (syncCalls.load() != beforeNormal)
         qFatal("Memory sampling requested a storage sync");
     {
@@ -361,7 +539,17 @@ static void checkDiagnostics(QCoreApplication &app)
     kobalt::flushDiagnostics();
     if (syncCalls.load() <= beforeBoundary)
         qFatal("Empty lifecycle flush did not sync prior batches");
+    // A boundary for the current batch needs another sync only if the first failed.
+    for (bool fail : { false, true }) {
+        const int before = syncCalls.load();
+        failNextSync = fail;
+        kobalt::diagnostic("boundary", {}, kobalt::DiagnosticSeverity::Activity);
+        if (!kobalt::flushDiagnostics() || syncCalls.load() - before != (fail ? 2 : 1))
+            qFatal("Lifecycle flush lost a retry or repeated a successful sync");
+    }
     const auto quietBytes = read(quietPath);
+    if (quietBytes.count("\"event\":\"boundary\"") != 2)
+        qFatal("Lifecycle flush lost or duplicated a pending event");
     if (quietBytes.count("\"event\":\"turn\"") != 20 || !quietBytes.contains("\"sequence\":19")
         || !QRegularExpression(
                     "\"event\":\"save\"[^\\n]*\"severity\":\"error\"|\"severity\":\"error\"[^\\n]*\"event\":\"save\"")
@@ -371,6 +559,19 @@ static void checkDiagnostics(QCoreApplication &app)
         qFatal("Normal log lost activity fields or wrote a resource sample");
     if (sampledMemory.contains("kobalt_rss_kib") || sampledMemory.contains("kobalt_peak_kib"))
         qFatal("Kobalt's memory share was reported before its base");
+
+    // Queue both from the worker so the regular task cannot start before the memory sample.
+    if (kobalt::sampleDiagnostics([] { }))
+        qFatal("Quiet logging accepted a detailed sample");
+    QByteArray order;
+    if (!kobalt::diagnosticTask([&] {
+            if (!kobalt::diagnosticTask([&] { order += 'T'; }))
+                qFatal("Quiet logging rejected a diagnostic task");
+            kobalt::sampleDiagnosticMemory([&](QJsonObject) { order += 'M'; });
+        })
+        || !kobalt::flushDiagnostics() || order != "MT")
+        qFatal("Memory sampling lost priority over queued diagnostic tasks");
+
     // The base is taken once; later samples report memory above it.
     kobalt::markMemoryBase();
     kobalt::markMemoryBase();

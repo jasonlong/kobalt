@@ -1,8 +1,70 @@
+#include "app/reader/activity/activity_calendar.h"
+#include "app/reader/navigation/chapter_graph.h"
+#include "app/reader/settings/controls/tap_zone_button.h"
+#include "app/reader/settings/settings_panel.h"
+#include "app/reader/settings/sleep_editor.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/dialogs/modal_overlay.h"
 #include "suite.h"
 
 #include "fixture.h"
 
 using namespace desktop_tests;
+
+void DesktopTests::labelBaselines_data()
+{
+    QTest::addColumn<QString>("name");
+    for (const auto *name :
+         { "tapZone", "settingsOptionsPage", "activityMonthsPage", "graphChapterWords",
+           "graphBookWords", "sleepEditorBackdrop", "sleepEditorStatus" })
+        QTest::newRow(name) << QString(name);
+}
+
+// Checks that descenders do not move captions or changing labels in fixed rows.
+void DesktopTests::labelBaselines()
+{
+    QFETCH(QString, name);
+    QWidget host;
+    ui::TapZoneButton zone(tapZones::Layout::LeftRight, tapZones::MenuTap::Enabled, false, &host);
+    if (name == "settingsOptionsPage")
+        new reader::SettingsPanel(&host, {});
+    ActivityCalendar calendar(&host, false);
+    ChapterGraph graph(&host);
+    reader::SleepEditor editor(&host, {});
+    host.show();
+    graph.show();
+    auto *label = host.findChild<QLabel *>(name);
+    QVERIFY(label || name == "tapZone");
+    if (label)
+        label->setFixedSize(ui::px(320), ui::px(60));
+    else
+        zone.resize(zone.sizeHint());
+
+    // The top of H must stay on the same row when a g extends below the baseline.
+    const auto inkRows = [&](const QString &text) {
+        QImage image;
+        if (label) {
+            label->setText(text);
+            image = label->grab(label->contentsRect()).toImage();
+        } else {
+            zone.setText(text);
+            image = zone.grab(QRect(0, ui::px(232), zone.width(), ui::px(40))).toImage();
+        }
+        QRect rows;
+        for (int y = 0; y < image.height(); ++y)
+            for (int x = 0; x < image.width(); ++x)
+                if (qGray(image.pixel(x, y)) < 180) {
+                    rows |= QRect(0, y, 1, 1);
+                    break;
+                }
+        return rows;
+    };
+    const auto plain = inkRows("H");
+    const auto descender = inkRows("Hg");
+    QVERIFY(!plain.isEmpty());
+    QCOMPARE(descender.top(), plain.top());
+    QVERIFY(descender.bottom() > plain.bottom());
+}
 
 void DesktopTests::inpageFootnotes_data()
 {
@@ -56,7 +118,12 @@ void DesktopTests::advancedText()
     QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
     fixture.window.openBook(book);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
-    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    // Let the first page paint and Hybrid prepare its neighbours before
+    // Settings covers the page and the test blocks the engine worker.
+    auto *openingReader = fixture.window.readerWindow();
+    QVERIFY(openingReader);
+    QTRY_VERIFY_WITH_TIMEOUT(openingReader->isVisible() && !openingReader->automation().busy(),
+                             10000);
     QCOMPARE(fixture.state().value("font_face").toString(), bookFont);
     const auto beforeStyling = fixture.state();
     const auto sampleFace =
@@ -84,7 +151,8 @@ void DesktopTests::advancedText()
             std::atomic_bool entered{ false };
         };
 
-        // Let Hybrid finish preparing neighbouring pages before blocking its worker.
+        // Opening the menu makes Hybrid prepare neighbouring pages again.
+        // Let that finish before blocking its worker.
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.window.readerWindow()->automation().busy(), 10000);
         auto gate = std::make_shared<Gate>();
         auto unblock = qScopeGuard([gate] { gate->release.release(); });
@@ -376,6 +444,227 @@ void DesktopTests::advancedText()
     QCOMPARE(savedWordSpacing->value(), 87);
 }
 
+// Check the Styling sheet, its preview, the draft and the saved book.
+void DesktopTests::ruledLines()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(fixture.state().value("ruled_lines").toString(), "off");
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("readingMenuSettings"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+
+    QVERIFY(!fixture.widget("settingsDisplayRuledLines"));
+    QVERIFY(!fixture.widget("settingsDisplayAccessibilityHeading"));
+    QVERIFY(fixture.press("settingsStyling"));
+    QVERIFY(revealSettingsOption(fixture, "settingsRuledLines"));
+    auto *lines = dynamic_cast<ui::CaptionButton *>(fixture.widget("settingsRuledLines"));
+    QVERIFY(lines);
+    QCOMPARE(lines->caption(), strings::get("settings.ruled_lines_off").toUpper());
+    QVERIFY(fixture.press("settingsRuledLines"));
+    QTRY_VERIFY(fixture.visible("settingsRuledLinesPopup"));
+    const auto preview = [&fixture] {
+        QImage image;
+        if (QTest::qWaitFor(
+                    [&fixture] {
+                        auto *widget = fixture.widget("settingsStylingPreview");
+                        return widget && widget->property("sample_ready").toBool();
+                    },
+                    10000))
+            image = fixture.widget("settingsStylingPreview")->grab().toImage();
+        return image;
+    };
+    // Shade, width and position have no effect without lines.
+    QVERIFY(!fixture.widget("settingsRuledLinesShade_dark")->isEnabled());
+    QVERIFY(!fixture.widget("settingsRuledLinesWidth_page")->isEnabled());
+    QVERIFY(!fixture.widget("settingsRuledLinesOffset")->isEnabled());
+    QVector<QImage> previews{ preview() };
+    for (const auto *choice : { "settingsRuledLines_solid", "settingsRuledLines_dotted",
+                                "settingsRuledLinesShade_lightest", "settingsRuledLinesShade_light",
+                                "settingsRuledLinesShade_black", "settingsRuledLinesShade_dark",
+                                "settingsRuledLinesWidth_text", "settingsRuledLinesWidth_page" }) {
+        QVERIFY(fixture.press(choice));
+        QVERIFY(qobject_cast<QAbstractButton *>(fixture.widget(choice))->isChecked());
+        const auto image = preview();
+        QVERIFY2(!image.isNull() && !previews.contains(image), choice);
+        previews.append(image);
+    }
+    // The check mark is black on the light grays and white on the dark ones.
+    for (const auto *shade : { "lightest", "light", "medium", "black", "dark" }) {
+        const QString name = QStringLiteral("settingsRuledLinesShade_") + shade;
+        QVERIFY(fixture.press(name.toUtf8().constData()));
+        auto swatch = fixture.widget(name.toUtf8().constData())->grab().toImage();
+        swatch = swatch.copy(swatch.rect().adjusted(swatch.width() / 4, swatch.height() / 4,
+                                                    -swatch.width() / 4, -swatch.height() / 4));
+        const bool dark = QByteArray(shade) == "dark" || QByteArray(shade) == "black";
+        int marked = 0;
+        for (int y = 0; y < swatch.height(); ++y)
+            for (int x = 0; x < swatch.width(); ++x)
+                marked += qGray(swatch.pixel(x, y)) == (dark ? 255 : 0);
+        QVERIFY2(marked > 0, shade);
+    }
+    auto *offset = qobject_cast<QSlider *>(fixture.widget("settingsRuledLinesOffset"));
+    QVERIFY(offset);
+    for (int points = 1; points <= 3; ++points) {
+        QVERIFY(fixture.press("settingsRuledLinesOffsetMore"));
+        QCOMPARE(offset->value(), points);
+        const auto image = preview();
+        QVERIFY2(!image.isNull() && !previews.contains(image), qPrintable(QString::number(points)));
+        previews.append(image);
+    }
+    // A quick second choice must not lose the picture still being drawn.
+    const auto button = [&fixture](const char *name) {
+        return qobject_cast<QAbstractButton *>(fixture.widget(name));
+    };
+    button("settingsRuledLinesShade_light")->click();
+    button("settingsRuledLines_solid")->click();
+    QVERIFY(!preview().isNull());
+    button("settingsRuledLinesShade_dark")->click();
+    button("settingsRuledLines_dotted")->click();
+    QCOMPARE(preview(), previews.last());
+    QVERIFY(fixture.press("settingsRuledLinesClose"));
+    QTRY_VERIFY(!fixture.visible("settingsRuledLinesPopup"));
+    QCOMPARE(lines->caption(), strings::get("settings.ruled_lines_dotted").toUpper());
+    QVERIFY(fixture.press("settingsRuledLines"));
+    QTRY_VERIFY(fixture.visible("settingsRuledLinesPopup"));
+    for (const auto *choice : { "settingsRuledLines_dotted", "settingsRuledLinesShade_dark",
+                                "settingsRuledLinesWidth_page" })
+        QVERIFY2(qobject_cast<QAbstractButton *>(fixture.widget(choice))->isChecked(), choice);
+    QCOMPARE(qobject_cast<QSlider *>(fixture.widget("settingsRuledLinesOffset"))->value(), 3);
+    QVERIFY(fixture.press("settingsRuledLines_solid"));
+    QVERIFY(fixture.press("settingsRuledLinesClose"));
+    QTRY_VERIFY(!fixture.visible("settingsRuledLinesPopup"));
+
+    const auto before = fixture.state();
+    QCOMPARE(before.value("ruled_lines").toString(), "off");
+    QVERIFY(fixture.press("settingsClose"));
+    QTRY_VERIFY(!fixture.visible("settingsPanel"));
+    QTRY_COMPARE(fixture.state().value("ruled_lines").toString(), "solid");
+    const auto after = fixture.state();
+    QCOMPARE(after.value("ruled_lines_shade").toString(), "dark");
+    QCOMPARE(after.value("ruled_lines_width").toString(), "page");
+    QCOMPARE(after.value("ruled_lines_offset").toInt(), 3);
+    for (const auto *key : { "page", "pages", "position" })
+        QCOMPARE(after.value(key), before.value(key));
+    const auto saved = storage::readJson(fixture.paths.preferences());
+    QCOMPARE(saved.value("ruled_lines").toString(), "solid");
+    QCOMPARE(saved.value("ruled_lines_shade").toString(), "dark");
+    QCOMPARE(saved.value("ruled_lines_width").toString(), "page");
+    QCOMPARE(saved.value("ruled_lines_offset").toInt(), 3);
+}
+
+// Checks the Nitpicks choice for finer text sizes and tighter lines: the steps it gives, and that turning it off keeps the saved values.
+void DesktopTests::fineTypography()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    QTRY_VERIFY(fixture.readingReady());
+
+    const auto openText = [&] {
+        if (!fixture.visible("navigationText"))
+            QVERIFY(fixture.press("readingPage"));
+        QTRY_VERIFY(fixture.visible("navigationText"));
+        if (!fixture.visible("textSize"))
+            QVERIFY(fixture.press("navigationText"));
+        QTRY_VERIFY(fixture.visible("textSize"));
+    };
+    const auto closeText = [&] {
+        QVERIFY(fixture.press("readingPage"));
+        QTRY_VERIFY(!fixture.visible("textSize") && fixture.readingReady());
+    };
+    const auto toggle = [&](bool on) {
+        if (!fixture.visible("readingMenuSettings"))
+            QVERIFY(fixture.press("readingPage"));
+        QTRY_VERIFY(fixture.visible("readingMenuSettings"));
+        QVERIFY(fixture.press("readingMenuSettings"));
+        QVERIFY(fixture.press("settingsSystem"));
+        QVERIFY(revealNitpick(fixture, "settingsFineTypography"));
+        QVERIFY(fixture.press("settingsFineTypography"));
+        QCOMPARE(qobject_cast<QCheckBox *>(fixture.widget("settingsFineTypography"))->isChecked(),
+                 on);
+        QVERIFY(fixture.press("settingsClose"));
+        QTRY_VERIFY(!fixture.visible("settingsPanel"));
+        QTRY_COMPARE(storage::readJson(fixture.paths.preferences())
+                             .value(appearance::fineTypographyKey)
+                             .toBool(),
+                     on);
+    };
+    // The caption must hold after the preview with the change comes back.
+    const auto settled = [&] {
+        return QTest::qWaitFor([&] { return previewSettled(fixture); }, 5000);
+    };
+    const auto press = [&](const char *button, const char *value, const QString &expected) {
+        QVERIFY(fixture.press(button));
+        QCOMPARE(labelText(fixture, value), expected);
+        QVERIFY(settled());
+        QCOMPARE(labelText(fixture, value), expected);
+    };
+    const auto points = [](const char *size) {
+        return strings::get("reader.text_size_value").arg(QString::fromLatin1(size));
+    };
+    const auto spacingStop = [&](qreal position) {
+        auto *slider = fixture.widget("lineSpacing");
+        const int inset = ui::metrics::control::sliderInset;
+        return fixture.click(
+                slider,
+                { inset + qRound((slider->width() - 2 * inset) * position), slider->height() / 2 });
+    };
+
+    // The normal steps and range.
+    openText();
+    QCOMPARE(labelText(fixture, "textSizeValue"), points("11"));
+    press("appearanceLarger", "textSizeValue", points("11.5"));
+    press("appearanceSmaller", "textSizeValue", points("11"));
+    QVERIFY(spacingStop(0));
+    QCOMPARE(labelText(fixture, "lineSpacingValue"), strings::percentage(100));
+    press("appearanceTighter", "lineSpacingValue", strings::percentage(100));
+    closeText();
+    QCOMPARE(fixture.state().value("line_spacing").toInt(), 100);
+
+    // Quarter points and line spacing down to 80%.
+    toggle(true);
+    openText();
+    press("appearanceSmaller", "textSizeValue", points("10.75"));
+    press("appearanceSmaller", "textSizeValue", points("10.5"));
+    press("appearanceSmaller", "textSizeValue", points("10.25"));
+    press("appearanceTighter", "lineSpacingValue", strings::percentage(99));
+    QVERIFY(spacingStop(0));
+    QCOMPARE(labelText(fixture, "lineSpacingValue"), strings::percentage(80));
+    press("appearanceTighter", "lineSpacingValue", strings::percentage(80));
+    QVERIFY(spacingStop(1. / 11));
+    QVERIFY(settled());
+    QCOMPARE(labelText(fixture, "lineSpacingValue"), strings::percentage(90));
+    closeText();
+    const auto check = [&](int quarterPoints, int spacing) {
+        QTRY_COMPARE(fixture.state().value("font_pixels").toInt(),
+                     quarterPointPixels(quarterPoints));
+        QCOMPARE(fixture.state().value("line_spacing").toInt(), spacing);
+    };
+    check(41, 90);
+
+    // Turning the choice off changes the steps, not the book.
+    toggle(false);
+    check(41, 90);
+    openText();
+    QCOMPARE(labelText(fixture, "textSizeValue"), points("10.25"));
+    QCOMPARE(labelText(fixture, "lineSpacingValue"), strings::percentage(90));
+    press("appearanceTighter", "lineSpacingValue", strings::percentage(90));
+    press("appearanceLarger", "textSizeValue", points("10.5"));
+    press("appearanceLarger", "textSizeValue", points("11"));
+    QCOMPARE(labelText(fixture, "lineSpacingValue"), strings::percentage(90));
+    press("appearanceLooser", "lineSpacingValue", strings::percentage(100));
+    press("appearanceTighter", "lineSpacingValue", strings::percentage(100));
+    closeText();
+    check(44, 100);
+}
+
 // Checks that panels and toolbars span a wide Mac window, Styling sheets keep their width, and toolbars follow narrower sizes.
 void DesktopTests::fullWidthPanels_data()
 {
@@ -545,6 +834,32 @@ void DesktopTests::globalLayout()
     QCOMPARE(second.value("top_margin_pixels"), first.value("top_margin_pixels"));
     QCOMPARE(second.value("bottom_margin_pixels"), first.value("bottom_margin_pixels"));
     QCOMPARE(second.value("orientation").toInt(), 2);
+
+    // Customize Full in the second book. The first book must use those rules on relaunch.
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("readingMenuSettings"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QTRY_VERIFY(fixture.visible("settingsStyling"));
+    QVERIFY(fixture.press("settingsStyling"));
+    const auto choose = [&](const char *name) {
+        return revealSettingsOption(fixture, name) && fixture.press(name);
+    };
+    QVERIFY(choose("settingsBeautifierSettings"));
+    QTRY_VERIFY(fixture.visible("settingsNormalizationOptions"));
+    QVERIFY(choose("settingsNormalizationFull"));
+    auto *wrapper = fixture.widget("settingsNormalizationWrapperMargins");
+    QVERIFY(wrapper && wrapper->isEnabled() && wrapper->property("checked").toBool());
+    QVERIFY(choose("settingsNormalizationMargins"));
+    QVERIFY(!wrapper->isEnabled());
+    QVERIFY(fixture.widget("settingsNormalizationCustom")->property("checked").toBool());
+    QVERIFY(fixture.press("settingsBack"));
+    QTRY_VERIFY(fixture.visible("settingsBeautifierSettings"));
+    QVERIFY(fixture.press("settingsClose"));
+    QTRY_VERIFY(fixture.readingReady());
+    QTRY_COMPARE(fixture.state().value("normalize_page_margins"), QJsonValue(false));
+    QCOMPARE(fixture.state().value("normalize_light_weights"), QJsonValue(true));
+    QTRY_COMPARE(storage::readJson(fixture.paths.preferences()).value("book_normalization_preset"),
+                 QJsonValue("custom"));
     fixture.window.close();
     QTRY_VERIFY(fixture.window.idle());
     desktop::Window relaunched(fixture.paths, fixture.fontInputs,
@@ -563,8 +878,123 @@ void DesktopTests::globalLayout()
     QCOMPARE(state().value("font_pixels"), first.value("font_pixels"));
     QCOMPARE(state().value("margin_pixels"), first.value("margin_pixels"));
     QCOMPARE(state().value("orientation").toInt(), 2);
+    QCOMPARE(state().value("normalize_page_margins"), QJsonValue(false));
+    QCOMPARE(state().value("normalize_light_weights"), QJsonValue(true));
     relaunched.close();
     QTRY_VERIFY(relaunched.idle());
+}
+
+// A copied margin is capped and saved before input. Rotation keeps that limit and the edited value.
+void DesktopTests::pageMargins()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    auto settings = storage::readJson(fixture.paths.preferences());
+    settings["page_margins"] = QJsonObject{ { "margin_pixels", 330 },
+                                            { "top_margin_pixels", 330 },
+                                            { "bottom_margin_pixels", 330 } };
+    QVERIFY(storage::writeJson(fixture.paths.preferences(), settings));
+    fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(1);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    const auto saved = [&] {
+        return storage::readJson(fixture.paths.preferences()).value("page_margins").toObject();
+    };
+    QCOMPARE(saved().value("margin_pixels").toInt(), 267);
+    QCOMPARE(saved().value("top_margin_pixels").toInt(), 267);
+    QCOMPARE(saved().value("bottom_margin_pixels").toInt(), 267);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(fixture.state().value("margin_pixels").toInt(), 267);
+    openPrologueBody(fixture);
+    const auto openLayout = [&](int expected) {
+        QVERIFY(fixture.press("readingPage"));
+        QTRY_VERIFY(fixture.visible("navigationLayout"));
+        QVERIFY(fixture.press("navigationLayout"));
+        QTRY_VERIFY(fixture.visible("appearanceMargins"));
+        for (const auto *name : { "appearanceMargins", "verticalMargins" }) {
+            auto *slider = qobject_cast<QSlider *>(fixture.widget(name));
+            QVERIFY(slider);
+            QCOMPARE(slider->maximum(), 267);
+            QCOMPARE(slider->value(), expected);
+        }
+    };
+    openLayout(267);
+    QVERIFY(fixture.press("appearanceNarrower"));
+    QVERIFY(fixture.press("verticalMarginsLess"));
+    QTRY_VERIFY(fixture.state().value("preview_ready").toBool()
+                && !fixture.state().value("preview_busy").toBool());
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_COMPARE(fixture.state().value("margin_pixels").toInt(), 264);
+    QTRY_COMPARE(saved().value("margin_pixels").toInt(), 264);
+    QCOMPARE(saved().value("top_margin_pixels").toInt(), 264);
+    QCOMPARE(saved().value("bottom_margin_pixels").toInt(), 264);
+    auto *rotate = fixture.window.findChild<QAction *>("desktopRotateDevice");
+    QVERIFY(rotate);
+    const auto portrait = fixture.window.readerWindow()->size();
+    rotate->trigger();
+    QTRY_COMPARE(fixture.window.readerWindow()->size(), portrait.transposed());
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(fixture.state().value("margin_pixels").toInt(), 264);
+    openLayout(264);
+}
+
+// The largest strips and margins leave less than one line on a landscape phone.
+void DesktopTests::phoneMargins()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    auto layout = headerfooter::presetLayout(headerfooter::Preset::Default);
+    layout.headerSize = layout.footerSize = headerfooter::maximumSize;
+    layout.stripPadding = headerfooter::maximumExtraHeight;
+    layout.progressBar = true;
+    auto settings = storage::readJson(fixture.paths.preferences());
+    settings[headerfooter::presetKey] = "custom";
+    settings[headerfooter::customKey] = headerfooter::toJson(layout);
+    settings["page_margins"] =
+            QJsonObject{ { "top_margin_pixels", 180 }, { "bottom_margin_pixels", 180 } };
+    QVERIFY(storage::writeJson(fixture.paths.preferences(), settings));
+    selectPreview(fixture, 3);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    openPrologueBody(fixture);
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    auto *rotate = fixture.window.findChild<QAction *>("desktopRotateDevice");
+    QVERIFY(page && rotate);
+    const auto portrait = page->image.size();
+    rotate->trigger();
+    QTRY_COMPARE(page->height(), 720);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QVERIFY(page->showHeader() && page->showFooter() && page->progressAtBottom());
+    QVERIFY(page->image.height() < 450);
+    // Count separate bands of ink on the rendered page, excluding the strips.
+    const auto lines = [](const QImage &image) {
+        int count = 0, lastInk = -10;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                if (qGray(image.pixel(x, y)) >= 128)
+                    continue;
+                if (y - lastInk > 5)
+                    ++count;
+                lastInk = y;
+                break;
+            }
+        }
+        return count;
+    };
+    QVERIFY(lines(page->image) >= 3);
+    QCOMPARE(fixture.state().value("top_margin_pixels").toInt(), 180);
+    QCOMPARE(fixture.state().value("bottom_margin_pixels").toInt(), 180);
+    rotate->trigger();
+    QTRY_COMPARE(page->image.size(), portrait);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QCOMPARE(lines(page->image.copy(0, 0, portrait.width(), 180)), 0);
+    const auto saved =
+            storage::readJson(fixture.paths.preferences()).value("page_margins").toObject();
+    QCOMPARE(saved.value("top_margin_pixels").toInt(), 180);
+    QCOMPARE(saved.value("bottom_margin_pixels").toInt(), 180);
 }
 
 // Checks landscape columns in Settings > Display: the spacing choice, rotation, one global setting and the last-page hint.
@@ -740,6 +1170,7 @@ void DesktopTests::columns()
     QCOMPARE(fixture.state().value("columns").toInt(), 1);
 }
 
+// Variable weight and optical size change independently and survive reopening.
 void DesktopTests::opticalSize()
 {
     Fixture fixture(false, true);
@@ -777,10 +1208,30 @@ void DesktopTests::opticalSize()
                         .value("font_face")
                         .toString()
                         .contains("Amstelvar"));
+    QTRY_VERIFY(previewSettled(fixture));
+    auto *weight = qobject_cast<QSlider *>(fixture.widget("variableFontWeight"));
+    QVERIFY(weight && weight->isVisible() && weight->minimum() < weight->maximum());
+    const auto initialWeight = weight->value();
+    const auto preview = [&] { return fixture.state().value("preview_settings").toObject(); };
+    const auto thickness = preview().value("weight_steps");
     QVERIFY(fixture.press("opticalSizeMore"));
     QTRY_COMPARE(
             fixture.state().value("preview_settings").toObject().value("font_optical_size").toInt(),
             15);
+    QTRY_VERIFY(previewSettled(fixture));
+    QCOMPARE(weight->value(), initialWeight);
+    auto *sample = fixture.widget("appearancePreview");
+    QVERIFY(sample && sample->isVisible());
+    const auto before = sample->grab().toImage();
+    const bool heavier = initialWeight < weight->maximum();
+    QVERIFY(fixture.press(heavier ? "variableHeavier" : "variableLighter"));
+    QTRY_VERIFY(previewSettled(fixture) && weight->value() != initialWeight);
+    const auto changed = weight->value();
+    QCOMPARE(changed > initialWeight, heavier);
+    QCOMPARE(preview().value("font_weight").toInt(), changed);
+    QCOMPARE(preview().value("font_optical_size").toInt(), 15);
+    QCOMPARE(preview().value("weight_steps"), thickness);
+    QVERIFY(sample->grab().toImage() != before);
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QTRY_VERIFY(fixture.state()
@@ -789,6 +1240,8 @@ void DesktopTests::opticalSize()
                         .contains("Amstelvar", Qt::CaseInsensitive));
     const auto selected = fixture.state();
     QCOMPARE(selected.value("font_optical_size").toInt(), 15); // Font declares a 14 pt default.
+    QCOMPARE(selected.value("font_weight").toInt(), changed);
+    QCOMPARE(selected.value("weight_steps"), thickness);
     QCOMPARE(selected.value("font_pixels").toInt(), defaultFontPixels());
     QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(fixture.visible("readingMenuReturn"));
@@ -798,5 +1251,7 @@ void DesktopTests::opticalSize()
     QTRY_COMPARE(opened.count(), 2);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     QCOMPARE(fixture.state().value("font_optical_size"), selected.value("font_optical_size"));
+    QCOMPARE(fixture.state().value("font_weight").toInt(), changed);
+    QCOMPARE(fixture.state().value("weight_steps"), thickness);
     QCOMPARE(fixture.state().value("font_face"), selected.value("font_face"));
 }

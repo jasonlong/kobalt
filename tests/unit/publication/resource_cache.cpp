@@ -3,6 +3,7 @@
 #include "publication/resource_cache.h"
 #include "publication/source_lease.h"
 #include <QCoreApplication>
+#include <QImage>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -153,6 +154,66 @@ int main(int argc, char **argv)
                 "Advisory inspection cleared a transfer failure");
     }
     {
+        ResourceCache cache({ "a", "b" }, ResourceCache::Access{ {}, {}, {}, [](const QString &) {
+                                                                    return QSize(1, 1);
+                                                                } });
+        QVector<int> deadlines;
+        cache.setImageLoader([&](const QString &, const ResourceCache::Sink &, QString *error,
+                                 QImage &, const ResourceCache::Transfer &request) {
+            deadlines.append(request.timeoutMs);
+            *error = "Simulated timeout";
+            return false;
+        });
+        cache.deferredImageSize("a");
+        cache.deferredImageSize("b");
+        require(!cache.imageReady("a") && !cache.loadNextImage(), "Expected an image failure");
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            require(!cache.imageReady("a") && cache.failedImageIndex() == 0
+                            && cache.statistics().value("image_error").toString()
+                                    == "Simulated timeout",
+                    "Lost the failed image or its diagnostic");
+            require(cache.retryImage(0) && !cache.retryImage(0) && !cache.loadNextImage(),
+                    "A duplicate tap increased the deadline twice");
+        }
+        require(!cache.imageReady("b") && !cache.loadNextImage(), "Missing second image");
+        cache.releaseBytes();
+        const QVector<int> expected{ 5000, 10000, 15000, 20000, 5000, 5000 };
+        require(!cache.imageReady("a") && !cache.loadNextImage() && deadlines == expected,
+                "Image retries leaked to other images or a new opening");
+    }
+    {
+        // Native raster fingerprints survive eviction, a new layout and a
+        // new opening. Altering one pixel must stop the read in each case.
+        QImage picture(32, 24, QImage::Format_ARGB32);
+        picture.fill(Qt::red);
+        auto makeCache = [&] {
+            auto cache = std::make_shared<ResourceCache>(
+                    QStringList{ "plate" },
+                    ResourceCache::Access{
+                            {}, {}, {}, [&](const QString &) { return picture.size(); } });
+            cache->setImageLoader([&](const QString &, const ResourceCache::Sink &, QString *,
+                                      QImage &result, const ResourceCache::Transfer &) {
+                result = picture;
+                return true;
+            });
+            return cache;
+        };
+        auto cache = makeCache();
+        require(cache->deferredImageSize("plate") == picture.size() && !cache->imageReady("plate")
+                        && cache->loadNextImage() && cache->nativeRaster("plate") == picture,
+                "The raster was not available to the first draw");
+        auto layout = cache->fresh();
+        auto rebound = cache->fresh();
+        require(rebound->rebind(*makeCache()), "Cannot rebind native image cache");
+        cache->releaseBytes();
+        picture.setPixel(4, 12, qRgb(0, 0, 0));
+        for (auto &candidate : { cache, layout, rebound }) {
+            require(!candidate->imageReady("plate") && !candidate->loadNextImage()
+                            && candidate->failure() == ResourceCache::Failure::Changed,
+                    "A second native decode silently replaced the original pixels");
+        }
+    }
+    {
         int failedLoads = 0, goodLoads = 0;
         ResourceCache images(
                 { "bad", "good" },
@@ -175,7 +236,9 @@ int main(int argc, char **argv)
                 "Optional image failure stopped the session or lost its warning");
         require(images.loadNextImage() && goodLoads == 1 && images.readBounded("good", 2) == "ok",
                 "One failed image prevented later images from loading");
-        require(images.imageReady("bad") && images.size("bad") == -1 && failedLoads == 1,
+        require(!images.imageReady("bad") && images.failedImageIndex() == 0
+                        && images.size("bad") == -1 && failedLoads == 1
+                        && images.statistics()["pending_images"].toInt() == 0,
                 "Failed image was repeatedly queued or retried while painting");
         images.releaseBytes();
         require(images.statistics()["failed_images"].toInt() == 0
@@ -230,6 +293,69 @@ int main(int argc, char **argv)
                         && !image.error().isEmpty()
                         && image.statistics()["failed_images"].toInt() == 0,
                 "Changed bytes were treated as an optional image failure");
+    }
+    {
+        ResourceCache images(
+                { "page", "preview" },
+                [](const QString &, const ResourceCache::Sink &, QString *error) {
+                    *error = "Synthetic image timeout";
+                    return false;
+                },
+                cancelled);
+        require(!images.imageReady("page") && !images.loadNextImage(),
+                "Expected a failed page image");
+        require(!images.drawPreview([&] { images.imageReady("preview"); })
+                        && images.statistics()["pending_images"].toInt() == 0
+                        && images.statistics()["failed_images"].toInt() == 1
+                        && !images.imageReady("page") && images.failedImageIndex() == 0,
+                "A failed preview queued a transfer or cleared an unrelated page failure");
+    }
+    {
+        // With no scaled copy, returning to an evicted illustration needs
+        // another transfer. A timeout must still leave the book usable.
+        int attempts = 0;
+        ResourceCache images(
+                { "picture", "other" },
+                [&](const QString &name, const ResourceCache::Sink &sink, QString *error) {
+                    if (name == "picture") {
+                        if (++attempts == 2) {
+                            *error = "Synthetic image timeout";
+                            return false;
+                        }
+                        return sink("png", 3);
+                    }
+                    std::array<char, ResourceCache::blockBytes> block{};
+                    for (qint64 left = ResourceCache::budgetBytes; left > 0; left -= block.size())
+                        if (!sink(block.data(), block.size()))
+                            return false;
+                    return true;
+                },
+                cancelled);
+        require(!images.imageReady("picture") && images.loadNextImage() && images.loadImage("other")
+                        && images.size("other") == ResourceCache::budgetBytes
+                        && images.statistics()["evictions"].toInt() == 1,
+                "Could not evict the original image");
+        if (images.imageReady("picture"))
+            images.size("picture");
+        else
+            images.loadNextImage();
+        require(attempts == 2 && images.error().isEmpty() && !images.imageReady("picture")
+                        && images.failedImageIndex() == 0,
+                "An evicted image failed outside the retry path");
+        require(images.retryImage(0) && images.loadNextImage() && attempts == 3
+                        && images.readBounded("picture", 3) == "png",
+                "An evicted image could not be retried");
+        // The two images cannot reside in the cache together. Each one
+        // must be ready when painted without queuing yet another repaint.
+        bool painted = false;
+        require(!images.imageReady("other")
+                        && images.loadNextImage({},
+                                                [&] {
+                                                    painted = images.imageReady("other")
+                                                            && images.imageReady("picture");
+                                                })
+                        && painted && images.statistics()["pending_images"].toInt() == 0,
+                "Images larger than the combined cache kept evicting each other during redraw");
     }
     int calls = 0;
     bool changed = false;

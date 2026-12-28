@@ -1,5 +1,6 @@
 #pragma once
-#include "sliders.h"
+#include "ui/controls/sliders/setting_slider.h"
+#include "ui/controls/sliders/range_overview.h"
 #include "page_thumbnail_cache.h"
 #include <QImage>
 #include <QPair>
@@ -32,13 +33,15 @@ public:
         syncRange();
         updateCaption();
     }
-    void setChapterJumps(bool enabled, bool keepNavigation = false);
+
     void setChapterBar(bool enabled, bool keepNavigation = false);
     void setChapterPosition(int index, int count, QString title, int percent, int bookPage,
                             int bookPages, const QVector<int> &chapterPages,
                             const QString &printed = {});
     void setBookmarkedPages(const QVector<int> &pages);
+
     const QVector<int> &markedPages() const { return bookmarkedPages; }
+
     void setCurrentPageBookmarked(bool marked);
     void setPreview(int page, QImage image, bool bookmarked = false);
     void cancel();
@@ -62,14 +65,14 @@ public:
 
     bool chapterNavigationPending() const { return chapterBar && navigationPending; }
 
-    int selectedPage() const { return candidate; }
+    int selectedPage() const { return pendingTurn >= 0 ? pendingTurn : candidate; }
 
     bool previewReady() const { return ready; }
 
     QRect previewBounds() const;
     QRect barBounds() const;
     QRect panelBounds() const;
-    std::function<void(int, QSize)> previewRequested;
+    std::function<void(QVector<int>, QSize)> previewRequested;
     std::function<void(int)> accepted;
     std::function<void(int)> chapterRequested, pageRequested;
     std::function<void()> cancelled;
@@ -118,7 +121,8 @@ private:
     int zoomLevel = 0, rangeFirst = 0, rangeLast = 0;
     QImage preview;
     PageThumbnail *preceding, *following;
-    int pendingPreview = -1;
+    QVector<int> pendingPreviews;
+    int pendingTurn = -1;
     PageThumbnailCache thumbnails;
     int displayedPage = -1;
     bool ready = false;
@@ -132,9 +136,11 @@ private:
     QString secondaryStyle;
     int firstMainPage = 0, lastMainPage = 0;
     bool chapterBar = false, currentPageBookmarked = false;
-    bool chapterJumps = false, barVisible = true, relocating = false, overviewExpanded = false;
+    bool barVisible = true, relocating = false, overviewExpanded = false;
     bool actionsAttached = false;
     void choose(int page);
+    void previewTurn(int page);
+    void syncSelection();
     void step(int direction);
     void updateButtons();
     int maximumZoomLevel() const;

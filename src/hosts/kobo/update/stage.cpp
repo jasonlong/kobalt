@@ -1,8 +1,8 @@
 #include "stage.h"
+#include "storage_check.h"
 #include "publication/zip_directory.h"
 #include "publication/zip_resource.h"
 #include <QDir>
-#include <QJsonDocument>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QSet>
@@ -26,7 +26,9 @@ bool permitted(const QString &path)
 } // namespace
 
 bool stagePackage(QIODevice &archive, const QString &releases, const Package &release,
-                  QString &error, const Progress &progress, const std::function<bool()> &available)
+                  int installedBuild, QString &error, const Progress &progress,
+                  const std::function<bool()> &available,
+                  const std::function<bool(qint64)> &reserve)
 {
     error = QStringLiteral("Could not stage the Kobo package");
     const QString prefix = QStringLiteral(".adds/kobalt/releases/current/package/");
@@ -45,15 +47,20 @@ bool stagePackage(QIODevice &archive, const QString &releases, const Package &re
     while (manifest.valid() && !manifest.finished())
         bytes += manifest.next();
     QJsonObject files;
-    if (!manifest.valid() || !readManifest(bytes, release.tag, QT_VERSION >> 16, files))
+    int number = 0;
+    if (!manifest.valid() || !readManifest(bytes, release.tag, QT_VERSION >> 16, files, &number))
         return false;
-    const int number = packageBuildNumber(QJsonDocument::fromJson(bytes).object());
-    if (number < 0 || (release.buildNumber && number != release.buildNumber))
+    // A legacy feed can omit the number even when the archive has one.
+    if (number < 0 || (release.buildNumber && number != release.buildNumber)
+        || (installedBuild && number && number <= installedBuild))
         return false;
     qint64 remaining = 512 * 1024 * 1024;
     qint64 total = 0;
     for (auto it = files.begin(); it != files.end(); ++it)
         total += qint64(it.value().toObject().value("size").toDouble());
+    if (total > remaining || (reserve && !reserve(total + bytes.size())))
+        return false;
+    QSet<QString> folders;
     qint64 written = 0;
     if (progress)
         progress(Phase::Unpack, 0, total);
@@ -88,6 +95,15 @@ bool stagePackage(QIODevice &archive, const QString &releases, const Package &re
         ZipResource stream;
         if (!stream.open(archive, name, index, remaining) || !dest.mkpath(QFileInfo(output).path()))
             return false;
+        for (auto slash = relative.lastIndexOf('/'); slash >= 0;) {
+            const auto folder = dest.filePath("package/" + relative.left(slash));
+            if (folders.contains(folder))
+                break;
+            folders.insert(folder);
+            if (!slash)
+                break;
+            slash = relative.lastIndexOf('/', slash - 1);
+        }
         remaining -= stream.size();
         QFile file(output);
         if (!file.open(QIODevice::WriteOnly))
@@ -124,9 +140,17 @@ bool stagePackage(QIODevice &archive, const QString &releases, const Package &re
         || fsync(version.handle()) != 0)
         return false;
     version.close();
-    if (!QDir(releases).rename(stage.path(), "incoming"))
+    // File sync alone does not persist the directory entries for the staged tree.
+    folders.insert(dest.filePath("package"));
+    for (const auto &folder : folders)
+        if ((available && !available()) || !syncPath(QFile::encodeName(folder)))
+            return false;
+    if ((available && !available()) || !syncPath(QFile::encodeName(stage.path()))
+        || !QDir(releases).rename(stage.path(), "incoming"))
         return false;
     stage.setAutoRemove(false);
+    if (!syncPath(QFile::encodeName(releases)))
+        return false;
     error.clear();
     return true;
 }

@@ -1,3 +1,4 @@
+#include "ui/controls/options/described_option.h"
 #include "suite.h"
 
 #include "fixture.h"
@@ -8,10 +9,10 @@ using namespace desktop_tests;
 // Controls keep their size.
 void DesktopTests::largeInterfaceScale()
 {
-    // Kobo shows the Light tab and names the exit action Exit Kobalt.
+    // A book opened from Nickel has a Light tab and a Back button.
     Fixture fixture(false, false, false, true, false, false, [](ReaderHostServices &services) {
         services.hardware.lightAvailable = [] { return true; };
-        services.display.backButtonLabel = strings::get("reader.exit");
+        services.display.backButtonLabel = strings::get("common.back");
     });
     QVERIFY(fixture.prepared);
     fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(1);
@@ -44,6 +45,10 @@ void DesktopTests::largeInterfaceScale()
                               "navigationLayout", "navigationLight", "navigationStats" })
         QVERIFY2(!fixture.widget(name)->property("labels_hidden").toBool(), name);
     QVERIFY(fixture.widget("readingMenuReturn")->width() > int(ui::metrics::chrome::cellWidth));
+    QCOMPARE(fixture.widget("readingMenuReturn")->accessibleName(), QStringLiteral("Back"));
+    auto *returnTitle = qobject_cast<QLabel *>(fixture.widget("readingMenuReturnTitle"));
+    QVERIFY(returnTitle && returnTitle->isVisible());
+    QCOMPARE(returnTitle->text(), QStringLiteral("Back"));
     // The status line grows with its text.
     auto *clock = qobject_cast<QLabel *>(fixture.widget("menuClock"));
     QVERIFY(clock);
@@ -129,7 +134,7 @@ void DesktopTests::largeInterfaceScaleLongExit()
             QVERIFY2(qAlpha(caption.pixel(x, y)) <= 128 || qGray(caption.pixel(x, y)) > 128,
                      "the exit caption must not draw in the arrow's cell");
     // The Library and the reader use one text size.
-    auto *start = fixture.window.findChild<standalone::StartScreen *>();
+    auto *start = fixture.window.findChild<shell::StartScreen *>();
     QVERIFY(start);
     const auto queryPixels = [start] {
         auto *query = start->library()->findChild<QLineEdit *>("librarySearchQuery");
@@ -158,4 +163,77 @@ void DesktopTests::largeInterfaceScaleLongExit()
     QCOMPARE(ui::textScale(), 1.0);
     QCOMPARE(queryPixels(), int(ui::px(36)));
     QVERIFY(start->library()->isVisible());
+}
+
+void DesktopTests::nitpicksTypographyPage_data()
+{
+    QTest::addColumn<bool>("light");
+    QTest::addColumn<bool>("refresh");
+    QTest::addColumn<int>("text");
+    // The rows for edge swipe limits and refresh strength depend on the device.
+    for (const bool light : { false, true })
+        for (const bool refresh : { false, true })
+            for (const int text : { 100, 125 })
+                QTest::addRow("%s%s-%d", light ? "light" : "no-light", refresh ? "-refresh" : "",
+                              text)
+                        << light << refresh << text;
+}
+
+// The heading and both rows of Typography share a page, whatever is above them.
+void DesktopTests::nitpicksTypographyPage()
+{
+    QFETCH(bool, light);
+    QFETCH(bool, refresh);
+    QFETCH(int, text);
+    auto lightState = std::make_shared<GestureLightState>();
+    Fixture fixture(false, false, false, true, false, false, [=](ReaderHostServices &services) {
+        services.hardware.lightAvailable = [=] { return light; };
+        services.display.strongPageTurnRefreshSupported = [=] { return refresh; };
+        if (light)
+            services.hardware.light = [lightState](QWidget *) {
+                return std::make_unique<GestureLight>(lightState);
+            };
+    });
+    QVERIFY(fixture.prepared);
+    selectPreview(fixture, 1);
+    auto *textSize = fixture.window.findChild<QComboBox *>("desktopTextSizePicker");
+    textSize->setCurrentIndex(textSize->findData(text));
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("readingMenuSettings"));
+    QVERIFY(fixture.press("settingsSystem"));
+    QVERIFY(revealNitpick(fixture, "settingsMenuGesture"));
+    QCOMPARE(fixture.widget("settingsSwipeLimits") != nullptr, light);
+    QCOMPARE(!fixture.widget("settingsPageTurnRefreshStrength")->isHidden(), refresh);
+    const auto output = qEnvironmentVariable("KOBALT_TEST_CAPTURE_DIR");
+    QStringList together;
+    for (int page = 1; page < 20; ++page) {
+        QCoreApplication::processEvents();
+        if (!output.isEmpty())
+            QVERIFY(fixture.window.readerWindow()->grab().save(
+                    QString("%1/nitpicks-%2-%3.png")
+                            .arg(output, QString::fromUtf8(QTest::currentDataTag()))
+                            .arg(page)));
+        QStringList shown;
+        for (const auto *name : { "settingsNitpicksTypographyHeading",
+                                  "settingsSideloadedFontsFirst", "settingsFineTypography" }) {
+            auto *row = fixture.widget(name);
+            QVERIFY(row);
+            const auto visible = row->visibleRegion().boundingRect();
+            // No row is cut in two by the end of a page.
+            QVERIFY2(visible.isEmpty() || visible == row->rect(), name);
+            if (!visible.isEmpty())
+                shown.append(name);
+        }
+        QVERIFY2(shown.isEmpty() || shown.size() == 3, qPrintable(shown.join(", ")));
+        together += shown;
+        auto *next = fixture.widget("settingsOptionsNext");
+        if (!next->isVisible() || !next->isEnabled())
+            break;
+        QVERIFY(fixture.press("settingsOptionsNext"));
+    }
+    QCOMPARE(together.size(), 3);
 }

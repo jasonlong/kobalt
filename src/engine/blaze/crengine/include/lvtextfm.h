@@ -109,6 +109,7 @@ enum ltext_extra_t {
     LTEXT_EXTRA_CSS_WORD_BREAK,         // word-break: break-all or keep-all
     LTEXT_EXTRA_CSS_TEXT_EMPHASIS,      // text-emphasis-style: kenten/bouten emphasis marks (value = css_text_emphasis_style_t)
     LTEXT_EXTRA_CSS_TEXT_COMBINE_UPRIGHT, // text-combine-upright (value = css_text_combine_upright_t)
+    LTEXT_EXTRA_CSS_TEXT_ORIENTATION,   // text-orientation: upright, sideways (value = css_text_orientation_t)
 };
 
 // Text color reserved values
@@ -156,7 +157,7 @@ typedef struct
             // (Note: width & height will be stored negative when they are in % unit)
             lUInt16        objflags; /**< \brief object flags */
             lInt16         width;    /**< \brief width of image or inline-block-box */
-            lInt16         height;   /**< \brief height of image or inline-block box */
+            lInt32         height;   // Blaze: a multi-page inline box can exceed 65535px
             lInt16         baseline; /**< \brief baseline of inline-block box */
             LVArray<InlineBoxBreak> * lines; // Blaze: pagination of multi-page inline boxes
         } o;
@@ -245,7 +246,7 @@ typedef struct
    lUInt32            y;           /**< start y position of line */
    lInt16             x;           /**< start x position */
    lUInt16            width;       /**< width */
-   lUInt16            height;      /**< height */
+   lInt32             height;      // Blaze: full height of a multi-page inline box
    lInt32             inline_end;   /**< vertical inline-axis used end, before width is remapped to column width */
    lUInt16            baseline;    /**< baseline y offset */
    lUInt16            width_overflow; /**< right edge glyph overflow over width (when hanging punctuation) */
@@ -427,6 +428,10 @@ class ldomMarkedRangeList;
 struct img_scaling_options_t;
 class BlockFloatFootprint;
 
+// Blaze: font bounds within a horizontal line, excluding extra line spacing.
+bool lvtextLineFontBounds( const formatted_text_fragment_t * buffer,
+                           const formatted_line_t * line, int & top, int & bottom );
+
 /* C++ wrapper class */
 class LFormattedText
 {
@@ -594,7 +599,8 @@ public:
 
     lString32Collection * GetInlineBoxLinks( ldomNode * node );
 
-    void Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * marks = NULL,  ldomMarkedRangeList *bookmarks = NULL );
+    void Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * marks = NULL,  ldomMarkedRangeList *bookmarks = NULL,
+               ldomNode * block = NULL ); // Blaze: the lines of this block are reported to the buffer
 
     bool isReusable() { return m_pbuffer->is_reusable; }
     void requestLightFormatting() { m_pbuffer->light_formatting = true; }

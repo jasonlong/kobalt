@@ -397,6 +397,9 @@ void inpageFootnotes()
                     noteTarget = detail.target;
                 }
                 if (detail.label == "Return" && detail.kind == LinkKind::Passage) {
+                    require(document.linkDetails(link.source, true, {}, { false, true }).kind
+                                    == LinkKind::Passage,
+                            "Expanded detection treated a return to a note reference as a note");
                     backlink = link.rectangles.first().top() >= noteTop;
                     const auto word = document.wordAt(link.rectangles.first().center());
                     require(word.text == "Return",
@@ -419,13 +422,13 @@ void inpageFootnotes()
             }
             require(popup, "In-page notes disabled the existing popup");
             require(backlink, "Displayed note backlink has no usable hit region");
-            require(document.goTo(noteTarget), "Popup Show in book cannot open the note");
+            require(document.goTo(noteTarget), "Popup Follow link cannot open the note");
             auto targetPoint =
                     view.getDocument()
                             ->createXPointer(Utf8ToUnicode(noteTarget.toUtf8().constData()))
                             .toPoint();
             require(view.docToWindowPoint(targetPoint),
-                    "Popup Show in book opens an invisible note");
+                    "Popup Follow link opens an invisible note");
             require(document.goTo(origin), "Cannot return from the note to its reference");
             // Reflow and viewport layout reuse must use the new note policy.
             document.resize(QSize(1100, 700));
@@ -522,7 +525,7 @@ struct NoteCase
     QString included = {}, excluded = {};
 };
 
-kobalt::LinkDetails inspectNote(const NoteCase &test, bool dark)
+kobalt::LinkDetails inspectNote(const NoteCase &test, bool dark, kobalt::LinkLookup lookup = {})
 {
     static const QByteArray pixel = [] {
         QImage image(12, 12, QImage::Format_RGB32);
@@ -559,7 +562,7 @@ kobalt::LinkDetails inspectNote(const NoteCase &test, bool dark)
     const auto origin = model.position();
     const auto links = model.pageLinks();
     require(links.size() == 1, qPrintable(QString(test.name) + ": expected one reference"));
-    const auto details = model.linkDetails(links.first().source);
+    const auto details = model.linkDetails(links.first().source, true, {}, lookup);
     require(links.first().kind == kobalt::LinkKind::Unresolved
                     || links.first().kind == details.kind,
             "Frame link classification differs from popup routing");
@@ -598,11 +601,14 @@ void linksOutsideCurrentLayout()
     files["OEBPS/first.xhtml"] =
             "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>"
             "<a href='#caf%C3%A9'>Later</a> <a href='second.xhtml#caf%C3%A9'>1</a> "
-            "<a href='#hidden'>Hidden</a> <a role='doc-noteref' href='second.xhtml#missing'>Missing</a></p>"
+            "<a href='#hidden'>Hidden</a> <a role='doc-noteref' href='second.xhtml#missing'>Missing</a> "
+            "<a href='#absent'>Local</a> <a href='absent.xhtml#missing'>Absent</a></p>"
             + QByteArray("<p>A paragraph of the chapter for the reader to turn through.</p>")
                       .repeated(100)
             + "<p id='café'>The last passage.</p><div style='display:none'><p id='hidden'>Hidden passage.</p></div></body></html>";
     files["OEBPS/second.xhtml"].replace("id='destination'", "id='café'");
+    // The spine lists a file that the archive does not contain.
+    files["OEBPS/book.opf"].replace("Notes/foot%20notes.xhtml", "absent.xhtml");
     // A numeric link to a contents entry is a passage, including across a chapter window.
     files["OEBPS/nav.xhtml"].replace("second.xhtml'", "second.xhtml#caf%C3%A9'");
     QTemporaryDir directory;
@@ -636,14 +642,14 @@ void linksOutsideCurrentLayout()
             require(later && later->getRendMethod() == erm_final, "Missing linked paragraph");
             doc->getRendBlockCache().remove(later);
         }
-        QString nextSource;
+        QString nextSource, sectionStart;
         const auto links = model.pageLinks();
         if (slicePages < 0) {
             LFormattedTextRef block;
             require(!doc->getRendBlockCache().get(later, block),
                     "Finding visible links formatted the offscreen destination");
         }
-        require(links.size() == 4, "The link fixture lost a reference");
+        require(links.size() == 6, "The link fixture lost a reference");
         for (const auto &link : links) {
             const auto details = model.linkDetails(link.source);
             require(model.position() == origin, "Inspecting a link moved the page");
@@ -660,8 +666,12 @@ void linksOutsideCurrentLayout()
                                 U"_doc_fragment_1_ missing")
                                 == lUInt32(-1),
                         "Inspecting a missing passage added its ID to the document");
+                sectionStart = details.sectionStart;
+            } else {
+                require(details.sectionStart.isEmpty(), "Unexpected section fallback");
             }
-            if (details.label == "Hidden" || details.label == "Missing") {
+            if (details.label == "Hidden" || details.label == "Missing" || details.label == "Local"
+                || details.label == "Absent") {
                 require(details.kind == LinkKind::Unavailable && details.target.isEmpty(),
                         "A missing or hidden passage became navigable");
             } else {
@@ -682,6 +692,10 @@ void linksOutsideCurrentLayout()
         model.setChapters({ { "Custom chapter", destinations["1"], -1, 0 } }, {});
         require(model.linkDetails(nextSource).chapter == "Custom chapter",
                 "Remote passage lost the host's chapter title");
+        require(!sectionStart.isEmpty() && model.goTo(sectionStart)
+                        && model.image(model.page()) == pages.value("1"),
+                "Missing anchor did not offer the start of the destination section");
+        require(model.goTo(origin), "Cannot return from the section start");
     }
 }
 
@@ -832,7 +846,7 @@ void styledNoteLookup()
                         && !ReaderSourceIndexProbe::lookupIncludes(model, 1),
                 "Listing styled links resolved the destination");
         const auto source = links.first().source;
-        const auto tap = model.linkDetails(source, true, {}, true);
+        const auto tap = model.linkDetails(source, true, {}, { true });
         if (!row.note && row.head == sheet)
             require(!ReaderSourceIndexProbe::lookupIncludes(model, 1),
                     "Ordinary publisher CSS forced a chapter layout");
@@ -862,7 +876,8 @@ void noteOnlyLookup()
                         "<a href='notes.xhtml#role'>the source</a> and "
                         "<a href='notes.xhtml#type'>the commentary</a>.</p>"
                         "<p>A claim that needs a source.<sup><a href='notes.xhtml#numbered'>1</a>"
-                        "</sup> More text follows it.</p>") },
+                        "</sup> More text follows it.</p>"
+                        "<p>Another claim.<a id='ref'></a><a href='notes.xhtml#star'>*</a></p>") },
               { "notes.xhtml",
                 test::publisherHtml(
                         "<h1>Second part</h1><p id='plain'>The second part begins here.</p>"
@@ -870,7 +885,9 @@ void noteOnlyLookup()
                         "<aside class='extra Footnote' id='class'><p>A class note.</p></aside>"
                         "<aside role='DOC-FOOTNOTE' id='role'><p>A role note.</p></aside>"
                         "<aside epub:type='EndNote' id='type'><p>A type note.</p></aside>"
-                        "<p id='numbered'>1. The source of the claim.</p>") } },
+                        "<p id='numbered'>1. The source of the claim.</p>"
+                        "<p id='star'><span><a href='text.xhtml#ref'><sup>*</sup></a> "
+                        "A second source.</span></p>") } },
             "<itemref idref='text.xhtml'/><itemref idref='notes.xhtml'/>");
     QTemporaryDir directory;
     require(directory.isValid() && test::writeBook(directory.path(), "taps.epub", files),
@@ -885,24 +902,29 @@ void noteOnlyLookup()
     model.setChapterSlices(25);
     require(model.showSpineItems(0, 0, &error) && model.go(0), qPrintable(error));
     const auto links = model.pageLinks();
-    require(links.size() == 6, "Missing links into the next chapter");
+    require(links.size() == 7, "Missing links into the next chapter");
     for (const auto &link : links)
         require(link.kind == LinkKind::Unresolved, "The fixture needs unmarked links");
     const auto loaded = [&] { return ReaderSourceIndexProbe::lookupIncludes(model, 1); };
 
-    const auto word = model.linkDetails(links[0].source, true, {}, true);
+    const auto word = model.linkDetails(links[0].source, true, {}, { true });
     require(word.kind == LinkKind::Passage && !loaded(),
             "A tap on a word link loaded its target chapter to rule out a note");
+    const auto preview = model.linkDetails(links[0].source, true, {}, { true, true });
+    require(preview.kind == LinkKind::Footnote && loaded()
+                    && preview.html.contains("The second part begins here."),
+            "The extra footnote setting skipped an unloaded passage");
+    ReaderSourceIndexProbe::discardLookup(model);
     QVector<LinkDetails> tapped{ word };
-    for (int i = 1; i < links.size() - 1; ++i) {
-        const auto marked = model.linkDetails(links[i].source, true, {}, true);
-        require(marked.kind == LinkKind::Footnote && !marked.html.isEmpty() && loaded(),
-                "A tap on a link to a marked note did not open the note");
-        tapped.append(marked);
+    for (int i = 1; i < links.size(); ++i) {
+        const auto note = model.linkDetails(links[i].source, true, {}, { true });
+        require(note.kind == LinkKind::Footnote && !note.html.isEmpty() && loaded(),
+                qPrintable("A tap did not open the remote note for " + note.label));
+        tapped.append(note);
         ReaderSourceIndexProbe::discardLookup(model);
     }
-    tapped.append(model.linkDetails(links.last().source, true, {}, true));
-    require(loaded(), "A link that looks like a note reference was answered without its target");
+    require(tapped.last().html.contains("A second source."),
+            "The symbol preview lost the note after its backlink");
     // The answer is the one of the full lookup.
     for (int i = 0; i < links.size(); ++i) {
         const auto full = model.linkDetails(links[i].source);
@@ -921,15 +943,20 @@ void remoteNoteSemantics()
                         "<p><a href='notes.xhtml#note'>remote</a> "
                         "<a role='doc-link' href='notes.xhtml#note'>passage override</a> "
                         "<a href='notes.xhtml#plain'>plain passage</a> "
-                        "An endnote<sup><a href='notes.xhtml#endnote' id='endnote'>1</a></sup>.</p>") },
+                        "An endnote<sup><a href='notes.xhtml#endnote' id='endnote'>1</a></sup>.</p>"
+                        "<p id='second'>Another passage.</p>") },
               { "middle.xhtml",
                 test::publisherHtml(QByteArray("<p>Intervening chapter.</p>").repeated(1500)) },
               { "notes.xhtml",
                 test::publisherHtml(
                         "<aside role='doc-footnote'><div><p id='note'>Publisher note.</p></div></aside>"
-                        "<p id='plain'>Ordinary passage.</p>"
+                        "<p>Example, 5, <a id='plain' href='text.xhtml#second'>12</a>, 20.</p>"
                         "<p class='endnote'><a href='text.xhtml#endnote' id='endnote'>1</a> "
-                        "Publisher endnote.</p>") } },
+                        "Publisher endnote.</p><p>More about the source.</p>"
+                        "<p class='endnote'>Last paragraph. "
+                        "<a role='doc-backlink' href='text.xhtml#endnote'>Return</a></p>"
+                        "<p class='endnote'><a role='doc-backlink' href='text.xhtml#second'>2</a> "
+                        "Next endnote.</p>") } },
             "<itemref idref='text.xhtml'/><itemref idref='middle.xhtml'/><itemref idref='notes.xhtml'/>");
     QTemporaryDir directory;
     require(directory.isValid() && test::writeBook(directory.path(), "notes.epub", files),
@@ -970,9 +997,25 @@ void remoteNoteSemantics()
                                    + details.label));
                 require((details.kind == LinkKind::Footnote) == note,
                         "Link classification disagrees with its preview");
-                if (endnote)
+                const auto extra = model.linkDetails(link.source, true, {}, { false, true });
+                if (details.label == "plain passage") {
+                    require(extra.kind == LinkKind::Footnote && extra.target == details.target
+                                    && extra.html.contains("Example, 5, 12, 20.")
+                                    && !extra.html.contains("Publisher endnote."),
+                            "An index preview must show just the entry containing the target");
+                } else {
+                    require(extra.kind == details.kind && extra.html == details.html,
+                            "More footnotes changed an explicit link or note");
+                }
+                if (endnote) {
                     require(details.html.contains("Publisher endnote."),
                             "The endnote preview lost the text after its backlink");
+                    require(details.html.contains("More about the source.")
+                                    && details.html.contains("Last paragraph."),
+                            "The endnote preview omitted a continuation paragraph");
+                    require(!details.html.contains("Next endnote."),
+                            "The endnote preview included the next backlink and note");
+                }
             }
         }
         if (chapter)
@@ -1045,6 +1088,16 @@ void noteMatching()
         { "four-digit reference", reference("2026"), note, LinkKind::Passage },
         { "long word", reference("notes"), note, LinkKind::Passage },
         { "punctuation only", reference("*"), note, LinkKind::Passage },
+        { "plain star", reference("*"), "<p id='note'>* A note without a backlink.</p>" },
+        { "plain dagger", reference("†"), "<p id='note'><span>†</span> A source.</p>" },
+        { "plain double dagger", reference("‡"), "<p id='note'>‡&#160;A source.</p>" },
+        { "different symbol", reference("*"), "<p id='note'>† A source.</p>", LinkKind::Passage },
+        { "asterisk divider", reference("*"), "<p id='note'>***</p>", LinkKind::Passage },
+        { "spaced divider", reference("*"), "<p id='note'>* * *</p>", LinkKind::Passage },
+        { "empty symbol note", reference("†"), "<p id='note'>† </p>", LinkKind::Passage },
+        { "symbol passage override", reference("*", "role='doc-link'"),
+          "<p id='note'>* A passage.</p>", LinkKind::Passage },
+        { "superscript star", reference("<sup>*</sup>"), note },
         { "superscript parent", "<p>A passage <sup><a href='#note'>annotation</a></sup>.</p>",
           note },
         { "subscript grandparent",
@@ -1110,6 +1163,45 @@ void noteMatching()
           {},
           {},
           "Continuation." },
+        { "styled paragraphs inside an endnote",
+          reference("1"),
+          "<aside epub:type='endnote'><p class='endnote' id='note'>First.</p>"
+          "<p class='endnote' id='detail'>Continuation.</p></aside><p>Outside.</p>",
+          LinkKind::Footnote,
+          {},
+          {},
+          {},
+          "Continuation.",
+          "Outside." },
+        { "paragraph note in a list",
+          reference("1"),
+          "<ol><li><p class='footnote' id='note'>First.</p><p>Continuation.</p></li>"
+          "<li><p>Another note.</p></li></ol>",
+          LinkKind::Footnote,
+          {},
+          {},
+          {},
+          "Continuation.",
+          "Another note." },
+        { "hidden endnote paragraphs",
+          reference("1"),
+          "<div style='display:none'><p class='endnote' id='note'>First.</p>"
+          "<p class='endnote'>Continuation.</p><p class='endnote' id='next'>Another note.</p></div>",
+          LinkKind::Footnote,
+          {},
+          {},
+          {},
+          "Continuation.",
+          "Another note." },
+        { "explicit paragraph boundary",
+          reference("1"),
+          "<p class='footnote' role='doc-footnote' id='note'>Only note.</p><p>Outside.</p>",
+          LinkKind::Footnote,
+          {},
+          {},
+          {},
+          "Only note.",
+          "Outside." },
         { "explicit passage", reference("1", "epub:type='link'"),
           "<aside id='note' epub:type='footnote'><p>Text.</p></aside>", LinkKind::Passage },
         { "explicit passage role", reference("1", "role='doc-link'"), note, LinkKind::Passage },
@@ -1138,6 +1230,17 @@ void noteMatching()
         { "inferred continuation",
           reference("1"),
           note + "<div><p>Continuation.</p></div><p id='next'>Another note.</p>",
+          LinkKind::Footnote,
+          {},
+          {},
+          {},
+          "Continuation.",
+          "Another note." },
+        { "Kobo sentence markers",
+          reference("1"),
+          note
+                  + "<p><span class='koboSpan' id='kobo.2.1'>Continuation.</span></p>"
+                    "<p><span class='koboSpan' id='kobo.3.1'><a id='next'></a>Another note.</span></p>",
           LinkKind::Footnote,
           {},
           {},
@@ -1204,6 +1307,46 @@ void noteMatching()
             inspectNote(test, dark);
         }
     }
+    // Glossary entries can precede their references. Keep navigation exclusions.
+    const QVector<NoteCase> extraCases{
+        { "earlier definition",
+          reference("term"),
+          {},
+          LinkKind::Footnote,
+          {},
+          {},
+          note,
+          "The note text.",
+          "A passage with a reference" },
+        { "earlier definition in a shared container",
+          reference("term"),
+          "</div><p>A passage after the reference.</p></div>",
+          LinkKind::Footnote,
+          {},
+          {},
+          "<div id='note'><p>The note text.</p><div>",
+          "The note text.",
+          "A passage" },
+        { "explicit backlink",
+          reference("return", "role='doc-backlink'"),
+          {},
+          LinkKind::Passage,
+          {},
+          {},
+          note },
+        { "chapter title", reference("chapter"), "<h2 id='note'>Title</h2>", LinkKind::Passage },
+        { "contents entry",
+          reference("chapter"),
+          note,
+          LinkKind::Passage,
+          {},
+          "<li><a href='c.xhtml#note'>Chapter</a></li>" },
+        { "standalone link", "<p><a href='#note'>Index</a></p>", note, LinkKind::Passage },
+        { "long passage", reference("section"), "<p id='note'>" + QByteArray(10001, 'a') + "</p>",
+          LinkKind::Passage },
+    };
+    for (const auto &test : extraCases)
+        inspectNote(test, false, { false, true });
 }
 } // namespace
 
@@ -1284,8 +1427,9 @@ int main(int argc, char **argv)
                     && details["nearby passage"].chapter == "References",
             "Link targets do not name their chapter");
     require(details["missing passage"].kind == LinkKind::Unavailable
-                    && details["missing passage"].target.isEmpty(),
-            "Missing target appeared navigable");
+                    && details["missing passage"].target.isEmpty()
+                    && !details["missing passage"].sectionStart.isEmpty(),
+            "Missing anchor should offer only the section start");
     require(details["website"].kind == LinkKind::Website
                     && details["website"].target == "https://example.org/book",
             "Website URL was changed or followed");

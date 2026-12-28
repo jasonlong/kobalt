@@ -99,6 +99,7 @@ int main(int argc, char **argv)
         events.push_back(event);
     });
     kobalt::nativePowerWrite = write;
+    const auto baseline = kobalt::SleepEvidence::snapshot();
     require(kobalt_power_write(42, payload, 3) == 3 && errno == EIO && calls == 1,
             "Unscoped write behavior changed");
     for (const auto outcome : { ssize_t(3), ssize_t(1), ssize_t(-1) }) {
@@ -127,6 +128,23 @@ int main(int argc, char **argv)
         }
     }
     require(calls == 14, "Record limit swallowed a native write");
+    const auto totals = kobalt::SleepEvidence::snapshot().since(baseline);
+    require(totals.value("observed_suspend_writes").toInt() == 3
+                    && totals.value("failed_suspend_writes").toInt() == 2,
+            "sleep must count only state writes, including short and interrupted failures");
+    kobalt::SleepEvidence start, end;
+    start.boot = 100;
+    start.monotonic = 80;
+    end.boot = 600100;
+    end.monotonic = 16080;
+    const auto summary = end.since(start);
+    require(summary.value("elapsed_ms").toInt() == 600000
+                    && summary.value("suspended_ms").toInt() == 584000
+                    && !summary.contains("failed_suspend_writes"),
+            "sleep summary must distinguish clock gaps from unobserved writes");
+    start.boot = -1;
+    require(!end.since(start).contains("suspended_ms"),
+            "missing boot clock must not be reported as zero suspend");
     kobalt::nativeTouchRead = read;
     kobalt::nativePowerStringToFile = power;
     for (const auto outcome : { ssize_t(4), ssize_t(1), ssize_t(0), ssize_t(-1) }) {
@@ -225,6 +243,11 @@ int main(int argc, char **argv)
     require(QDir().mkpath(root + "/sys/class/input/event0"), "Cannot create input fixture");
     require(QFile::link(device + "/input/input0", root + "/sys/class/input/event0/device"),
             "Cannot link input");
+    fixture(root + "/sys/devices/system/cpu/online", "0-1\n");
+    fixture(root + "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "ondemand\n");
+    fixture(root + "/proc/self/task/23/stat",
+            "23 (a ) /private/book) R 1 2 3 4 5 6 7 8 9 10 501 12 0\n");
+    fixture(root + "/proc/self/task/24/stat", "24 (incomplete) R 1 2\n");
     std::atomic<bool> onWorker{ false };
     const auto caller = std::this_thread::get_id();
     require(kobalt::sampleDiagnostics([&] {
@@ -253,6 +276,7 @@ int main(int argc, char **argv)
             "Cannot collect missing-debugfs fallback");
     bool raw = false, omitted = false, source = false, missing = false, truncated = false,
          driver = false;
+    bool powerSample = false, taskSample = false;
     bool legacySource = false, fallback = false, capabilities = false, resumeReason = false;
     int touchReads = 0;
     bool touchDuringWrite = false;
@@ -265,6 +289,15 @@ int main(int argc, char **argv)
             require(!QJsonDocument(event).toJson().contains("DO-NOT-READ-GLOBAL-HANDSHAKE")
                             && !QJsonDocument(event).toJson().contains("/private/book"),
                     "Fallback leaked unrelated kernel data");
+            if (name == "reading-power" && event.value("phase") == "startup") {
+                powerSample = event.value("online") == "0-1"
+                        && event.value("scaling_governor") == "ondemand"
+                        && !event.contains("time_in_state");
+            }
+            if (name == "reading-tasks" && event.value("phase") == "startup") {
+                const auto ticks = event.value("task_ticks").toObject();
+                taskSample = ticks.value("23") == "513" && !ticks.contains("24");
+            }
             if (name == "standby-kernel-capabilities") {
                 capabilities = event.value("kernel_release") == "2.6.35.3"
                         && !event.value("debugfs_mounted").toBool();
@@ -337,6 +370,7 @@ int main(int argc, char **argv)
                         && event.value("wakeup").toObject().value("value") == "enabled";
         }
     }
+    require(powerSample && taskSample, "Missing CPU policy or invalid per-thread CPU counters");
     require(raw && omitted && source && missing && truncated && driver,
             "Write, driver or wakeup evidence missing");
     require(legacySource && fallback && capabilities && resumeReason,
@@ -469,6 +503,19 @@ int main(int argc, char **argv)
                     && contextBytes.contains("2.6.35.3"),
             "Driver or kernel capabilities lost from session context");
     kobalt::setDiagnosticObserver({});
+    kobalt::setDetailedDiagnostics(false);
+    require(!kobalt::diagnosticsActive(), "Release test must run without a verbose observer");
+    const auto releaseStart = kobalt::SleepEvidence::snapshot();
+    expectedAttempt = 0;
+    result = -1;
+    {
+        kobalt::PowerWriteTrace trace("/sys/power/state", 32);
+        require(kobalt_power_write(42, payload, 3) == -1 && errno == writeError,
+                "Release counting changed the native error");
+    }
+    const auto release = kobalt::SleepEvidence::snapshot().since(releaseStart);
+    require(release.value("failed_suspend_writes").toInt() == 1,
+            "Release diagnostics dropped a failed suspend write");
     kobalt::pauseDiagnostics(true);
     require(!kobalt::sampleDiagnostics([] { }), "Paused diagnostics still sample the kernel");
     observedPowerResult = false;

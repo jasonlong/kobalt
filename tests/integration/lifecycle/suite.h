@@ -11,15 +11,24 @@ class ReaderLifecycleTests final : public QObject
     Q_OBJECT
 private slots:
     void init();
+    void kosyncCrosspointUpgrade();
+    void kosyncCrosspointFallback();
+    void kosyncCrosspointClippings();
+    void kosyncCrosspointBookmarkPlace();
+    void kosyncCrosspointBooks_data();
+    void kosyncCrosspointBooks();
+    void kosyncCrosspointLayoutChange();
+    void kosyncCrosspointRestart();
     void cleanup();
     void benchmarkChapterNavigation();
     void developmentOptions_data();
     void developmentOptions();
     void developmentStateReports_data();
     void developmentStateReports();
+    void teardownRemovesApplicationFilter_data();
     void teardownRemovesApplicationFilter();
     void settingsTeardownReleasesConfirmation();
-    void settingsStandaloneModeAsksBeforeRestart();
+    void settingsKobaltLibraryVisibility();
     void settingsChoiceSheetReusesRows();
     void interfaceFontSections_data();
     void interfaceFontSections();
@@ -40,13 +49,18 @@ private slots:
     void backgroundWriteFailureRetriesWithoutCountingPause();
     void chargingCableReadingTime_data();
     void chargingCableReadingTime();
-    void standaloneReadingHistory_data();
-    void standaloneReadingHistory();
+    void readerReadingHistory_data();
+    void readerReadingHistory();
     void menuOverIllustration();
+    void popupAfterRefresh_data();
+    void popupAfterRefresh();
     void navigationDismissalWaitsForPanel_data();
     void navigationDismissalWaitsForPanel();
+    void jumpKeepsPanelUntilPageReady();
     void uneditedPanelTransitions_data();
     void uneditedPanelTransitions();
+    void progressDefaultNavigate_data();
+    void progressDefaultNavigate();
     void lightReplacesDefaultMenu_data();
     void lightReplacesDefaultMenu();
     void appearanceApplyOnNavigation_data();
@@ -61,6 +75,7 @@ private slots:
     void appearanceFailedPreviewDismisses_data();
     void appearanceFailedPreviewDismisses();
     void appearanceApplyFailureCanExit();
+    void appearanceResourceFailureKeepsPageTurnsAndSettings();
     void appearanceCloseDuringPreview_data();
     void appearanceCloseDuringPreview();
     void appearanceSleepDuringFirstEdit();
@@ -68,14 +83,18 @@ private slots:
     void appearanceDragsDuringPreview();
     void sleepDuringTurnResumesReadingClock();
     void pageTurnsResumeWhenReaderIsShownAfterSleep();
+    void readerAsPageOfAnotherWindow_data();
     void readerAsPageOfAnotherWindow();
     void closeWithPendingBookmark();
     void pageTurnTimingIgnoresNoopNavigation();
     void pageButtonsAfterTouchUseDeliveryTime();
+    void pageResizeDuringHold();
     void pageFrameDuringHold_data();
     void pageFrameDuringHold();
     void pageImageDuringHold_data();
     void pageImageDuringHold();
+    void pageNumberDuringHold();
+    void shortTapAfterHoldTimeout();
     void pageGestureBurstIgnoresRapidTurns();
     void exitThroughReaderAndReopen();
     void closeGuardUsesTapTime();
@@ -100,11 +119,16 @@ private slots:
     void rotationOwnership();
     void closedReaderDoesNotSaveSleepScreen_data();
     void closedReaderDoesNotSaveSleepScreen();
+#ifdef Q_OS_LINUX
+    void usbStorageLifetime();
+#endif
     void usbDoesNotSaveSleepScreen();
     void sleepScreenFollowsDecimalPercentages_data();
     void sleepScreenFollowsDecimalPercentages();
     void usbSavesBeforeReleaseWithinDeadline_data();
     void usbSavesBeforeReleaseWithinDeadline();
+    void closeWaitsForBookmarkRetry_data();
+    void closeWaitsForBookmarkRetry();
     void persistedSleepScreenRejectsStaleAndDamagedFrames();
     void homeSleepScreenUsesSelectedBook();
     void readerUsesSelectedSleepScreen_data();
@@ -157,6 +181,8 @@ private slots:
     void sleepPngOverlaysUseEitherFolder();
     void sleepNativePreviewFollowsSettings();
     void sleepSettingsShowWhereToAddPngs();
+    void openSettingsSavedBeforeLeaving_data();
+    void openSettingsSavedBeforeLeaving();
     void activityCoverReplacement();
     void sleepCustomEditorShowsTheCover_data();
     void sleepCustomEditorShowsTheCover();
@@ -169,12 +195,15 @@ private slots:
     void sleepCoverDecodingIsBoundedAndHonorsSourceCancellation();
     void wifiStatus_data();
     void wifiStatus();
+    void menuRadioStatus_data();
+    void menuRadioStatus();
     void readingTimeStatsVisibility_data();
     void readingTimeStatsVisibility();
     void readingTimeStatus_data();
     void readingTimeStatus();
     void cursorArrowsReachReaderEditors();
     void remoteKeyActivityRequiresActiveReading();
+    void pocketBookPageButtons();
     void finishChoiceSurvivesSleepAndRequiresActiveReader_data();
     void finishChoiceSurvivesSleepAndRequiresActiveReader();
     void finishPromptPersistence();
@@ -189,6 +218,7 @@ private slots:
     void kosyncOpening_data();
     void kosyncOpening();
     void kosyncPasswordSleep();
+    void kosyncSignInSleep();
     void kosyncPause_data();
     void kosyncPause();
     void kosyncSleepSavesSyncTime_data();
@@ -202,6 +232,8 @@ private slots:
     void kosyncFailure_data();
     void kosyncFailure();
     void kosyncDialogResume();
+    void kosyncBufferedTurn_data();
+    void kosyncBufferedTurn();
     void kosyncManualConnection_data();
     void kosyncManualConnection();
     void kosyncNetwork_data();
@@ -209,6 +241,7 @@ private slots:
     void kosyncMoments_data();
     void kosyncMoments();
     void minuteClock();
+    void clockRestsWithoutConsumers_data();
     void clockRestsWithoutConsumers();
     void clockAsksPaceForTimeLeft();
     void liveBatteryIndicators_data();
@@ -235,7 +268,11 @@ private slots:
     void wifiPowerSaverAtSleep();
     void kosyncFinal_data();
     void kosyncFinal();
+    void kosyncHome_data();
+    void kosyncHome();
+    void revokedNativeDrainRetainsLocalSave_data();
     void revokedNativeDrainRetainsLocalSave();
+    void closeWaitsForLocalSave_data();
     void closeWaitsForLocalSave();
     void closeRetriesRequiredNativeSaves_data();
     void closeRetriesRequiredNativeSaves();
@@ -246,8 +283,10 @@ private slots:
     void slowCloseSave_data();
     void slowCloseSave();
     void closeWithoutWaitingForHost();
+    void closeKeepsMenuUntilExitCompletes();
     void sleepCancelsPendingExit_data();
     void sleepCancelsPendingExit();
+    void exitResumesWithTheApp();
     void preSleepCloseAcknowledgedAfterWake();
     void retryFailedSaveAfterWake_data();
     void retryFailedSaveAfterWake();

@@ -1,13 +1,14 @@
+#include <QPushButton>
 #include "reader_ui.h"
 #include "platform/api/reader_refresh.h"
-#include "app/reader/settings/header_footer_panel.h"
+#include "app/reader/settings/controls/slot_map.h"
 #include "app/reader/views/reading_page.h"
 #include "hosts/android/boox_frame_queue.h"
 #include "hosts/android/boox_refresh.h"
 #include "reading/header_footer.h"
 #include "support/strings.h"
 #include "tests/support/paint_regions.h"
-#include "ui/controls/panels.h"
+#include "ui/controls/indicators/battery_indicator.h"
 #include "ui/controls/text.h"
 #include "ui/style/fonts.h"
 #include "ui/style/metrics.h"
@@ -16,11 +17,44 @@
 #include "ui/style/widget_theme.h"
 #include <QDir>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QTest>
 #include <QtMath>
 
 using namespace kobalt;
 using test::PaintRegions;
+
+// Only an isolated count correction can wait for the next strip redraw.
+void ReaderUiTests::chapterCountRepaint()
+{
+    ReadingPage page(nullptr, [] { });
+    page.resize(900, 1200);
+    page.setFont(ui::headerFooterFont());
+    page.chrome = headerfooter::presetLayout(headerfooter::Preset::Default);
+    page.image = QImage(page.size(), QImage::Format_RGB32);
+    page.image.fill(Qt::white);
+    auto &count = page.slotContents[3].text;
+    count = QStringLiteral("32");
+    page.refreshContent();
+    const auto estimate = page.footerImage();
+    QVERIFY(!estimate.isNull());
+    count = QStringLiteral("19");
+    page.deferChapterCount = true;
+    page.refreshContent();
+    QCOMPARE(page.footerImage(), estimate);
+    QCOMPARE(count, QStringLiteral("19"));
+    page.refreshStrips();
+    const auto exact = page.footerImage();
+    QVERIFY(exact != estimate);
+    count = QStringLiteral("18");
+    page.slotContents[5].text = QStringLiteral("11%");
+    page.deferChapterCount = true;
+    page.refreshContent();
+    QVERIFY(page.footerImage() != exact);
+    const auto both = page.footerImage();
+    page.refreshStrips();
+    QCOMPARE(page.footerImage(), both);
+}
 
 void ReaderUiTests::pagePaintsPaperAroundBody_data()
 {
@@ -334,6 +368,40 @@ void ReaderUiTests::readingStripChangesLeaveBodyUnpainted()
     }
 }
 
+// The page and the slot preview keep independent strip sizes at every interface text size.
+void ReaderUiTests::stripSizesIgnoreInterfaceText()
+{
+    using namespace headerfooter;
+    const auto restore = qScopeGuard([ppi = ui::density(), percent = ui::interfaceTextSize()] {
+        ui::setDensity(ppi);
+        ui::setInterfaceTextSize(percent);
+    });
+    for (int ppi : { 300, 212 }) {
+        ui::setDensity(ppi);
+        ui::setInterfaceTextSize(100);
+        ReadingPage page(nullptr, [] { });
+        page.slotContents[0].text = "09:04";
+        page.slotContents[5].text = "42%";
+        reader::SlotMap preview(nullptr, false);
+        preview.resize(ui::px(900), preview.sizeHint().height());
+        preview.show();
+        for (int size = smallSize; size <= maximumSize; ++size) {
+            page.chrome.headerSize = size;
+            page.chrome.footerSize = maximumSize + smallSize - size;
+            preview.setSlots(page.chrome, page.slotContents);
+            const auto sample = preview.grab().toImage();
+            for (int percent = 105; percent <= ui::maximumInterfaceTextSize; percent += 5) {
+                ui::setInterfaceTextSize(percent);
+                QCOMPARE(page.headerTextPixels(), ui::px(page.chrome.headerSize));
+                QCOMPARE(page.footerTextPixels(), ui::px(page.chrome.footerSize));
+                preview.setSlots(page.chrome, page.slotContents);
+                QCOMPARE(preview.grab().toImage(), sample);
+            }
+            ui::setInterfaceTextSize(100);
+        }
+    }
+}
+
 // Checks that chapter page counts stay complete in every strip slot when a long chapter title must be shortened.
 void ReaderUiTests::chapterPageSurvivesLongTitles_data()
 {
@@ -395,15 +463,14 @@ void ReaderUiTests::chapterPageSurvivesLongTitles()
             const auto width = [&font](const QString &text) {
                 return ui::interfaceTextWidth(text, font, ui::TextDigits::Tabular);
             };
-            QVERIFY(fitted.endsWith(content.chapterPosition));
+            QVERIFY(fitted.endsWith(content.position));
             QVERIFY(fitted.contains(QChar(0x2026)));
             QVERIFY(width(fitted) <= room);
-            const auto ellipsisAndPage =
-                    strings::get("reader.chapter_position")
-                            .arg(QString(QChar(0x2026)), content.chapterPosition);
+            const auto ellipsisAndPage = strings::get("reader.chapter_position")
+                                                 .arg(QString(QChar(0x2026)), content.position);
             QCOMPARE(ui::headerFooterText(content, font, width(ellipsisAndPage)), ellipsisAndPage);
-            QCOMPARE(ui::headerFooterText(content, font, width(content.chapterPosition)),
-                     content.chapterPosition);
+            QCOMPARE(ui::headerFooterText(content, font, width(content.position)),
+                     content.position);
             QCOMPARE(ui::headerFooterText(content, font, width(content.text)), content.text);
             page.refreshContent();
             const auto actual = page.snapshot();
@@ -435,7 +502,7 @@ void ReaderUiTests::chapterPageSurvivesLongTitles()
             const auto previewImage = cell->grab().toImage();
             contents[slot] = {};
             contents[slot].text = ui::headerFooterText(content, font, previewRoom);
-            QVERIFY(contents[slot].text.endsWith(content.chapterPosition));
+            QVERIFY(contents[slot].text.endsWith(content.position));
             preview.setSlots(page.chrome, contents);
             QCOMPARE(previewImage, cell->grab().toImage());
         }
@@ -448,9 +515,127 @@ void ReaderUiTests::chapterPageSurvivesLongTitles()
         const auto content =
                 headerfooter::content(headerfooter::Field::ChapterAndPage, values, false);
         const auto fitted = ui::headerFooterText(content, font, ui::px(250));
-        QVERIFY(fitted.endsWith(content.chapterPosition));
+        QVERIFY(fitted.endsWith(content.position));
         QVERIFY(ui::interfaceTextWidth(fitted, font) <= ui::px(250));
     }
+}
+
+void ReaderUiTests::pageCountBesideLongTitle_data()
+{
+    variants();
+}
+
+// A title opposite a page count gets the space left after the count and the gap.
+void ReaderUiTests::pageCountBesideLongTitle()
+{
+    QFETCH(bool, dark);
+    QFETCH(int, ppi);
+    const auto restore = qScopeGuard([density = ui::density()] { ui::setDensity(density); });
+    ui::setDensity(ppi);
+    ReadingPage page(nullptr, [] { });
+    ui::WidgetTheme::setDark(&page, dark);
+    page.resize(ui::px(1072), ui::px(1448));
+    page.setFont(ui::headerFooterFont());
+    auto palette = page.palette();
+    palette.setColor(QPalette::Window, dark ? Qt::black : Qt::white);
+    palette.setColor(QPalette::WindowText, dark ? Qt::white : Qt::black);
+    page.setPalette(palette);
+    using headerfooter::Field;
+    page.chrome.slotFields = { Field::ChapterPage, Field::Nothing, Field::Chapter,
+                               Field::BookTitle,   Field::Nothing, Field::BookPage };
+    headerfooter::Values values;
+    values.title = values.chapter =
+            QStringLiteral("A history of the world in a hundred objects ").repeated(4);
+    values.page = values.chapterPage = 162;
+    values.pages = values.chapterPages = 483;
+    for (int slot = 0; slot < headerfooter::slotCount; ++slot)
+        page.slotContents[slot] =
+                headerfooter::content(page.chrome.slotFields[slot], values, false);
+    page.refreshStrips();
+    const auto header = page.headerImage();
+    const auto footer = page.footerImage();
+    const auto captures = qEnvironmentVariable("KOBALT_CAPTURE_HEADER_FOOTER");
+    if (!captures.isEmpty()) {
+        QVERIFY(QDir().mkpath(captures));
+        const auto suffix = QString("-%1-%2.png").arg(dark ? "dark" : "light").arg(ppi);
+        QVERIFY(header.save(captures + "/header" + suffix));
+        QVERIFY(footer.save(captures + "/footer" + suffix));
+    }
+
+    // Pre-fit only the titles. The counts must paint exactly as they do with room to spare.
+    for (int slot : { 2, 3 }) {
+        auto font = page.font();
+        font.setPixelSize(slot == 2 ? page.headerTextPixels() : page.footerTextPixels());
+        const int gap = ui::metrics::reading::headerTextGap;
+        const int ribbon = slot == 2 ? qRound(page.width() * .036) + gap : 0;
+        const int count = qCeil(ui::halfSpacedWidth(font, page.slotContents[slot == 2 ? 0 : 5].text,
+                                                    ui::TextDigits::Tabular));
+        const int room = page.width() - 2 * ui::metrics::reading::headerSide - gap - ribbon - count;
+        auto &title = page.slotContents[slot];
+        title.text = ui::headerFooterText(title, font, room);
+        QVERIFY(title.text.endsWith(QChar(0x2026)));
+    }
+    page.refreshStrips();
+    QCOMPARE(footer, page.footerImage());
+    QCOMPARE(header, page.headerImage());
+
+    // The same digits must sit on the same row in a title with descenders and in a count.
+    page.chrome.progressBar = false;
+    page.chrome.slotFields = { Field::BookTitle, Field::Time, Field::BookPage,
+                               Field::Chapter,   Field::Time, Field::ChapterPage };
+    reader::SlotMap preview(nullptr, false);
+    preview.setPalette(palette);
+    preview.resize(page.width(), preview.sizeHint().height());
+    preview.show();
+    for (int first : { 0, 3 }) {
+        page.slotContents[first].text = "162 gyp";
+        page.slotContents[first + 1].text = "162";
+        page.slotContents[first + 2].text = "162 / 162";
+    }
+    for (const int size : { 24, 26, 48 }) {
+        page.chrome.headerSize = size;
+        page.chrome.footerSize = headerfooter::maximumSize + headerfooter::smallSize - size;
+        preview.setSlots(page.chrome, page.slotContents);
+        page.refreshStrips();
+        for (bool bottom : { false, true }) {
+            const auto &strip = bottom ? page.footerImage() : page.headerImage();
+            auto font = page.font();
+            font.setPixelSize(bottom ? page.footerTextPixels() : page.headerTextPixels());
+            const int side = ui::metrics::reading::headerSide;
+            const int width = ui::interfaceTextWidth("162", font, ui::TextDigits::Tabular);
+            const auto sample = [&](int x) { return strip.copy(x, 0, width, strip.height()); };
+            const auto center = sample((strip.width() - width) / 2);
+            const int baseline = (strip.height() - ui::interfaceLineHeight(font)) / 2
+                    + ui::interfaceLineAscent(font);
+            QImage expected(center.size(), center.format());
+            expected.fill(palette.color(QPalette::Window));
+            QPainter painter(&expected);
+            painter.setFont(font);
+            painter.setPen(palette.color(QPalette::WindowText));
+            ui::drawTextAtBaseline(painter, 0, baseline, "162", ui::headerFooterTextWeight(),
+                                   ui::TextDigits::Tabular);
+            painter.end();
+            QCOMPARE(center, expected);
+            QCOMPARE(sample(side), center);
+            QCOMPARE(sample(strip.width() - side - width), center);
+
+            auto *cell = preview.cell(bottom ? 3 : 0);
+            const int top = bottom ? cell->height() - strip.height() : 0;
+            const int inset = ui::metrics::control::border * 2;
+            const auto shown = cell->grab().toImage().convertToFormat(strip.format());
+            QCOMPARE(shown.copy(side, top + inset, width, strip.height() - 2 * inset),
+                     center.copy(0, inset, width, strip.height() - 2 * inset));
+        }
+    }
+    // A temporary footer message uses the same centered line as a regular field.
+    page.chrome.slotFields[3] = page.chrome.slotFields[5] = Field::Nothing;
+    page.slotContents[3] = page.slotContents[5] = {};
+    page.slotContents[4].text = "Saving";
+    page.refreshStrips();
+    const auto message = page.footerImage();
+    page.notice = "Saving";
+    page.refreshStrips();
+    QCOMPARE(page.footerImage(), message);
 }
 
 void ReaderUiTests::batteryTextAlignment_data()

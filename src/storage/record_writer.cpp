@@ -19,12 +19,23 @@ namespace kobalt::storage {
 namespace test {
 void beforeWriterStart();
 void adjustWriterTime(clockid_t clock, timespec &now);
+void beforeWriterWait();
+std::chrono::steady_clock::time_point writerQueueTime();
 } // namespace test
 #endif
 namespace {
 // A background write that has waited this long runs before further calls, so
 // a run of reads cannot hold it back.
 constexpr auto backgroundLimit = std::chrono::seconds(2);
+
+std::chrono::steady_clock::time_point queueTime()
+{
+#ifdef KOBALT_TEST_RECORD_WRITER
+    return test::writerQueueTime();
+#else
+    return std::chrono::steady_clock::now();
+#endif
+}
 
 // The Qt 6 toolchain links std::condition_variable::wait against
 // GLIBCXX_3.4.30, which firmware 6 does not provide, so Nickel could not load
@@ -54,8 +65,12 @@ public:
     template <class Ready>
     void wait(std::unique_lock<std::mutex> &lock, Ready ready)
     {
-        while (!ready())
+        while (!ready()) {
+#ifdef KOBALT_TEST_RECORD_WRITER
+            test::beforeWriterWait();
+#endif
             pthread_cond_wait(&condition, lock.mutex()->native_handle());
+        }
     }
 
     // False when `milliseconds` pass first.
@@ -123,11 +138,18 @@ class WriterThread
 {
 public:
     enum class LaunchFailure { Throw, Report };
+
     // Never destroyed, so no writer outlives its lock at process exit.
     static WriterThread &instance()
     {
         static auto *thread = new WriterThread;
         return *thread;
+    }
+
+    bool tryStart()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return start(LaunchFailure::Report);
     }
 
     bool current()
@@ -191,8 +213,7 @@ public:
                 pending->write = std::move(write);
                 pending->done = std::move(done);
             } else {
-                queue.push_back({ writer, std::move(write), std::move(done),
-                                  std::chrono::steady_clock::now() });
+                queue.push_back({ writer, std::move(write), std::move(done), queueTime() });
                 ++writer->pending;
             }
         }
@@ -208,10 +229,11 @@ public:
         finished.wait(lock, [writer] { return !writer->running; });
     }
 
-    bool discardQueued(RecordWriter *writer)
+    bool discardQueued(RecordWriter *writer, bool stop)
     {
         std::lock_guard<std::mutex> lock(mutex);
-        writer->stopped = true;
+        if (stop)
+            writer->stopped = true;
         discardQueuedLocked(writer);
         return !writer->running;
     }
@@ -292,8 +314,7 @@ private:
     {
         if (queue.empty())
             return false;
-        return calls.empty()
-                || std::chrono::steady_clock::now() - queue.front().queuedAt >= backgroundLimit;
+        return calls.empty() || queueTime() - queue.front().queuedAt >= backgroundLimit;
     }
 
     void run()
@@ -383,16 +404,21 @@ void RecordWriter::cancel()
 
 bool RecordWriter::discardQueued()
 {
-    return WriterThread::instance().discardQueued(this);
+    return WriterThread::instance().discardQueued(this, true);
+}
+
+bool RecordWriter::discardPending()
+{
+    return WriterThread::instance().discardQueued(this, false);
 }
 
 bool RecordWriter::writeNow(Write write)
 {
     mainthread::BlockingOperation blockingOperation("record-writer-write");
     bool saved = false;
-    WriterThread::instance().post(this, std::move(write),
-                                  [&saved](bool result) { saved = result; },
-                                  WriterThread::LaunchFailure::Throw);
+    WriterThread::instance().post(
+            this, std::move(write), [&saved](bool result) { saved = result; },
+            WriterThread::LaunchFailure::Throw);
     WriterThread::instance().flush(this, -1);
     return saved;
 }
@@ -406,6 +432,11 @@ bool RecordWriter::flush(int milliseconds)
 bool RecordWriter::idle() const
 {
     return WriterThread::instance().idle(this);
+}
+
+bool tryStartWriterThread()
+{
+    return WriterThread::instance().tryStart();
 }
 
 void runOnWriterThread(const std::function<void()> &operation)

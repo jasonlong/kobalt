@@ -1,23 +1,31 @@
+#include "ui/controls/panel.h"
+#include "ui/controls/buttons/caption_dropdown.h"
 #include "library_view.h"
+#include "ui/controls/text.h"
 #include "ui/style/widget_theme.h"
-#include "about_screen.h"
+#include "library_settings.h"
+#include "support/qt_compat.h"
 #include "book_pages.h"
-#include "library_panels.h"
-#include "ui/controls/buttons.h"
+#include "library_action_button.h"
+#include "sort_sheet.h"
+#include "folder_page.h"
+#include "ui/controls/buttons/cell_button.h"
 #include "ui/controls/icons.h"
 #include "ui/controls/loading.h"
 #include "ui/controls/paging.h"
-#include "ui/controls/query_edit.h"
-#include "ui/controls/rows.h"
-#include "ui/controls/text.h"
+#include "ui/controls/text_field.h"
+#include "ui/controls/rows/list_row.h"
+#include "ui/controls/labels/interface_label.h"
 #include "ui/dialogs/action_menu.h"
-#include "ui/dialogs/modals.h"
+#include "ui/dialogs/notice_modal.h"
+#include "ui/dialogs/choice_modal.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
 #include "ui/style/private_text.h"
-#include "app/reader/panels/word_list.h"
-#include "app/reader/panels/word_page.h"
+#include "app/reader/dictionaries/word_list.h"
+#include "app/reader/dictionaries/word_page.h"
 #include "publication/publication.h"
+#include "publication/book_provider.h"
 #include "storage/annotation_database.h"
 #include "settings/features.h"
 #include "settings/preferences.h"
@@ -26,6 +34,7 @@
 #include "support/diagnostics.h"
 #include "support/main_thread.h"
 #include "support/strings.h"
+#include "support/percentage_text.h"
 #include <QPointer>
 #include <utility>
 #include <QFile>
@@ -59,10 +68,10 @@ inline constexpr int throttleMilliseconds = 1000;
 constexpr View modeViews[] = { View::Home, View::List, View::Grid };
 
 namespace {
-class LibrarySearchEdit final : public QLineEdit
+class LibrarySearchEdit final : public ui::TextField
 {
 public:
-    using QLineEdit::QLineEdit;
+    using TextField::TextField;
 
 protected:
     void mousePressEvent(QMouseEvent *event) override
@@ -70,7 +79,7 @@ protected:
         // The canvas forwards taps as mouse events. Qt only assigns click
         // focus automatically for a spontaneous mouse press.
         setFocus(Qt::MouseFocusReason);
-        QLineEdit::mousePressEvent(event);
+        TextField::mousePressEvent(event);
     }
 };
 
@@ -87,6 +96,7 @@ LibraryView::LibraryView(const Index &index, std::function<QString(const QString
     : ui::Panel(parent),
       index(index),
       fixedBookFolder(std::move(fixedBookFolder)),
+      displayedFolder(index.restrictedFolder),
       coverPath(coverPath)
 {
     setObjectName("library");
@@ -106,7 +116,6 @@ LibraryView::LibraryView(const Index &index, std::function<QString(const QString
                        strings::get("library.close_search"));
     closeSearch->hide();
     query = new LibrarySearchEdit(this);
-    kobalt::ui::prepareNativeEditor(query);
     query->setObjectName("librarySearchQuery");
     query->setMaxLength(128);
     query->setPlaceholderText(strings::get("library.search_placeholder"));
@@ -114,6 +123,11 @@ LibraryView::LibraryView(const Index &index, std::function<QString(const QString
     ui::setLook(query,
                 ui::looks::font(chrome::queryText).unedged().padded(0).filled(ui::Tone::Paper));
     query->hide();
+    matches = new ui::InterfaceLabel(this);
+    matches->setObjectName("libraryMatches");
+    matches->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    ui::setTreeLook(matches, ui::looks::font(chrome::countText).captionInk().transparent());
+    matches->hide();
     // Home first, then the views that list every book.
     const char *modeNames[] = { "libraryViewHome", "libraryViewList", "libraryViewGrid" };
     const char *modeLabels[] = { "library.view_home", "library.view_list", "library.view_grid" };
@@ -132,11 +146,18 @@ LibraryView::LibraryView(const Index &index, std::function<QString(const QString
     }
     sort = new ui::CaptionDropdown(this);
     sort->setObjectName("librarySort");
-    sort->label = strings::get("library.sort_heading");
+    sort->setLabel(strings::get("library.sort_heading"));
     progress = new ui::LoadingIndicator(ui::LoadingIndicator::Style::Squares, this);
     progress->setObjectName("libraryScanProgress");
     progress->hide();
     pages = new BookPages(coverPath, this);
+    browse = libraryActionButton(pages, {}, "libraryBrowseAll", true);
+    connect(browse, &QPushButton::clicked, this, [this] {
+        auto settings = this->index.settings;
+        settings.view = View::Grid;
+        settings.hideFinished = false;
+        applySettings(settings);
+    });
     pager = new ui::PagerBar(this, "library");
     empty = buildEmpty();
     throttle = new QTimer(this);
@@ -146,10 +167,7 @@ LibraryView::LibraryView(const Index &index, std::function<QString(const QString
 
     connect(search, &QPushButton::clicked, this, [this] { setSearching(true); });
     connect(closeSearch, &QPushButton::clicked, this, [this] { setSearching(false); });
-    connect(query, &QLineEdit::textChanged, this, [this] {
-        pages->setPage(0);
-        rebuild(false);
-    });
+    connect(query, &QLineEdit::textChanged, this, [this] { rebuild(false); });
     connect(query, &QLineEdit::returnPressed, this, [this] {
         if (keyboard)
             keyboard->hide();
@@ -170,37 +188,30 @@ LibraryView::LibraryView(const Index &index, std::function<QString(const QString
             };
         }
         sortSheet->open();
-        sort->open = true;
     });
-    pager->onTurn(this, [this](int direction) {
-        pages->setPage(pager->turnTarget(direction));
-        rebuild(true);
-    });
-    pages->openRequested = [this](const QString &key) {
-        const auto book = this->index.books.constFind(key);
-        if (book == this->index.books.constEnd() || book->hidden)
+    pages->openRequested = [this](const QString &key) { openListedBook(key); };
+    pages->holdRequested = [this](const QString &key) { showBookMenu(key); };
+    const auto turn = [this](int direction) {
+        if (pages->pageCount() <= 1)
             return;
-        closeOverlay();
-        if (openBook)
-            openBook(key);
-    };
-    pages->holdRequested = [this](const QString &key) {
-        const auto book = this->index.books.constFind(key);
-        if (book != this->index.books.constEnd() && !book->hidden)
-            showBookMenu(key);
-    };
-    pages->turnRequested = [this](int direction) {
-        if (pages->pageCount() > 1) {
-            pages->setPage(pager->turnTarget(direction));
+        pages->setPage(pager->turnTarget(direction));
+        // A scanner update may have arrived since the last throttled redraw.
+        if (refreshPending) {
             rebuild(true);
+            return;
         }
+        pager->setPage(pages->currentPage(), pages->pageCount(), {}, true);
+        pages->update();
     };
+    pages->turnRequested = turn;
+    pager->onTurn(this, turn);
     setDark(false);
     rebuild(false);
 }
 
 LibraryView::~LibraryView()
 {
+    searching = false;
     // The word store finishes its queued words before it goes.
     mainthread::AllowBlocking allow("library save");
     savedWords.reset();
@@ -211,7 +222,12 @@ void LibraryView::setKeyboardFactory(KeyboardFactory factory)
     keyboard = factory ? factory(this, query) : nullptr;
     if (!keyboard)
         return;
-    keyboard->setSubmitText(strings::get("search_panel.search"));
+    if (auto *panel = keyboard->panelWidget()) {
+        panel->installEventFilter(this);
+        keyboard->setSubmitText(strings::get("library.show_results"));
+    } else {
+        keyboard->setSubmitText(strings::get("search_panel.search"));
+    }
     keyboard->submitted = [this] { hideSearchKeyboard(); };
     if (searching)
         keyboard->show();
@@ -278,7 +294,7 @@ QWidget *LibraryView::buildEmpty()
             if (openFile)
                 QTimer::singleShot(0, this, openFile);
         });
-        button(strings::get("library.choose_folder"), "libraryChooseFolder", false, [this] {
+        button(strings::get("library.add_folder"), "libraryChooseFolder", false, [this] {
             if (addFolder)
                 QTimer::singleShot(0, this, addFolder);
         });
@@ -293,13 +309,31 @@ QWidget *LibraryView::buildEmpty()
     return scroll;
 }
 
-void LibraryView::refresh()
+void LibraryView::refresh(bool value, int count, bool immediate)
 {
-    pages->invalidateLayout();
-    if (folderPage && folderPage->isVisible())
-        folderPage->refresh();
+    scanning = value;
+    found = count;
+    // A rescan can change which books the Library is allowed to show.
+    // Discard the old rows and their actions before the next tap.
+    if (displayedFolder != index.restrictedFolder) {
+        displayedFolder = index.restrictedFolder;
+        throttle->stop();
+        // A notice has no actions on the old rows, and the user must see it.
+        if (!noticeAcknowledged)
+            closeOverlay();
+        if (wordList) {
+            wordPage->hide();
+            wordList->hide();
+            // A word's removal prompt can still be a child of either panel.
+            std::exchange(wordPage, nullptr)->deleteLater();
+            std::exchange(wordList, nullptr)->deleteLater();
+        }
+        rebuild(false);
+        return;
+    }
     // During a scan, books arrive one by one. Redraw once a second at most.
-    if (scanning) {
+    if (scanning && !immediate) {
+        refreshPending = true;
         if (!throttle->isActive())
             throttle->start();
         return;
@@ -328,50 +362,109 @@ void LibraryView::cacheCover(const Book &book, const QImage &image)
 
 QImage LibraryView::cachedCover(const QString &key, bool readFile) const
 {
-    const auto book = index.books.constFind(key);
-    if (book == index.books.constEnd() || book->cover.isEmpty())
+    const auto *book = visibleBook(key);
+    if (!book || book->cover.isEmpty())
         return {};
-    return pages->cachedCover(book.value(), readFile);
+    return pages->cachedCover(*book, readFile);
 }
 
 void LibraryView::setDark(bool value)
 {
     dark = value;
-    const auto colors = ui::readerPalette(palette(), dark, ui::interfacePalette(this),
-                                          ui::softerDividers(this));
-    ui::WidgetTheme::setDark(this, dark);
-    ui::applyReaderPalette(this, colors);
-    for (auto *widget : findChildren<QWidget *>()) {
+    applyLibraryPalette(this, dark);
+}
+
+void applyLibraryPalette(QWidget *root, bool dark)
+{
+    const auto colors = ui::readerPalette(root->palette(), dark, ui::interfacePalette(root),
+                                          ui::softerDividers(root));
+    ui::WidgetTheme::setDark(root, dark);
+    ui::applyReaderPalette(root, colors);
+    for (auto *widget : root->findChildren<QWidget *>()) {
         ui::applyReaderPalette(widget, colors);
         if (auto *button = qobject_cast<QPushButton *>(widget))
             ui::refreshButtonIcon(button);
     }
-    QWidget::update();
+    root->update();
 }
 
-void LibraryView::showNotice(const QString &title, const QString &message)
+void LibraryView::showNotice(const QString &title, const QString &message,
+                             std::function<void()> acknowledged)
 {
     closeOverlay();
     hideSearchKeyboard();
     auto *notice = new ui::NoticeModal(this, { message, title, {} },
                                        { strings::get("common.ok"), "libraryNoticeOk" });
-    overlay = notice;
-    connect(notice->primaryButton(), &QPushButton::clicked, this, &LibraryView::closeOverlay);
-    notice->dismissed = [this] { closeOverlay(); };
+    connect(notice->primaryButton(), &QPushButton::clicked, this, &LibraryView::dismissOverlay);
+    showOverlay(notice);
+    notice->dismissed = [this] { dismissOverlay(); };
+    noticeAcknowledged = std::move(acknowledged);
+}
+
+void LibraryView::withdrawNotice()
+{
+    if (noticeAcknowledged)
+        closeOverlay();
+}
+
+void LibraryView::showChoice(const QString &title, const QString &message, const QString &action,
+                             std::function<void()> chosen)
+{
+    closeOverlay();
+    hideSearchKeyboard();
+    auto *modal = new ui::ChoiceModal(this, { message, title, {} },
+                                      { strings::get("recovery.not_now"), "libraryChoiceCancel" },
+                                      { action, "libraryChoiceConfirm" });
+    connect(modal->secondaryButton(), &QPushButton::clicked, this, &LibraryView::closeOverlay);
+    connect(modal->primaryButton(), &QPushButton::clicked, this,
+            [this, chosen = std::move(chosen)] {
+                // Closing the dialog can release this handler.
+                const auto action = chosen;
+                closeOverlay();
+                action();
+            });
+    showOverlay(modal);
+}
+
+void LibraryView::showOverlay(ui::ModalOverlay *modal)
+{
+    overlay = modal;
+    modal->dismissed = [this] { closeOverlay(); };
     setDark(dark);
-    notice->setGeometry(rect());
-    notice->show();
-    notice->raise();
-    notice->setFocus();
+    modal->setGeometry(rect());
+    modal->show();
+    modal->raise();
+    modal->setFocus();
+}
+
+// Resume after the old Sync client has retired and the host has applied the saved theme.
+void LibraryView::finishSettingsForOpen(QObject *host, std::function<void(bool)> ready)
+{
+    if (!general) {
+        ready(true);
+        return;
+    }
+    general->finishForOpen([host, ready](bool ok) {
+        qt::invoke(host, [ready, ok] { ready(ok); }, Qt::QueuedConnection);
+    });
+}
+
+void LibraryView::prepareForSleep()
+{
+    if (general)
+        general->prepareForSleep();
 }
 
 void LibraryView::pageButton(int direction)
 {
-    if (!isVisible() || !isEnabled() || overlay || (sortSheet && sortSheet->isVisible())
-        || (moreSheet && moreSheet->isVisible()))
+    if (!isVisible() || !isEnabled() || overlay || (sortSheet && sortSheet->isVisible()))
         return;
-    if (about && about->isVisible()) {
-        about->pageButton(direction);
+    if (moreSheet && moreSheet->isVisible()) {
+        ui::turnVisiblePageControl(moreSheet, direction);
+        return;
+    }
+    if (general) {
+        general->pageButton(direction);
         return;
     }
     ui::turnVisiblePageControl(
@@ -382,11 +475,11 @@ void LibraryView::pageButton(int direction)
 bool LibraryView::dismiss()
 {
     if (overlay || (sortSheet && sortSheet->isVisible()) || (moreSheet && moreSheet->isVisible())) {
-        closeOverlay();
+        dismissOverlay();
         return true;
     }
-    if (about && about->isVisible()) {
-        about->dismiss();
+    if (general) {
+        general->dismiss();
         return true;
     }
     if (folderPage && folderPage->isVisible()) {
@@ -408,12 +501,19 @@ bool LibraryView::dismiss()
     return false;
 }
 
+void LibraryView::dismissOverlay()
+{
+    const auto acknowledged = std::exchange(noticeAcknowledged, {});
+    closeOverlay();
+    if (acknowledged)
+        acknowledged();
+}
+
 void LibraryView::closeOverlay()
 {
-    if (sortSheet && sortSheet->isVisible()) {
+    noticeAcknowledged = {};
+    if (sortSheet && sortSheet->isVisible())
         sortSheet->hide();
-        sort->open = false;
-    }
     if (moreSheet)
         moreSheet->hide();
     if (overlay) {
@@ -425,10 +525,12 @@ void LibraryView::closeOverlay()
 
 void LibraryView::applySettings(const Settings &settings)
 {
+    // The host updates the index and refreshes the view synchronously.
+    pages->resetPage();
     if (settingsChanged)
         settingsChanged(settings);
-    pages->setPage(0);
-    rebuild(false);
+    else
+        rebuild(false);
 }
 
 void LibraryView::hideSearchKeyboard()
@@ -445,7 +547,6 @@ void LibraryView::hideSearchKeyboard()
 void LibraryView::setSearching(bool value)
 {
     searching = value;
-    arrange(!pager->isHidden());
     query->setVisible(value);
     closeSearch->setVisible(value);
     search->setVisible(!value);
@@ -468,12 +569,17 @@ void LibraryView::setSearching(bool value)
 
 void LibraryView::rebuild(bool keepPage)
 {
+    throttle->stop();
+    refreshPending = false;
     DiagnosticOperation timing("library-list-layout");
+    if (folderPage && folderPage->isVisible())
+        folderPage->refresh();
     const auto &settings = index.settings;
-    const bool noLibrary = index.visibleCount() == 0 && !scanning
-            && (fixedBookFolder.isEmpty() ? index.folders.isEmpty() : !searching);
+    const bool noLibrary = !scanning
+            && (fixedBookFolder.isEmpty() ? index.folders.isEmpty() : !searching)
+            && index.visibleCount() == 0;
     const auto text = searching ? query->text() : QString();
-    pages->rebuild(index, text, keepPage);
+    pages->rebuild(index, text, keepPage, scanning);
     for (int i = 0; i < modes.size(); ++i)
         modes[i]->setChecked(settings.view == modeViews[i]);
     SortSheet::updateCaption(*sort, settings, scanning, found);
@@ -481,18 +587,20 @@ void LibraryView::rebuild(bool keepPage)
         progress->start(0);
     else if (!scanning)
         progress->stop();
-    if (pages->isList()) {
-        // Decide whether a pager is needed before measuring the list. Otherwise
-        // its previous visibility can leave an unnecessary page or stale count.
-        const int available = qMax(1, height() - chrome::actionHeight - chrome::toolStripHeight);
-        arrange(pages->listNeedsPager(size(), available));
-    }
-    const int count = pages->pageCount();
-    pager->setPage(pages->currentPage(), count, {}, true);
-    arrange(count > 1);
+    const int count = pages->bookCount();
+    matches->setVisible(searching && !text.trimmed().isEmpty());
+    if (!matches->isHidden())
+        matches->setText(strings::get(count == 1 ? "search_panel.match" : "search_panel.matches")
+                                 .arg(strings::count(count)));
+    const int total = settings.view == View::Home && !count && !searching && !scanning
+            ? index.visibleCount()
+            : 0;
+    browse->setVisible(total > 0);
+    if (total)
+        browse->setText(total == 1 ? strings::get("library.browse_one")
+                                   : strings::get("library.browse_all").arg(total));
+    arrange();
     empty->setVisible(noLibrary);
-    if (noLibrary && !(about && about->isVisible()))
-        empty->raise();
     sort->setVisible(!noLibrary);
     for (auto *mode : modes)
         mode->setVisible(!noLibrary);
@@ -501,7 +609,7 @@ void LibraryView::rebuild(bool keepPage)
     QWidget::update();
 }
 
-void LibraryView::arrange(bool showPager)
+void LibraryView::arrange()
 {
     const int bar = chrome::actionHeight - chrome::heavyRule;
     int x = width();
@@ -513,8 +621,12 @@ void LibraryView::arrange(bool showPager)
     x -= chrome::cellWidth;
     (searching ? static_cast<QWidget *>(closeSearch) : static_cast<QWidget *>(search))
             ->setGeometry(x, 0, chrome::cellWidth, bar);
-    const int left = 0;
-    query->setGeometry(left, 0, qMax(1, x - left), bar);
+    if (!matches->isHidden()) {
+        const int label = qMin(x / 2, matches->sizeHint().width());
+        x -= label + chrome::inset;
+        matches->setGeometry(x, 0, label, bar);
+    }
+    query->setGeometry(0, 0, qMax(1, x), bar);
     query->setTextMargins(chrome::inset, 0, chrome::inset, 0);
     const int toolbarTop = chrome::actionHeight;
     for (int i = 0; i < modes.size(); ++i)
@@ -524,33 +636,68 @@ void LibraryView::arrange(bool showPager)
     sort->setGeometry(0, toolbarTop, qMax(1, width() - modes.size() * metrics::modeWidth),
                       chrome::toolStripHeight - ui::metrics::control::border);
     const auto hint = progress->sizeHint();
-    auto *sortButton = sort;
     // As the reader's tabs drop labels that do not fit, scan progress gives
     // way to a caption that large text makes too wide to sit beside it.
-    const bool squares = sortButton->busy && sortButton->fitsBeside(hint.width());
-    sortButton->progressWidth = squares ? hint.width() : 0;
+    const bool squares = sort->reserveProgress(hint.width());
     progress->setGeometry(chrome::inset, toolbarTop + (chrome::toolStripHeight - hint.height()) / 2,
                           hint.width(), hint.height());
     progress->setVisible(squares);
-    const int top = toolbarTop + chrome::toolStripHeight;
-    const int bottom = showPager ? height() - chrome::actionHeight : height();
-    const int gap = pages->isList() ? 0 : ui::px(8);
-    pages->setGeometry(0, top + gap, width(), qMax(1, bottom - top - gap));
-    pager->setGeometry(0, height() - chrome::actionHeight, width(), chrome::actionHeight);
-    pager->setVisible(showPager);
+    layoutBooks();
+    if (!browse->isHidden()) {
+        const int room = width() - 2 * chrome::inset;
+        const int buttonWidth = qMin(room, int(metrics::emptyWidth));
+        const int messageHeight = ui::wrappedInterfaceTextHeight(
+                strings::get("library.home_empty"), ui::interfaceFont(chrome::labelText), room);
+        browse->setGeometry((width() - buttonWidth) / 2,
+                            pages->height() / 3 + messageHeight / 2 + ui::metrics::spacing::gutter,
+                            buttonWidth, metrics::buttonHeight);
+    }
     empty->setGeometry(0, chrome::actionHeight, width(), qMax(1, height() - chrome::actionHeight));
     if (folderPage)
         folderPage->setGeometry(rect());
-    if (about)
-        about->setGeometry(rect());
+    if (general)
+        general->setGeometry(rect());
+    if (wordList) {
+        wordList->setGeometry(rect());
+        wordPage->setGeometry(rect());
+    }
     if (overlay)
         overlay->setGeometry(rect());
+}
+
+bool LibraryView::eventFilter(QObject *object, QEvent *event)
+{
+    if (searching && keyboard && object == keyboard->panelWidget()
+        && (event->type() == QEvent::Show || event->type() == QEvent::Hide
+            || event->type() == QEvent::Move || event->type() == QEvent::Resize)) {
+        pages->keepFirstBook();
+        layoutBooks();
+    }
+    return Panel::eventFilter(object, event);
+}
+
+void LibraryView::layoutBooks()
+{
+    const auto *panel = searching && keyboard ? keyboard->panelWidget() : nullptr;
+    const bool typing = panel && panel->isVisible();
+    const int top =
+            chrome::actionHeight + chrome::toolStripHeight + (pages->isList() ? 0 : ui::px(8));
+    // The keyboard covers the pager. Use the whole preview for results.
+    const int room = height() - top;
+    const int bottom = typing                 ? panel->y()
+            : pages->needsPager(size(), room) ? height() - chrome::actionHeight
+                                              : height();
+    const int available = bottom - top;
+    pages->setVisible(!typing || available >= ui::metrics::list::threeLines);
+    pages->setGeometry(0, top, width(), qMax(1, available));
+    pager->setGeometry(0, height() - chrome::actionHeight, width(), chrome::actionHeight);
+    const int count = pages->pageCount();
+    pager->setPage(pages->currentPage(), count, {}, true);
 }
 
 void LibraryView::resizeEvent(QResizeEvent *)
 {
     pages->invalidateLayout();
-    arrange(!pager->isHidden());
     rebuild(true);
     if (keyboard)
         keyboard->place();
@@ -600,38 +747,60 @@ void LibraryView::paintEvent(QPaintEvent *event)
                 Qt::AlignRight | Qt::AlignVCenter);
 }
 
+bool LibraryView::inScope(const QString &key) const
+{
+    return index.restrictedFolder.isEmpty() || key.startsWith(index.restrictedFolder + '/');
+}
+
+const Book *LibraryView::visibleBook(const QString &key) const
+{
+    const auto found = index.books.constFind(key);
+    if (found == index.books.constEnd() || found->hidden || !inScope(key))
+        return nullptr;
+    return &found.value();
+}
+
+void LibraryView::openListedBook(const QString &key)
+{
+    if (!visibleBook(key))
+        return;
+    closeOverlay();
+    if (openBook)
+        openBook(key);
+}
+
 void LibraryView::showBookMenu(const QString &key)
 {
     closeOverlay();
-    const auto found = index.books.constFind(key);
-    if (found == index.books.constEnd())
+    const auto *found = visibleBook(key);
+    if (!found)
         return;
-    const auto &book = found.value();
+    const auto &book = *found;
     const auto header = BookPages::menuHeader(
             book, book.cover.isEmpty() ? QImage() : QImage(coverPath(book.cover)), this);
     const auto status = book.status();
     QVector<ui::ActionMenuItem> items{ ui::actionItem(
             strings::get(status == Status::New ? "library.start_reading"
                                                : "library.continue_reading"),
-            "libraryBookMenuOpen", ui::ControlIcon::Dictionary, [this, key] {
-                if (openBook)
-                    openBook(key);
-            }) };
-    if (status != Status::Finished)
+            "libraryBookMenuOpen", ui::ControlIcon::Dictionary,
+            [this, key] { openListedBook(key); }) };
+    // A device catalogue owns the reading status and membership of its books.
+    if (book.nativeId.isEmpty() && status != Status::Finished)
         items.append(ui::actionItem(strings::get("library.mark_finished"), "libraryBookMenuMark",
                                     ui::ControlIcon::Check, [this, key] {
                                         if (markBook)
                                             markBook(key, Book::Mark::Finished);
                                     }));
     // The host resets the book's settings and position before marking it unread.
-    if (status != Status::New)
+    if (book.nativeId.isEmpty() && status != Status::New)
         items.append(ui::actionItem(strings::get("library.mark_unread"), "libraryBookMenuUnread",
                                     ui::ControlIcon::Undo, [this, key] {
                                         if (markBook)
                                             markBook(key, Book::Mark::Unread);
                                     }));
-    items.append(ui::actionItem(strings::get("library.remove_book"), "libraryBookMenuRemove",
-                                ui::ControlIcon::Trash, [this, key] { confirmRemove(key); }));
+    if (book.nativeId.isEmpty())
+        items.append(ui::actionItem(strings::get("library.remove_book"), "libraryBookMenuRemove",
+                                    ui::ControlIcon::Trash, [this, key] { confirmRemove(key); }));
     showMenu(new ui::ActionMenu(this, header, items), "libraryBookMenu");
 }
 
@@ -661,10 +830,22 @@ void LibraryView::confirmRemove(const QString &key)
             ? (singleBooksAreCopies ? strings::key("library.remove_copy_description")
                                     : strings::key("library.remove_single_book_description"))
             : strings::key("library.remove_book_description");
-    auto *modal = new ui::ChoiceModal(
-            this, { strings::get(descriptionKey), strings::get("library.remove_book_title"), {} },
-            { strings::get("common.cancel"), "libraryRemoveCancel" },
-            { strings::get("library.remove"), "libraryRemoveConfirm" });
+    const auto title = book.displayTitle();
+    const auto question = strings::get("library.remove_book_title");
+    auto *modal =
+            new ui::ChoiceModal(this, { strings::get(descriptionKey), question.arg(title), {} },
+                                { strings::get("common.cancel"), "libraryRemoveCancel" },
+                                { strings::get("library.remove"), "libraryRemoveConfirm" });
+    // The heading cannot be paged. Shorten only the book title if the card
+    // still overflows after using the extra width in landscape.
+    modal->resized = [modal, title, question] {
+        if (modal->card()->height() <= modal->height())
+            return;
+        auto *label = modal->titleLabel();
+        label->setText(question.arg(
+                ui::elideInterfaceText(title.simplified(), label->font(), label->width())));
+        modal->fitCard();
+    };
     overlay = modal;
     connect(modal->secondaryButton(), &QPushButton::clicked, this, &LibraryView::closeOverlay);
     connect(modal->primaryButton(), &QPushButton::clicked, this, [this, key] {
@@ -725,15 +906,14 @@ void LibraryView::showMoreSheet()
             items.append(ui::actionItem(
                     strings::get("library.my_words"), "libraryMoreWords", ui::ControlIcon::Note,
                     [this] { showWords(); }, true));
-        items.append(ui::actionItem(
-                strings::get("library.about"), "libraryMoreAbout", ui::ControlIcon::About,
-                [this] { showAbout(); }, true));
         if (chooseResourceFolder)
-            items.insert(items.size() - 1,
-                         ui::actionItem(
-                                 strings::get("library.resource_folders"),
-                                 "libraryMoreResourceFolders", ui::ControlIcon::Folders,
-                                 [this] { showResourceFolders(); }, true));
+            items.append(ui::actionItem(
+                    strings::get("library.resource_folders"), "libraryMoreResourceFolders",
+                    ui::ControlIcon::Folders, [this] { showResourceFolders(); }, true));
+        if (createSettings)
+            items.append(ui::actionItem(
+                    strings::get("settings.title"), "libraryMoreSettings",
+                    ui::ControlIcon::Settings, [this] { showSettings(); }, true));
         if (openPocketBookIntegration)
             items.append(ui::actionItem(
                     strings::get("pocketbook.integration"), "libraryPocketBookIntegration",
@@ -744,8 +924,9 @@ void LibraryView::showMoreSheet()
                     },
                     true));
         if (exitApp)
-            items.append(ui::actionItem(strings::get("reader.exit"), "libraryMoreExit",
-                                        ui::ControlIcon::Close,
+            items.append(ui::actionItem(strings::get(exitToHome ? "reader.home" : "reader.exit"),
+                                        "libraryMoreExit",
+                                        exitToHome ? ui::ControlIcon::Home : ui::ControlIcon::Close,
                                         [this] { QTimer::singleShot(0, this, exitApp); }));
         moreSheet = new ui::ActionMenu(this, {}, items);
         moreSheet->setObjectName("libraryMoreSheet");
@@ -806,13 +987,20 @@ void LibraryView::showResourceFolders()
     modal->setFocus();
 }
 
-void LibraryView::showAbout()
+void LibraryView::showSettings()
 {
-    if (!about)
-        about = new AboutScreen(this, checkForUpdate, updatePreference);
-    about->setGeometry(rect());
+    if (general || !createSettings)
+        return;
+    general = createSettings();
+    general->closed = [this] {
+        general->hide();
+        general->deleteLater();
+        general = nullptr;
+        more->setFocus();
+    };
+    general->setGeometry(rect());
     setDark(dark);
-    about->open();
+    general->open();
 }
 
 void LibraryView::showFolders()
@@ -861,7 +1049,7 @@ void LibraryView::setWordsDirectory(const QString &directory)
 
 const QJsonObject &LibraryView::readerPreferences()
 {
-    // A standalone Library without a host snapshot reads its profile once.
+    // A Kobalt Library without a host snapshot reads its profile once.
     if (!preferencesRead) {
         savedPreferences = savedWordsDirectory.isEmpty()
                 ? QJsonObject()
@@ -893,7 +1081,7 @@ void LibraryView::showWords()
                 return;
             wordPage->hide();
             wordList->hide();
-            openPassage(key, word.position);
+            openPassage(key, word);
         };
         setDark(dark);
     }
@@ -909,7 +1097,8 @@ void LibraryView::showWords()
     wordPage->setFonts(bookFamily, dictionaryFamily,
                        preferences.value("dictionary_font_size").toInt(100),
                        appearance::dictionaryTextAlignment(
-                               preferences.value("dictionary_alignment").toString()));
+                               preferences.value("dictionary_alignment").toString()),
+                       preferences.value("ui_added_weight").toInt());
     if (!wordList->isVisible())
         wordList->showLoading();
     wordList->show();
@@ -917,17 +1106,23 @@ void LibraryView::showWords()
     if (wordPage->isVisible())
         wordPage->raise();
     QPointer<LibraryView> guard(this);
+    const auto folder = index.restrictedFolder;
     savedWords->load(
             {},
-            [guard](bool ok, QVector<SavedWord> words) {
-                if (guard && ok && guard->wordList)
-                    guard->wordList->setWords(std::move(words), guard->savedWords.get());
+            [guard, folder](bool ok, QVector<SavedWord> words) {
+                if (!guard || !guard->wordList || guard->index.restrictedFolder != folder)
+                    return;
+                if (!ok)
+                    return guard->wordList->showLoadError();
+                guard->wordList->setWords(std::move(words), guard->savedWords.get());
             },
-            SavedWords::Fields::List);
+            SavedWords::Fields::List, folder);
 }
 
 void LibraryView::openWord(const SavedWord &word)
 {
+    if (!inScope(word.sourceKey))
+        return;
     wordPage->setGeometry(rect());
     wordPage->open(word, bookFor(word).isEmpty() ? QString() : strings::get("words.open_passage"));
     setDark(dark);
@@ -935,25 +1130,43 @@ void LibraryView::openWord(const SavedWord &word)
 
 QString LibraryView::bookFor(const SavedWord &word) const
 {
-    // A local file is checked by its fingerprint, which reads only the archive's
-    // directory. An Android document can only be matched by its key.
+    if (!inScope(word.sourceKey))
+        return {};
+    // A provider preview can read the entire file. Match these books and
+    // Android documents by key and check the fingerprint on opening. The
+    // EPUB directory also lets us find a local book the user moved.
     const auto matches = [&word](const QString &key) {
         if (!key.startsWith('/'))
             return true;
+        const auto *provider = BookProviders::builtIn().resolve({ key });
+        if (provider && provider->preview)
+            return key == word.sourceKey && !word.fingerprint.isEmpty();
         QFile file(key);
+        if (!file.open(QIODevice::ReadOnly))
+            return false;
         Publication publication;
         QString error;
-        return file.open(QIODevice::ReadOnly) && publication.inspect(file, &error)
+        return publication.inspect(file, &error)
                 && QString::fromLatin1(publication.fingerprint()) == word.fingerprint;
     };
-    if (index.books.contains(word.sourceKey) && matches(word.sourceKey))
+    const auto *source = visibleBook(word.sourceKey);
+    if (source && source->nativeId.isEmpty() && matches(word.sourceKey))
         return word.sourceKey;
     if (word.fingerprint.isEmpty())
         return {};
-    for (auto it = index.books.cbegin(); it != index.books.cend(); ++it)
-        if (it.key() != word.sourceKey && it.key().startsWith('/') && !word.title.isEmpty()
-            && it.value().title.compare(word.title, Qt::CaseInsensitive) == 0 && matches(it.key()))
-            return it.key();
+    for (const auto &book : index.books) {
+        if (book.hidden || !inScope(book.key))
+            continue;
+        // Only Nickel can authorize access. Never inspect a catalogue book here.
+        if (!book.nativeId.isEmpty()) {
+            if (book.nativeId == word.identity)
+                return book.key;
+        } else if (book.key != word.sourceKey && book.key.startsWith('/') && !word.title.isEmpty()
+                   && book.title.compare(word.title, Qt::CaseInsensitive) == 0
+                   && matches(book.key)) {
+            return book.key;
+        }
+    }
     return {};
 }
 } // namespace kobalt::library

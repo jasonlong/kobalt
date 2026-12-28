@@ -4,7 +4,7 @@
 #include "platform/api/reader_refresh.h"
 #include "platform/api/reader_root.h"
 #include "library/cover_thumbnails.h"
-#include "app/reader/views/annotation_exporter.h"
+#include "app/reader/annotations/annotation_exporter.h"
 #include "app/reader/panels/search_panel.h"
 #include <QVariant>
 #include <QSqlQuery>
@@ -25,10 +25,7 @@
 #include "app/reader/settings/sleep_gallery.h"
 #include "app/reader_window.h"
 #include "ui/controls/page_scrubber.h"
-#include "ui/controls/rows.h"
-#include "ui/controls/panels.h"
 #include <QtGui/private/qeventpoint_p.h>
-#include "ui/dialogs/modals.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
 #include "ui/style/metrics.h"
@@ -36,15 +33,15 @@
 #include "ui/style/scale.h"
 #include "app/reader/views/reading_page.h"
 #include "render/page_content.h"
-#include "app/reader/panels/bookmark_list.h"
-#include "app/reader/views/appearance_preview.h"
+#include "app/reader/annotations/bookmark_list.h"
+#include "app/reader/settings/appearance_preview.h"
 #include "app/reader/settings/settings_panel.h"
 #include "support/strings.h"
 #include "app/reader/views/kosync_notice.h"
 #include "app/reader/views/sync_choice.h"
 #include "app/reader/views/image_viewer.h"
-#include "app/reader/views/sleep_screen.h"
-#include "hosts/standalone/canvas.h"
+#include "app/reader/sleep/sleep_screen.h"
+#include "hosts/shared/canvas.h"
 #include "hosts/desktop/services.h"
 #include "hosts/kobo/common/engine_positions.h"
 #include "platform/api/reader_orientation.h"
@@ -224,7 +221,7 @@ struct KosyncHttpState
     int requests = 0, uploads = 0;
     int readStatus = 200, uploadStatus = 200;
     QByteArray readBody = "{}";
-    QByteArray uploadBody, discoveryPage;
+    QByteArray uploadBody, discoveryPage, bookmarkProbe;
     QJsonObject lastUpload;
     QNetworkRequest lastAuthentication;
     bool hold = false;
@@ -246,6 +243,11 @@ protected:
                                              QNetworkReply::NoError, this);
             return new test::KosyncReply(request, {}, 404, QNetworkReply::ContentNotFoundError,
                                          this);
+        }
+        if (request.url().path().endsWith("/api/v1/bookmarks/" + QString(32, '0'))) {
+            return new test::KosyncReply(request, state->bookmarkProbe,
+                                         state->bookmarkProbe.isEmpty() ? 404 : 200,
+                                         QNetworkReply::NoError, this);
         }
         ++state->requests;
         if (request.url().path().endsWith("/users/auth"))
@@ -357,6 +359,7 @@ public:
     ReadingHistory::UtcClock utc;
     ReadingTimer::Clock readingClock;
     std::function<void(ReaderHostServices &)> configureServices;
+    std::function<ResourceFactory(std::shared_ptr<SourceLease>)> resources;
 
     void open(const QString &path, QSize size = nativeSize,
               std::unique_ptr<ReaderSession> kept = {})
@@ -381,14 +384,12 @@ public:
         (rotation ? rotation : &orientation)->configure(preferences);
         opening = kept ? std::move(kept) : std::make_unique<ReaderSession>(fonts, placeholder);
         session_ = opening.get();
-        OpenRequest request{ identity,
-                             path,
-                             readerInterface().readingViewport(size, preferences),
-                             saved,
-                             {},
-                             lease,
-                             source->resources(lease) };
-        request.appearanceDefaults = appearance::bookDefaults(preferences);
+        OpenRequest request{
+            identity, path,  readerInterface().readingViewport(size, preferences),   saved,
+            {},       lease, resources ? resources(lease) : source->resources(lease)
+        };
+        opening->setScreenSize(size);
+        request.appearanceDefaults = appearance::bookDefaults(preferences, opening->marginLimit());
         request.positions = positions;
         if (benchmarkTypography)
             request.temporaryAppearance = appearance::benchmarkTypography();
@@ -443,7 +444,15 @@ public:
                 {}, {}, [this] { emit reused(); });
     }
 
-    void shutdown()
+    void releaseParkedReader()
+    {
+        window_->releaseBook();
+        window_.clear();
+        book_ = nullptr;
+        retire();
+    }
+
+    void shutdown(bool usb = false)
     {
         if (!active || closing)
             return;
@@ -455,7 +464,9 @@ public:
                     progress->failFinish = false;
             progress->completeFinish(true);
         }
-        if (window_)
+        if (window_ && usb)
+            window_->prepareUsb([this] { retire(); }, true);
+        else if (window_)
             window_->prepareShutdown([this] { retire(); });
         else
             retire();
@@ -501,6 +512,14 @@ private:
     bool active = false, closing = false;
 };
 
+// These tests need the completed layout, not the delay before Hybrid starts it.
+[[nodiscard]] inline auto skipPaginationQuietPeriod()
+{
+    const int quiet = renderingMode::buildQuietMilliseconds();
+    renderingMode::setBuildQuietMilliseconds(0);
+    return qScopeGuard([quiet] { renderingMode::setBuildQuietMilliseconds(quiet); });
+}
+
 struct CloseHost
 {
     ReaderFixture &host;
@@ -528,7 +547,7 @@ bool runKosyncDeadline(ReaderWindow *window, int interval = 10000);
 // a single-shot 2 s timer. Returns nullptr when there is not exactly one.
 QTimer *transitionMappingDeadline(ReaderWindow *window);
 
-class Canvas final : public standalone::WidgetCanvas
+class Canvas final : public shell::WidgetCanvas
 {
 public:
     Canvas(ReaderWindow *reader, QSize size) : WidgetCanvas(nullptr)

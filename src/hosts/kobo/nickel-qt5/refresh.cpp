@@ -18,6 +18,9 @@
 #include "hosts/kobo/display/sleep_refresh.h"
 #include <QApplication>
 #include <QBackingStore>
+#include <QDialog>
+#include <QElapsedTimer>
+#include <QPainter>
 #include <QPointer>
 #include <QPushButton>
 #include <QThread>
@@ -50,7 +53,21 @@ constexpr quint64 heuristic = bit(129), partialMode = bit(130), full = bit(131),
                   automatic = bit(132), direct = bit(133), gc16 = bit(134), gl16 = bit(137),
                   glr16 = bit(138), gck16 = bit(140), glkw16 = bit(141), darkFlag = bit(164),
                   autoImage = bit(165), autoText = bit(166);
-QPointer<QWidget> readerWindow, pageWidget;
+// Both 4.38 and 4.46 use attribute 149 for ordered dithering. The older
+// Qt 5.2 SDK enum predates two waveform entries, so use the firmware bit.
+constexpr quint64 orderedDither = bit(149);
+QPointer<QWidget> readerWindow, pageWidget, paintedImage, sleepFrame;
+
+QRect takePaintedImage(QWindow *window)
+{
+    if (!paintedImage || !window || paintedImage->window()->windowHandle() != window)
+        return {};
+    auto *widget = paintedImage.data();
+    paintedImage.clear();
+    if (!widget->isVisible())
+        return {};
+    return QRect(widget->mapTo(widget->window(), QPoint()), widget->size());
+}
 
 ImxCapabilities imxCapabilities()
 {
@@ -117,16 +134,121 @@ QRegion dragArea;
 KeyboardRefreshCache keyboardPixels;
 AnnotationRepair annotationRepair;
 
+// Only a complete, light logo frame is suitable for the direct waveform.
+// Keep Cancel interactions and the page underneath on their normal policies.
+static bool directOpeningLogo(QWindow *window, const QRegion &damage)
+{
+    if (!window || damage.rectCount() != 1
+        || damage.boundingRect() != QRect(QPoint(), window->size()))
+        return false;
+    auto *dialog = QApplication::activeModalWidget();
+    if (!dialog || dialog->windowHandle() != window
+        || !dialog->property("kobalt_opening_logo").toBool()
+        || dialog->property("kobalt_revealing_reader").isValid() || QApplication::mouseButtons())
+        return false;
+    return refreshBackend(dialog->parentWidget()) != RefreshBackend::Unknown;
+}
+
 bool readerOwnsScreen()
 {
     return qApp && QThread::currentThread() == qApp->thread()
             && platform::readerOwnsScreen(readerWindow);
 }
+
+// My Books clears a pressed row or tile with an ordinary update. Home uses
+// the same direct policy for both paints of the cover on 4.38 and 4.46.
+// Let the reader replace the highlight. Clearing it can block the UI thread.
+constexpr quint64 immediate = bit(128);
+constexpr quint64 canCollide = bit(151);
+constexpr quint64 homeCover = immediate | direct | canCollide;
+
+struct OpeningFeedback
+{
+    QPointer<QWindow> window;
+    QElapsedTimer painted;
+    QRect area;
+    bool home = false;
+    QPointer<QDialog> loading;
+    bool deferred = false;
+};
+
+OpeningFeedback feedback;
+
+bool deferBookRelease(QWindow *window, const QRegion &region, const FlushFlags &flags)
+{
+    if (feedback.deferred)
+        return false;
+    const auto area = region.boundingRect();
+    const bool single =
+            window && region.rectCount() == 1 && !flags.isEmpty() && flags.first().first == area;
+    // Home also sends an ordinary policy for the very same cover.
+    const bool home = single && flags.first().second == homeCover && flags.size() == 2
+            && flags.last().first == area && !flags.last().second;
+    // Only the first flush after Kobalt accepts the book can replace the
+    // highlight. Never drop another policy or a change outside that area.
+    if (feedback.loading) {
+        auto *parent = feedback.loading->parentWidget();
+        const bool release =
+                feedback.home ? home : single && flags.size() == 1 && !flags.first().second;
+        if (release && window == feedback.window && area == feedback.area
+            && !feedback.loading->isVisible() && parent && parent == QApplication::activeWindow()
+            && parent->windowHandle() == window) {
+            feedback.deferred = true;
+            return true;
+        }
+        feedback = {};
+        return false;
+    }
+    // Always deliver the press, including policies for child widgets.
+    if (single && (flags.first().second == immediate || home)
+        && area.height() < window->height() / 2 && !readerOwnsScreen()) {
+        feedback.window = window;
+        feedback.area = area;
+        feedback.home = home;
+        feedback.painted.start();
+    } else if (feedback.window)
+        feedback = {};
+    return false;
+}
 } // namespace
+
+bool ownsDisplayUpdate()
+{
+    if (!qApp || QThread::currentThread() != qApp->thread())
+        return false;
+    if (platform::readerOwnsScreen(readerWindow))
+        return true;
+    // A child dialog has its own refresh policy but still draws Kobalt pixels.
+    if (readerWindow && readerWindow->isWindow() && readerWindow->isVisible()
+        && detail::partOf(readerWindow, QApplication::activeModalWidget()))
+        return true;
+    return SleepRefresh::matchesFrame(sleepFrame, nullptr, {}, readerWindow);
+}
 
 QWidget *readerRefreshWindow()
 {
     return readerWindow;
+}
+
+void beginOpeningFeedback(QDialog *loading, const QElapsedTimer &press)
+{
+    auto *parent = loading ? loading->parentWidget() : nullptr;
+    if (parent && feedback.window && feedback.window == parent->windowHandle() && press.isValid()
+        && feedback.painted.isValid() && !(feedback.painted < press)
+        && refreshBackend(parent) != RefreshBackend::Unknown)
+        feedback.loading = loading;
+    else
+        feedback = {};
+}
+
+void endOpeningFeedback(bool presented)
+{
+    const auto previous = std::exchange(feedback, OpeningFeedback{});
+    if (!presented && previous.deferred && previous.loading) {
+        auto *parent = previous.loading->parentWidget();
+        if (parent && previous.window && parent->windowHandle() == previous.window)
+            parent->update(previous.area);
+    }
 }
 
 void setReaderRefreshWindow(QWidget *widget)
@@ -146,7 +268,7 @@ void setReaderRefreshWindow(QWidget *widget)
 
 template <class Submit>
 static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindow *target,
-                             const QPoint &offset, const FlushFlags &flags, Submit deliver,
+                             const QPoint &offset, const FlushFlags &flags, Submit flush,
                              bool wide = true)
 {
     // The new backing store now contains painted pixels, even if libkobo
@@ -161,10 +283,28 @@ static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindo
         && (!target || target == store->window()) && offset.isNull())
         return;
     if (!qApp || QThread::currentThread() != qApp->thread()) {
-        deliver(region, flags);
+        flush(region, flags);
         return;
     }
     auto *window = store->window();
+    // Apply this after text policy replacement, MTK batching and the optional
+    // full sleep cleanup. None of those should change how the image is shaded.
+    const QRect image =
+            offset.isNull() && (!target || target == window) ? takePaintedImage(window) : QRect();
+    auto deliver = [&](const QRegion &damage, const FlushFlags &chosen) {
+        if (image.isEmpty() || !damage.intersects(image)) {
+            flush(damage, chosen);
+            return;
+        }
+        FlushFlags shaded = chosen;
+        if (shaded.isEmpty())
+            for (const auto &part : damage.rects())
+                shaded.append({ part, 0 });
+        for (auto &entry : shaded)
+            if (entry.first.intersects(image))
+                entry.second |= orderedDither;
+        flush(damage, shaded);
+    };
     const bool yielding = readerWindow && handoffRefresh(readerWindow).sleepHandoff;
     const bool stockCleanup = yielding && handoffRefresh(readerWindow).sleepCleanPending;
     if (window && nickelsFlush(readerWindow, window) && (!target || target == window)
@@ -173,9 +313,18 @@ static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindo
             || SleepRefresh::take(window, {}, yielding ? readerWindow.data() : nullptr))) {
         if (stockCleanup)
             setSleepCleanPending(readerWindow, false);
+        feedback = {};
         keyboardPixels.clear();
         const QRect screen(QPoint(), window->size());
         deliver(QRegion(screen), { { screen, gc16 | full } });
+        return;
+    }
+    if (deferBookRelease((!target || target == window) && offset.isNull() ? window : nullptr,
+                         region, flags))
+        return;
+    if (image.isEmpty() && (!target || target == window) && offset.isNull()
+        && directOpeningLogo(window, region)) {
+        deliver(region, { { region.boundingRect(), direct | partialMode } });
         return;
     }
     if (!readerOwnsScreen() || store->window() != readerHandle(readerWindow)
@@ -191,9 +340,10 @@ static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindo
     // On MTK, every update of one reader paint is collected and sent as one
     // screen update when the flush ends; see singleUpdate.
     QList<QPair<QRegion, FlushFlags>> batch;
-    const bool batching = refreshBackend(readerWindow) == RefreshBackend::Mtk;
-    const bool strongTurn =
-            batching && nextAnimationIoctl && refresh.strongPageTurn && !refresh.clean;
+    const auto backend = refreshBackend(readerWindow);
+    const bool batching = backend == RefreshBackend::Mtk;
+    const bool strongTurn = refresh.strongPageTurn && !refresh.clean && nextAnimationIoctl
+            && backend != RefreshBackend::Unknown;
     auto submit = [&](const QRegion &damage, const FlushFlags &chosen) {
         if (batching)
             batch.append({ damage, chosen });
@@ -234,7 +384,12 @@ static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindo
         previousDark = dark;
         clearAnnotationRepairs(readerWindow);
         const QRect screen = readerWindow->rect();
-        submit(QRegion(screen), { { screen, repairPolicy(dark, wide) } });
+        // A quick Home opening has no dialog to hide. Submit its first
+        // page now instead of waiting for Nickel's next batch.
+        const bool opening = feedback.home && feedback.deferred && feedback.loading
+                && !feedback.loading->isVisible();
+        const auto clean = repairPolicy(dark, wide) | (opening ? immediate : 0);
+        submit(QRegion(screen), { { screen, clean } });
         return;
     }
     previousDark = dark;
@@ -396,6 +551,20 @@ static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindo
             && std::all_of(policies.cbegin(), policies.cend(),
                            [&](const auto &entry) { return progressUpdate.contains(entry.first); });
     auto submitControls = [&](const QRegion &damage, const FlushFlags &chosen) {
+        // Nickel can append a zero policy for the whole paint. It supplies
+        // no waveform and must not split an ordinary i.MX control update.
+        if (backend == RefreshBackend::Imx && !pageTurn && !direction && image.isEmpty()
+            && (damage.rectCount() > 1 || chosen.size() > 1) && !chosen.isEmpty()) {
+            const auto text = ordinaryPolicy(dark, wide);
+            const auto modes = heuristic | partialMode | full;
+            if (std::all_of(chosen.cbegin(), chosen.cend(), [&](const auto &entry) {
+                    return !entry.second || (entry.second & ~modes) == (text & ~modes);
+                })) {
+                const auto bounds = damage.boundingRect();
+                submit(QRegion(bounds), { { bounds, text } });
+                return;
+            }
+        }
         if (!dark && !pageTurn && !direction && compatible
             && refreshBackend(readerWindow) == RefreshBackend::Mtk) {
             submitNavigationRefresh(chosen, damage, navigationRefreshRegion(readerWindow),
@@ -407,28 +576,41 @@ static void flushReaderUsing(QBackingStore *store, const QRegion &region, QWindo
     };
     auto completedFlush = [&](const QRegion &damage, const FlushFlags &chosen) {
         cancelPageAnimation();
-        const bool strongFullTurn = strongTurn && compatible && ordinaryControls;
+        const bool strong = strongTurn && compatible && ordinaryControls;
+        const auto fullReading = [&] {
+            return (ordinaryPolicy(dark, wide) & ~(partialMode | heuristic)) | full;
+        };
         // Policy width selects the Qt ABI, not whether the display can sweep.
-        if (!strongFullTurn && direction && compatible && chosen.size() == 1
+        if (direction && compatible && chosen.size() == 1
             && chosen[0].second == ordinaryPolicy(dark, wide)) {
-            if (submitPageTransition(store, readerWindow, direction, dark,
-                                     ordinaryPolicy(dark, wide), repairPolicy(dark, wide),
-                                     [&](const QRegion &parts, quint64 policy) {
-                                         FlushFlags selected;
-                                         // Submit now so the animation hook runs before the sweep is cancelled.
-                                         for (const auto &part : parts.rects())
-                                             selected.append({ part, policy | bit(128) });
-                                         deliver(parts, selected);
-                                     }))
+            const auto mode = strong ? SweepMode::Full : SweepMode::Partial;
+            // The sweep handles band submission. Skip Nickel's marker waits
+            // only for animated text. Pictures and repairs keep tracking.
+            if (submitPageTransition(
+                        store, readerWindow, direction, dark, mode,
+                        strong ? fullReading() : ordinaryPolicy(dark, wide),
+                        repairPolicy(dark, wide),
+                        [&](const QRegion &parts, quint64 policy) {
+                            // Disp needs an explicit regional reading waveform for the sweep.
+                            // Keep automatic selection for ordinary turns and image updates.
+                            if ((policy & canCollide)
+                                && pageAnimationPanel() == AnimationPanel::Allwinner)
+                                policy = (dark ? glkw16 : glr16) | partialMode | canCollide;
+                            FlushFlags selected;
+                            // Submit now so the animation hook runs before the sweep is cancelled.
+                            for (const auto &part : parts.rects())
+                                selected.append({ part, policy | bit(128) });
+                            deliver(parts, selected);
+                        },
+                        canCollide))
                 return;
         }
         const bool fullScreenTurn = wide && pageTurn && compatible
                 && refreshBackend(readerWindow) == RefreshBackend::Mtk
                 && pageNeedsFullUpdate(readerWindow, pageAnimationPanel() == AnimationPanel::Color);
-        // Strong sends a whole-screen reading update like a stock MediaTek turn.
-        if (strongFullTurn || fullScreenTurn) {
+        if (strong || fullScreenTurn) {
             const QRect rect = readerWindow->rect();
-            submit(QRegion(rect), { { rect, ordinaryPolicy(dark, wide) | bit(128) } });
+            submit(QRegion(rect), { { rect, fullReading() | bit(128) } });
             return;
         }
         const bool plainControls = !dark && controlsRefresh(readerWindow).plain;
@@ -594,6 +776,35 @@ void applyPagePolicy(QWidget *widget, bool clean)
                 bool((clean ? (dark ? gck16 : gc16) | full : pagePolicy) & bit(attribute)));
 }
 } // namespace
+
+void prepareImagePaint(QWidget *widget, QPainter &painter, ImageSurface image)
+{
+    if (image == ImageSurface::SleepFrame) {
+        // Home can show a sleep image before the first book opens.
+        installPageAnimationHook();
+        sleepFrame = widget;
+    }
+    const auto backend = refreshBackend(readerWindow);
+    if (backend == RefreshBackend::Mtk) {
+        if (pageAnimationPanel() == AnimationPanel::Mono)
+            paintedImage = widget;
+        return;
+    }
+    // Nickel enables ordered dithering only on the SLL controller. The
+    // Nia (ULL) and older i.MX devices use Kobo's Qt 5 painter instead.
+    if (backend == RefreshBackend::Imx && qgetenv("PLATFORM") == "mx6sll-ntx") {
+        paintedImage = widget;
+        return;
+    }
+    // Keep CPU dithering out of the viewer's repeated pan and zoom paints.
+    if (image == ImageSurface::ViewerGesture)
+        return;
+    const auto product = qgetenv("PRODUCT");
+    if (backend == RefreshBackend::Imx || product == "europa" || product == "cadmus") {
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.setRenderHint(QPainter::Dithering);
+    }
+}
 
 void requestRefresh(QWidget *widget, RefreshIntent intent)
 {

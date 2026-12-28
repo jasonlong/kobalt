@@ -181,7 +181,8 @@ void ReaderLifecycleTests::preloadedBookOpensWithFreshHost()
                          {},
                          lease,
                          source->resources(lease) };
-    request.appearanceDefaults = appearance::bookDefaults(preferences);
+    preload.setScreenSize(nativeSize);
+    request.appearanceDefaults = appearance::bookDefaults(preferences, preload.marginLimit());
     preload.open(std::move(request), [&](OpeningResult result) {
         if (result.ready())
             kept = preload.retained();
@@ -475,14 +476,14 @@ void ReaderLifecycleTests::chargingCableReadingTime()
     QCOMPARE(host.book()->sessionReadingMilliseconds(), sessionBeforeSleep + 15000);
 }
 
-void ReaderLifecycleTests::standaloneReadingHistory_data()
+void ReaderLifecycleTests::readerReadingHistory_data()
 {
     QTest::addColumn<bool>("native");
-    QTest::newRow("standalone") << false;
+    QTest::newRow("local") << false;
     QTest::newRow("native") << true;
 }
 
-void ReaderLifecycleTests::standaloneReadingHistory()
+void ReaderLifecycleTests::readerReadingHistory()
 {
     QFETCH(bool, native);
     qputenv("KOBALT_ANNOTATIONS_SQLITE", "1");

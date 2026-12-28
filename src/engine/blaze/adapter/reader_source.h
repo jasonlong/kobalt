@@ -26,6 +26,12 @@ struct ReaderSource
     std::shared_ptr<ResourceCache> resources;
     QMap<QString, qint64> sizes;
     LVContainerRef container;
+
+    bool markdown() const
+    {
+        return resources && resources->format() == ResourceCache::Format::Markdown;
+    }
+
     // True when `container` already cleans the content that it reads.
     bool contentContainer = false;
     // A number for this source and no other, also after it is destroyed.
@@ -47,6 +53,7 @@ struct ReaderSource
     QVector<qint64> spineBytes;
     // Positive and negative image-only chapter lookups survive chapter-window changes.
     QHash<QString, QString> chapterImages, previousChapterImages;
+    bool deferChapterImages = false;
     bool chapterImageReadFailed = false;
     int chapterImageProbes = 0;
 
@@ -65,11 +72,21 @@ struct ReaderSource
     {
         enum Status { Unchecked, Incomplete, Complete };
 
+        // A text position includes its offset. The scan orders whole nodes.
+        static QString orderKey(QString position)
+        {
+            if (position.endsWith(".0"))
+                position.chop(2);
+            return position;
+        }
+
         Status status = Unchecked;
         QVector<TocAnchor> tocAnchors;
         QHash<QString, TocFragments> pendingTocFragments;
         QHash<QString, int> elementOrder;
         QPair<QString, QString> hints;
+        QJsonObject record;
+        bool tocPending = false;
     } boundaries;
 
     // EPUB spine flags, including fragments whose text the chapter window omitted.
@@ -116,6 +133,9 @@ struct ReaderSource
         // last character of its slice, its page in that part and the pages
         // of the part.
         int lastItem = -1, lastFirst = -1, lastLast = -1, lastPage = -1, lastPages = 0;
+        // The document that placed it. A preview or a search shares the
+        // estimate and must not move the page on the screen.
+        const void *lastDocument = nullptr;
         // True when the last placed page came from a layout of the whole
         // book. Its page then counts from the start of the spine item.
         bool lastWhole = false;

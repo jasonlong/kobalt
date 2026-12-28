@@ -1,6 +1,6 @@
 #include "readwise.h"
-#include <QBuffer>
 #include "kosync_transport.h"
+#include <QBuffer>
 #include "kosync_progress.h"
 #include "storage/reader_storage.h"
 #include "support/diagnostics.h"
@@ -204,24 +204,28 @@ void Transport::request(const QByteArray &method, const QString &path, const QUr
         return;
     }
 #ifdef Q_OS_ANDROID
-    // The worker owns its complete GET/PUT exchange. Never block the GUI
-    // thread behind it. Keep this lease through chained response callbacks.
-    if (!platform::beginForegroundSync()) {
-        done(0, {}, strings::get("kosync.busy"));
-        return;
+    // WorkManager only reads and writes progress. Annotation requests use
+    // independent endpoints and must not prevent a queued progress upload.
+    if (!path.startsWith("/api/v1/clippings/") && !path.startsWith("/api/v1/bookmarks/")) {
+        // The worker owns its complete GET/PUT exchange. Never block the GUI
+        // thread behind it. Keep this lease through chained response callbacks.
+        if (!platform::beginForegroundSync()) {
+            done(0, {}, strings::get("kosync.busy"));
+            return;
+        }
+        auto lease = std::shared_ptr<bool>(new bool(true), [](bool *held) {
+            if (*held)
+                platform::endForegroundSync();
+            delete held;
+        });
+        done = [lease, callback = std::move(done)](int status, QJsonObject body, QString error) {
+            callback(status, std::move(body), std::move(error));
+            // A finished reply may await deleteLater while Qt is suspended.
+            // Chained requests have already acquired their own lease.
+            if (std::exchange(*lease, false))
+                platform::endForegroundSync();
+        };
     }
-    auto lease = std::shared_ptr<bool>(new bool(true), [](bool *held) {
-        if (*held)
-            platform::endForegroundSync();
-        delete held;
-    });
-    done = [lease, callback = std::move(done)](int status, QJsonObject body, QString error) {
-        callback(status, std::move(body), std::move(error));
-        // A finished reply may await deleteLater while Qt is suspended.
-        // Chained requests have already acquired their own lease.
-        if (std::exchange(*lease, false))
-            platform::endForegroundSync();
-    };
 #endif
     networkUse().activity.start();
     requestElapsed_.start();
@@ -317,23 +321,20 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
         done(0, {}, failure("kosync.timeout_error", requestPhase(path, method)));
         return;
     }
+    const bool token = key.startsWith("Token ");
+    if (token && !readwise::isServer(server)) {
+        done(0, {}, failure("kosync.invalid_server", requestPhase(path, method)));
+        return;
+    }
     QUrl url = server;
-    if (key.startsWith("Token ")) {
-        if (!readwise::isServer(server)) {
-            done(0, {}, failure("kosync.invalid_server", requestPhase(path, method)));
-            return;
-        }
-        // The path and query are constructed internally, never from a pasted book URL.
-        url = server.resolved(QUrl(path));
-    } else
-        url.setPath(server.path() + path);
+    url.setPath((token ? QString() : server.path()) + path.section('?', 0, 0));
+    if (path.contains('?'))
+        url.setQuery(path.section('?', 1));
     QNetworkRequest request(url);
-    request.setRawHeader("Accept",
-                         key.startsWith("Token ") ? "application/json"
-                                                  : "application/vnd.koreader.v1+json");
+    request.setRawHeader("Accept", token ? "application/json" : "application/vnd.koreader.v1+json");
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-    if (key.startsWith("Basic ") || key.startsWith("Token ")) {
+    if (token || key.startsWith("Basic ")) {
         request.setRawHeader("Authorization", key);
     } else {
         request.setRawHeader("x-auth-user", username.toUtf8());
@@ -343,21 +344,19 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::ManualRedirectPolicy);
 #endif
-    const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     QNetworkReply *reply;
-    if (method == "GET")
+    if (method == "PATCH") {
+        auto *buffer = new QBuffer;
+        buffer->setData(QJsonDocument(body).toJson(QJsonDocument::Compact));
+        buffer->open(QIODevice::ReadOnly);
+        reply = network_->sendCustomRequest(request, method, buffer);
+        buffer->setParent(reply);
+    } else if (method == "GET")
         reply = network_->get(request);
     else if (method == "POST")
-        reply = network_->post(request, payload);
-    else if (method == "PATCH") {
-        // The QByteArray overload arrived after Kobo's Qt 5.2 SDK.
-        auto *data = new QBuffer;
-        data->setData(payload);
-        data->open(QIODevice::ReadOnly);
-        reply = network_->sendCustomRequest(request, "PATCH", data);
-        data->setParent(reply);
-    } else
-        reply = network_->put(request, payload);
+        reply = network_->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    else
+        reply = network_->put(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     reply_ = reply;
     diagnostic("kosync-request-started",
                qt::object({ { "phase", requestPhase(path, method) },
@@ -388,25 +387,25 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
         reply->abort();
     });
     timeout->start(qMax(1, 10000 - int(requestElapsed_.elapsed())));
-    // A complete EPUB library page is larger than one saved progress record.
-    const int responseLimit = key.startsWith("Token ")
-                    && (path.startsWith("/api/v3/list/?category=epub&")
-                        || path.startsWith("/books/api/v1/books?")
-                        || path.startsWith("/books/api/v1/sessions?"))
-            ? 512 * 1024
-            : storage::maxJsonBytes;
-    reply->setReadBufferSize(responseLimit + 1);
+    // Full clipping pages include notes and color. Limit all other requests as before.
+    const bool library = token
+            && (path.startsWith("/api/v3/list/?category=epub&")
+                || path.startsWith("/books/api/v1/books?")
+                || path.startsWith("/books/api/v1/sessions?"));
+    const qint64 limit =
+            library || path.startsWith("/api/v1/") ? 512 * 1024 : storage::maxJsonBytes;
+    reply->setReadBufferSize(limit + 1);
     auto bytes = std::make_shared<QByteArray>();
-    auto drain = [reply, bytes, responseLimit] {
-        bytes->append(reply->read(responseLimit + 1 - bytes->size()));
-        if (bytes->size() > responseLimit)
+    auto drain = [reply, bytes, limit] {
+        bytes->append(reply->read(limit + 1 - bytes->size()));
+        if (bytes->size() > limit)
             reply->abort();
     };
     QObject::connect(reply, &QNetworkReply::readyRead, &context_, drain);
     QObject::connect(
             reply, &QNetworkReply::finished, &context_,
             [this, reply, bytes, drain, done, method, path, server, username, key, body, attempt,
-             timedOut, timeout, responseLimit] {
+             timedOut, timeout, limit] {
                 if (reply_ != reply)
                     return;
                 timeout->stop();
@@ -432,14 +431,14 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
                 }
                 // Retry only reads whose transport failed. A PUT may already have reached
                 // the server; authentication, TLS and HTTP failures need an explicit fix.
-                if (!*timedOut && bytes->size() <= responseLimit && status == 0
+                if (!*timedOut && bytes->size() <= limit && status == 0
                     && transientNetworkError(reply->error())
                     && retryRequest(method, path, server, username, key, body, done, attempt))
                     return;
                 // Only a known missing-progress response permits an upload.
                 // Qt reports an HTTP 404 as ContentNotFoundError.
                 if (method == "GET" && path.startsWith("/syncs/progress/") && status == 404
-                    && !*timedOut && bytes->size() <= responseLimit
+                    && !*timedOut && bytes->size() <= limit
                     && (reply->error() == QNetworkReply::NoError
                         || reply->error() == QNetworkReply::ContentNotFoundError)) {
                     QJsonParseError error;
@@ -451,7 +450,7 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
                     }
                 }
                 if (reply->error() != QNetworkReply::NoError || status != 200
-                    || bytes->size() > responseLimit) {
+                    || bytes->size() > limit) {
                     // Qt opens sockets on its own thread, so errno here says nothing.
                     // A transport failure checks whether descriptors ran out now.
                     if (status == 0) {
@@ -461,9 +460,9 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
                         else
                             reportDescriptorExhaustion("kosync-request");
                     }
-                    const auto code = status >= 300         ? httpFailure(status)
-                            : bytes->size() > responseLimit ? "kosync.response_too_large"
-                            : *timedOut                     ? "kosync.timeout_error"
+                    const auto code = status >= 300 ? httpFailure(status)
+                            : bytes->size() > limit ? "kosync.response_too_large"
+                            : *timedOut             ? "kosync.timeout_error"
                             : reply->error() != QNetworkReply::NoError
                             ? transportFailure(reply->error())
                             : httpFailure(status);
@@ -499,15 +498,49 @@ void Transport::sendRequest(const QByteArray &method, const QString &path, const
             });
 }
 
-void Transport::discoverSavedServer(const QUrl &server, std::function<void(const QString &)> done)
+bool Transport::discoverSavedServer(const QUrl &server, const QString &username,
+                                    const QByteArray &key,
+                                    std::function<void(const QString &)> done)
 {
     if (probeReply_)
-        return;
+        return false;
     checkingSavedServer_ = true;
-    discoverServer(server, [this, done](const QUrl &, const QString &system) {
+    const auto finish = [this, done](const QString &system) {
         checkingSavedServer_ = false;
         done(system);
-    });
+    };
+    discoverServer(server,
+                   [this, server, username, key, finish](const QUrl &, const QString &system) {
+                       if (!system.isEmpty() || key.startsWith("Basic "))
+                           return finish(system);
+                       probeCrosspoint(server, username, key, finish);
+                   });
+    return true;
+}
+
+void Transport::probeCrosspoint(const QUrl &server, const QString &username, const QByteArray &key,
+                                std::function<void(const QString &)> done)
+{
+    // An empty bookmark page still reports the protocol version. Never send
+    // a real book ID or use a URL supplied by the landing page.
+    const QString document(32, '0');
+    auto url = server;
+    url.setPath(server.path() + "/api/v1/bookmarks/" + document);
+    url.setQuery(QStringLiteral("cursor=0&limit=1"));
+    probeServer(
+            url,
+            [document, done](const QByteArray &bytes) {
+                const auto page = QJsonDocument::fromJson(bytes).object();
+                const double cursor = page.value("cursor").toDouble(-1);
+                const auto items = page.value("items");
+                const bool v2 = page.value("sync_version").toInt() == 2
+                        && page.value("document").toString() == document && cursor >= 0
+                        && cursor <= 9007199254740991.0 && cursor == qint64(cursor)
+                        && page.value("more").isBool() && items.isArray()
+                        && items.toArray().size() <= 1;
+                done(v2 ? QStringLiteral("crosspoint") : QString());
+            },
+            username, key);
 }
 
 void Transport::discoverServer(const QUrl &url, Discovery finish)
@@ -529,8 +562,9 @@ void Transport::discoverServer(const QUrl &url, Discovery finish)
         auto page = base;
         page.setPath(base.path() + '/');
         probeServer(page, [url, base, bookorbitPath, grimmoryPath, finish](const QByteArray &html) {
-            static const QRegularExpression title("<title>\\s*(Grimmory|BookOrbit)\\s*</title>",
-                                                  QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression title(
+                    "<title>\\s*(Grimmory|BookOrbit)(?:\\s*:[^<]*)?\\s*</title>",
+                    QRegularExpression::CaseInsensitiveOption);
             const auto brand = title.match(QString::fromUtf8(html)).captured(1).toLower();
             if (brand.isEmpty()) {
                 finish(url, {});
@@ -558,12 +592,17 @@ void Transport::discoverServer(const QUrl &url, Discovery finish)
     });
 }
 
-void Transport::probeServer(const QUrl &page, std::function<void(QByteArray)> done)
+void Transport::probeServer(const QUrl &page, std::function<void(QByteArray)> done,
+                            const QString &username, const QByteArray &key)
 {
-    // All probes are constructed from the entered URL. Keep authentication,
-    // cookies and redirects out of discovery, including cached credentials.
+    // Only the bookmark API on the authenticated endpoint gets credentials.
+    // Neither probe follows redirects or reuses cookies or cached credentials.
     QNetworkRequest request(page);
-    request.setRawHeader("Accept", "text/html");
+    request.setRawHeader("Accept", key.isEmpty() ? "text/html" : "application/json");
+    if (!key.isEmpty()) {
+        request.setRawHeader("x-auth-user", username.toUtf8());
+        request.setRawHeader("x-auth-key", key);
+    }
     request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);

@@ -57,10 +57,11 @@ inline QString documentCacheName(const QByteArray &fingerprint)
 }
 
 // Incompatible parser changes can alter both the cached book and its page counts.
-inline constexpr int documentCacheFormat = 25;
+// Formats 26 and 27 can contain dropped attributes and misdecoded Windows-1252 text.
+inline constexpr int epubCacheFormat = 28;
+inline constexpr int markdownCacheFormat = 1;
 
-inline lUInt32 documentCacheChecksum(const QByteArray &policy, int domVersion,
-                                     int formatVersion = documentCacheFormat)
+inline lUInt32 documentCacheChecksum(const QByteArray &policy, int domVersion, int formatVersion)
 {
     const auto digest = QCryptographicHash::hash(policy + '|' + QByteArray::number(formatVersion)
                                                          + '|' + QByteArray::number(domVersion),

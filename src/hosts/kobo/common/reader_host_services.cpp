@@ -1,4 +1,5 @@
-#include "app/reader/views/annotation_exporter.h"
+#include "app/reader/annotations/annotation_exporter.h"
+#include "book_menu.h"
 #include "clocks.h"
 #include <QKeyEvent>
 #include "reader_host_services.h"
@@ -12,8 +13,8 @@
 #include "native_progress.h"
 #include "native_radios.h"
 #include "native_ui.h"
-#include "native_wifi_power.h"
 #include "hosts/kobo/display/page_animation.h"
+#include "support/strings.h"
 #include "window_presentation.h"
 #include <QPointer>
 #include <QSettings>
@@ -25,45 +26,12 @@
 #ifndef KOBALT_READER_HARDWARE
 #  include <QDateTime>
 #  include "support/qt_compat.h"
-#  include "support/strings.h"
 #endif
 #include <dlfcn.h>
 #include <utility>
 
 namespace kobalt::nickel {
 namespace {
-// The Wi-Fi power saver ships in beta 7. Until then Kobo offers neither the
-// setting nor its Wi-Fi control, and the saved choice is kept as it is.
-constexpr bool wifiPowerSaverReleased = false;
-
-NativeWifiPowerBindings wifiPowerBindings(const std::function<bool()> &nickelSyncing)
-{
-    const auto wireless = reinterpret_cast<QObject *(*)()>(
-            dlsym(RTLD_DEFAULT, "_ZN15WirelessManager14sharedInstanceEv"));
-    const auto up = reinterpret_cast<bool (*)(QObject *)>(
-            dlsym(RTLD_DEFAULT, "_ZNK15WirelessManager2upEv"));
-    const auto workflow = reinterpret_cast<QObject *(*)()>(
-            dlsym(RTLD_DEFAULT, "_ZN23WirelessWorkflowManager14sharedInstanceEv"));
-    // Nickel's own off path, used by its idle timeout and the Wi-Fi toggle.
-    // It honors the developer setting that keeps Wi-Fi on.
-    const auto turnOff = reinterpret_cast<void (*)(QObject *)>(
-            dlsym(RTLD_DEFAULT, "_ZN23WirelessWorkflowManager11turnWifiOffEv"));
-    if (!wireless || !up || !workflow || !turnOff || !nickelSyncing)
-        return {};
-    NativeWifiPowerBindings result;
-    result.wifiOn = [wireless, up] {
-        auto *manager = wireless();
-        return manager && up(manager);
-    };
-    result.nickelSyncing = nickelSyncing;
-    result.bluetooth = queryNativeBluetoothPower;
-    result.turnOff = [workflow, turnOff] {
-        if (auto *manager = workflow())
-            turnOff(manager);
-    };
-    return result;
-}
-
 const void *currentDevice()
 {
     const auto current = reinterpret_cast<const void *(*)()>(
@@ -261,6 +229,7 @@ ReaderHostServices readerHostServices()
 {
     ReaderHostServices result;
     result.lifecycle.readerStandbySupported = true;
+    result.integrations.providerIds = bookProviders().additionalIds();
     result.integrations.annotationExporter = [](QWidget *reader) {
         return reader::directoryAnnotationExporter(
                 reader, QStringLiteral("/mnt/onboard/Kobalt/Annotations"),
@@ -280,6 +249,7 @@ ReaderHostServices readerHostServices()
     result.hardware.brand = deviceBrand(device, model);
     // Tolino can cache the first reading page as the full-size book cover.
     result.lifecycle.preferEmbeddedSleepCover = result.hardware.brand == ReaderBrand::Tolino;
+    result.display.backButtonLabel = strings::get("common.back");
     result.display.colorDisplay = [] { return pageAnimationPanel() == AnimationPanel::Color; };
     result.integrations.downloadableDictionaries = false;
     result.integrations.browserAvailable = nativeReaderBrowserAvailable;
@@ -331,23 +301,17 @@ ReaderHostServices readerHostServices()
     result.integrations.keyboard = [](QWidget *parent, QWidget *editor) {
         return std::make_unique<Keyboard>(parent, editor);
     };
-    result.integrations.syncNetwork = [] { return std::make_unique<NativeSyncNetwork>(); };
-    result.integrations.kosyncSleepWake = result.integrations.kosyncWifiControl = true;
-    // The hook is optional. Without it Nickel's background requests pass.
-    if (wifiPowerSaverReleased && nativeConnectWirelessSilently)
-        result.hardware.holdWifiOff = holdNativeWifiOff;
     result.integrations.nickelSyncing = NativeProgress::syncQuery();
+    result.integrations.syncNetwork = [syncing = result.integrations.nickelSyncing] {
+        return std::make_unique<NativeSyncNetwork>(syncing,
+                                                   NativeLifecycle::onboardSettingsAvailable);
+    };
+    result.integrations.kosyncSleepWake = result.integrations.kosyncWifiControl = true;
     if (auto radios = nativeRadios(result.integrations.nickelSyncing); radios.capabilities.wifi) {
         result.hardware.radios = [capabilities = radios.capabilities] { return capabilities; };
         result.hardware.setWifi = std::move(radios.setWifi);
         result.hardware.setBluetooth = std::move(radios.setBluetooth);
     }
-    if (const auto bindings = wifiPowerBindings(result.integrations.nickelSyncing);
-        wifiPowerSaverReleased && bindings.valid())
-        result.hardware.turnOffWifi = [bindings](QObject *context, const char *reason,
-                                                 std::function<void(bool)> done) {
-            saveNativeWifiPower(context, bindings, reason, std::move(done));
-        };
     result.display.presentation = [](QWidget *reader) {
         return makeWindowPresentation(reader, nativeReaderSleepScreenAvailable());
     };

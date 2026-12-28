@@ -13,16 +13,31 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include "check.h"
 
 using kobalt::storage::RecordWriter;
 
 namespace {
 int rejectedStarts = 0;
+thread_local std::function<void()> onWait;
+std::atomic_int queueMilliseconds{ 0 };
 std::atomic_bool shiftNextWallTime{ false };
 } // namespace
 
 namespace kobalt::storage::test {
+void beforeWriterWait()
+{
+    if (auto notify = std::exchange(onWait, {}))
+        notify();
+}
+
+std::chrono::steady_clock::time_point writerQueueTime()
+{
+    return std::chrono::steady_clock::time_point(
+            std::chrono::milliseconds(queueMilliseconds.load()));
+}
+
 // Simulate a wall-clock correction between reading the time and starting the wait.
 void adjustWriterTime(clockid_t clock, timespec &now)
 {
@@ -56,6 +71,12 @@ public:
     {
         std::unique_lock<std::mutex> lock(mutex);
         changed.wait(lock, [this] { return entered; });
+    }
+
+    // Release only after the caller has queued or cancelled work and is about to wait.
+    void releaseWhenWaiting()
+    {
+        onWait = [this] { release(); };
     }
 
     void release()
@@ -99,18 +120,21 @@ RecordWriter::Write record(Log &log, const std::string &name, bool result = true
         return result;
     };
 }
+
 void checkLaunchFailure()
 {
     using namespace kobalt::storage;
-    rejectedStarts = 5;
+    rejectedStarts = 7;
+    require(!tryStartWriterThread() && !tryStartWriterThread(),
+            "Opening must detect both refused starts without throwing");
     int calls = 0;
     require(!tryRunOnWriterThread([&] { ++calls; }), "Rejected call ran");
     {
         RecordWriter writer;
         require(!writer.tryPost([&] {
-                    ++calls;
-                    return true;
-                }),
+            ++calls;
+            return true;
+        }),
                 "Rejected write was queued");
         require(writer.idle(), "Unstarted writer kept a pending write");
     }
@@ -152,31 +176,50 @@ void checkLaunchFailure()
     }
     require(rejectedStarts == 0 && calls == 0, "A rejected operation ran");
 
+    QTemporaryDir damaged;
+    require(damaged.isValid(), "Cannot create damaged profile fixture");
+    const Paths broken{ damaged.path() };
+    QFile settings(broken.preferences());
+    require(settings.open(QIODevice::WriteOnly) && settings.write("{") == 1,
+            "Cannot seed damaged preferences");
+    settings.close();
+    rejectedStarts = 1;
+    ProfileRecovery recovery;
+    require(!prepareProfile(broken, &recovery) && rejectedStarts == 0
+                    && recovery.problem == ProfileRecovery::Problem::Storage
+                    && recovery.backups.isEmpty() && settings.open(QIODevice::ReadOnly)
+                    && settings.readAll() == "{",
+            "A failed writer start must leave damaged settings available for recovery");
+
     RecordWriter writer;
     Gate firstRequest;
     std::atomic_bool blocked{ false };
-    // A first submission races the USB gate. The worker must see the gate
+    // The opening retries after a refused start. The worker must see the gate
     // set by the unstarted drain before it executes the accepted operation.
     std::thread submit([&] {
         firstRequest.awaitEntered();
         firstRequest.release();
+        rejectedStarts = 1;
+        require(!tryStartWriterThread() && tryStartWriterThread(),
+                "The profile worker did not recover on the second opening attempt");
         require(writer.tryPost([&] {
-                    require(onWriterThread(), "Retried write used the submitting thread");
-                    require(blocked.load(), "First operation ran before the export gate was set");
-                    ++calls;
-                    return true;
-                }),
+            require(onWriterThread(), "Retried write used the submitting thread");
+            require(blocked.load(), "First operation ran before the export gate was set");
+            ++calls;
+            return true;
+        }),
                 "Rejected startup could not retry");
     });
     require(!drainWriterThread([&] {
-                firstRequest.wait();
-                blocked = true;
-            }),
+        firstRequest.wait();
+        blocked = true;
+    }),
             "Unstarted drain reported a worker");
     submit.join();
     require(writer.flush() && calls == 1, "Retried startup ran lost or rejected work");
     try {
-        tryRunOnWriterThread([] { throw std::system_error(std::make_error_code(std::errc::io_error)); });
+        tryRunOnWriterThread(
+                [] { throw std::system_error(std::make_error_code(std::errc::io_error)); });
         require(false, "Accepted operation hid its own exception");
     } catch (const std::system_error &error) {
         require(error.code() == std::errc::io_error, "Accepted operation changed its exception");
@@ -192,6 +235,20 @@ void checkLaunchFailure()
 int main()
 {
     checkLaunchFailure();
+    for (bool success : { false, true }) {
+        // A completion can report its result before the writer becomes idle.
+        Gate completion;
+        RecordWriter saver;
+        saver.post([success] { return success; },
+                   [&](bool saved) {
+                       require(saved == success, "Completion changed the write result");
+                       completion.wait();
+                   });
+        completion.awaitEntered();
+        require(!saver.idle() && !saver.flush(0), "Pending completion reported an idle writer");
+        completion.release();
+        require(saver.flush() && saver.idle(), "Writer stayed busy after completion");
+    }
     {
         // Writers share one thread. Writes run in the order their writers
         // were queued; a writer posting again while it runs goes to the back.
@@ -278,17 +335,13 @@ int main()
                 {});
         gate.awaitEntered();
         saver.post(record(log, "queued"), {});
-        std::thread release([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            gate.release();
-        });
+        gate.releaseWhenWaiting();
         std::thread::id ran;
         const bool saved = saver.writeNow([&] {
             ran = std::this_thread::get_id();
             log.add("now");
             return false;
         });
-        release.join();
         require(!saved, "writeNow did not return the write's result");
         require(ran != std::this_thread::get_id(), "writeNow ran on the calling thread");
         require(log.text() == "now ", "writeNow did not replace the waiting write");
@@ -308,13 +361,9 @@ int main()
                 {});
         gate.awaitEntered();
         saver.post(record(log, "dropped"), {});
-        std::thread release([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            gate.release();
-        });
+        gate.releaseWhenWaiting();
         saver.cancel();
         require(finished, "cancel returned before the running write finished");
-        release.join();
         saver.flush();
         require(log.text().empty(), "A cancelled write ran");
     }
@@ -358,12 +407,8 @@ int main()
         pending->post(record(log, "kept"), {});
         std::thread([&] { cancelled->cancel(); }).join();
         cancelled.reset();
-        std::thread release([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            gate.release();
-        });
+        gate.releaseWhenWaiting();
         pending.reset();
-        release.join();
         busy.reset();
         require(log.text() == "kept ", "Destruction lost or ran the wrong writes");
     }
@@ -392,17 +437,13 @@ int main()
                 {});
         gate.awaitEntered();
         saver.post(record(log, "background"), {});
-        std::thread release([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            gate.release();
-        });
+        gate.releaseWhenWaiting();
         bool nested = false;
         kobalt::storage::runOnWriterThread([&] {
             require(kobalt::storage::onWriterThread(), "A call did not run on the writer thread");
             log.add("call");
             kobalt::storage::runOnWriterThread([&] { nested = true; });
         });
-        release.join();
         require(nested, "A call made on the writer thread did not run at once");
         kobalt::storage::drainWriterThread();
         require(log.text() == "call background ", "A call did not run before the waiting write");
@@ -419,8 +460,9 @@ int main()
         }
         require(caught, "A call's exception did not reach its caller");
     }
-    {
-        // A background write that has waited two seconds runs before more calls.
+    for (int age : { 1999, 2000, 2100 }) {
+        // A background write takes priority at exactly two seconds in the queue.
+        queueMilliseconds = 0;
         Log log;
         Gate gate;
         RecordWriter busy, saver;
@@ -432,15 +474,12 @@ int main()
                 {});
         gate.awaitEntered();
         saver.post(record(log, "aged"), {});
-        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
-        std::thread release([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            gate.release();
-        });
+        queueMilliseconds = age;
+        gate.releaseWhenWaiting();
         kobalt::storage::runOnWriterThread([&] { log.add("call"); });
-        release.join();
         kobalt::storage::drainWriterThread();
-        require(log.text() == "aged call ", "A long-waiting write did not run before a new call");
+        require(log.text() == (age < 2000 ? "call aged " : "aged call "),
+                "Background write priority changed at the wrong queue age");
     }
     std::puts(
             "PASS: record writers share one thread in queue order, keep the newest write, and drain on destruction");

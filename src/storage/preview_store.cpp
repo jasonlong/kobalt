@@ -110,29 +110,31 @@ QImage unpacked(const QImage &image)
     return tile;
 }
 
-// One worker for every store, so reads and writes keep their order. A
-// reader that closes never waits for it; the application joins it on exit.
-QThreadPool &storageWorker()
+// Tiles keep their read/write order independently of slow book covers.
+// Admission and cancellation happen on the GUI thread.
+struct PreviewWorkers
 {
-    struct Pool
+    QThreadPool tiles, covers;
+    bool blocked = false;
+
+    PreviewWorkers()
     {
-        QThreadPool threads;
+        tiles.setMaxThreadCount(1);
+        tiles.setExpiryTimeout(-1);
+        covers.setMaxThreadCount(1);
+        const auto join = [this] {
+            tiles.waitForDone();
+            covers.waitForDone();
+        };
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, &tiles, join, Qt::DirectConnection);
+        QObject::connect(qApp, &QObject::destroyed, &tiles, join, Qt::DirectConnection);
+    }
+};
 
-        Pool()
-        {
-            threads.setMaxThreadCount(1);
-            threads.setExpiryTimeout(-1);
-            QObject::connect(
-                    QCoreApplication::instance(), &QCoreApplication::aboutToQuit, &threads,
-                    [this] { threads.waitForDone(); }, Qt::DirectConnection);
-            QObject::connect(
-                    QCoreApplication::instance(), &QObject::destroyed, &threads,
-                    [this] { threads.waitForDone(); }, Qt::DirectConnection);
-        }
-    };
-
-    static Pool pool;
-    return pool.threads;
+PreviewWorkers &workers()
+{
+    static PreviewWorkers pools;
+    return pools;
 }
 
 class Job final : public QRunnable
@@ -148,14 +150,45 @@ private:
 
 void runLater(std::function<void()> work)
 {
-    storageWorker().start(new Job(std::move(work)));
+    if (!workers().blocked)
+        workers().tiles.start(new Job(std::move(work)));
 }
 } // namespace
+
+void queueCoverPreview(std::unique_ptr<QRunnable> job)
+{
+    if (!workers().blocked)
+        workers().covers.start(job.release());
+}
+
+void blockPreviewWork(bool blocked)
+{
+    auto &pools = workers();
+    pools.blocked = blocked;
+    if (blocked) {
+        pools.tiles.clear();
+        pools.covers.clear();
+    }
+}
+
+bool previewWorkPending()
+{
+    return workers().tiles.activeThreadCount() || workers().covers.activeThreadCount();
+}
+
+void finishPreviewWork()
+{
+    if (previewWorkPending()) {
+        mainthread::BlockingOperation operation("preview-drain");
+        workers().tiles.waitForDone();
+        workers().covers.waitForDone();
+    }
+}
 
 namespace {
 enum class MigrationState { Missing, Removing, Scanning, Complete, Error };
 
-// Keep every migration operation relative to this opened directory. A later
+// Keep every cleanup operation relative to this opened directory. A later
 // rename or symlink replacement of its pathname cannot redirect deletion.
 class MigrationDirectory
 {
@@ -177,6 +210,7 @@ public:
                     child = ::openat(descriptor, name.constData(),
                                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             }
+            missing = child < 0 && errno == ENOENT;
             ::close(descriptor);
             descriptor = child;
         }
@@ -192,6 +226,8 @@ public:
     MigrationDirectory &operator=(const MigrationDirectory &) = delete;
 
     bool valid() const { return descriptor >= 0; }
+
+    bool absent() const { return missing; }
 
     MigrationState state() const
     {
@@ -244,9 +280,9 @@ public:
         return ok;
     }
 
-    bool pngFiles(QList<QByteArray> *files) const
+    bool files(QList<QByteArray> *files, QList<QByteArray> *subdirectories = nullptr) const
     {
-        const int duplicate = ::dup(descriptor);
+        const int duplicate = ::fcntl(descriptor, F_DUPFD_CLOEXEC, 3);
         if (duplicate < 0)
             return false;
         DIR *directory = ::fdopendir(duplicate);
@@ -263,7 +299,8 @@ public:
                 break;
             }
             const QByteArray name(entry->d_name);
-            if (!name.toLower().endsWith(".png"))
+            const bool preview = subdirectories != nullptr;
+            if (preview ? name.startsWith('.') : !name.toLower().endsWith(".png"))
                 continue;
             struct stat info;
             if (::fstatat(descriptor, name.constData(), &info, AT_SYMLINK_NOFOLLOW)) {
@@ -272,7 +309,11 @@ public:
                 ok = false;
                 break;
             }
-            if (S_ISREG(info.st_mode))
+            if (preview && S_ISDIR(info.st_mode))
+                subdirectories->append(name);
+            if (S_ISREG(info.st_mode)
+                && (!preview
+                    || generatedName(QString::fromLatin1(name), QStringLiteral(".preview"))))
                 files->append(name);
         }
         return ::closedir(directory) == 0 && ok;
@@ -287,8 +328,33 @@ public:
         return !S_ISREG(info.st_mode) || ::unlinkat(descriptor, name.constData(), 0) == 0;
     }
 
+    bool removePreviews(bool includeSubdirectories) const
+    {
+        QList<QByteArray> previews, subdirectories;
+        if (!files(&previews, &subdirectories))
+            return false;
+        bool ok = true;
+        for (const auto &name : previews)
+            ok = remove(name) && ok;
+        if (includeSubdirectories) {
+            for (const auto &name : subdirectories) {
+                const MigrationDirectory child(descriptor, name);
+                ok = (child.absent() || (child.valid() && child.removePreviews(false))) && ok;
+            }
+        }
+        return ok;
+    }
+
 private:
+    MigrationDirectory(int parent, const QByteArray &name)
+        : descriptor(::openat(parent, name.constData(),
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)),
+          missing(descriptor < 0 && errno == ENOENT)
+    {
+    }
+
     int descriptor = -1;
+    bool missing = false;
 };
 } // namespace
 
@@ -304,7 +370,7 @@ bool migratePreviews(const QString &directory, bool requireScan)
     if (state == MigrationState::Complete || state == MigrationState::Scanning)
         return true;
     QList<QByteArray> files;
-    if (!cache.pngFiles(&files))
+    if (!cache.files(&files))
         return false;
     // Persist pending reconciliation before deleting anything, including when
     // a previous run stopped between removal and scan completion.
@@ -320,17 +386,8 @@ bool migratePreviews(const QString &directory, bool requireScan)
 bool removePreviewFiles(const QString &directory)
 {
     mainthread::BlockingOperation blockingOperation("preview-remove");
-    QStringList folders{ directory };
-    for (const auto &info :
-         QDir(directory).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks))
-        folders.append(info.absoluteFilePath());
-    bool ok = true;
-    for (const auto &folder : folders)
-        for (const auto &info : QDir(folder).entryInfoList({ QStringLiteral("*.preview") },
-                                                           QDir::Files | QDir::NoSymLinks))
-            if (generatedName(info.fileName(), QStringLiteral(".preview")))
-                ok = QFile::remove(info.absoluteFilePath()) && ok;
-    return ok;
+    const MigrationDirectory cache(directory, false);
+    return cache.absent() || (cache.valid() && cache.removePreviews(true));
 }
 
 bool previewMigrationNeedsScan(const QString &directory)
@@ -443,11 +500,13 @@ bool PreviewStore::find(const QByteArray &key, QImage *image)
     for (int index = 0; index < entries.size(); ++index) {
         if (entries[index].key != key)
             continue;
-        auto unpackedTile = unpacked(entries[index].image);
-        if (unpackedTile.isNull())
-            return false;
+        if (image) {
+            auto tile = unpacked(entries[index].image);
+            if (tile.isNull())
+                return false;
+            *image = std::move(tile);
+        }
         entries.move(index, 0);
-        *image = std::move(unpackedTile);
         return true;
     }
     return false;
@@ -473,7 +532,7 @@ void PreviewStore::load(const QVector<QByteArray> &keys, QObject *context,
         if (guard && done)
             done();
     };
-    if (missing.isEmpty()) {
+    if (missing.isEmpty() || workers().blocked) {
         deliver({});
         return;
     }

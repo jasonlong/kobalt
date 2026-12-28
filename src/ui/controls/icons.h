@@ -93,6 +93,7 @@ enum class ControlIcon {
     Hidden,
     WidowsOrphans,
     HangingPunctuation,
+    RuledLines,
     Star,
     Map,
     Pin,
@@ -176,7 +177,8 @@ enum class ControlIcon {
     ExpandPanel,
     CollapsePanel,
     WikipediaSearch,
-    SearchOptions
+    SearchOptions,
+    Battery
 };
 enum class IconStyle { Plain, Tiles, Rings, SoftDisc, Keyline, InsetBadge };
 enum class IconColor { Monochrome, Default, Variety, NickelRed, NickelBlue, Sage, Sepia };
@@ -237,4 +239,5 @@ struct ButtonIcon
     }
 };
 
+QIcon configuredButtonIcon(const ButtonIcon &configuration, QColor ink, QColor paper);
 } // namespace kobalt::ui

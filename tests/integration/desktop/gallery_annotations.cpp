@@ -34,6 +34,14 @@ void ScreenshotTests::quickAnnotation()
     QTRY_VERIFY(!fixture.visible("settingsAnnotationInteractionPopup"));
     QVERIFY(fixture.press("settingsClose"));
     QTRY_VERIFY(!fixture.visible("settingsPanel"));
+    if (!fixture.visible("readingMenuBookmarks"))
+        QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("readingMenuBookmarks"));
+    QVERIFY(fixture.press("readingMenuBookmarks"));
+    QVERIFY(fixture.press("annotationsTab"));
+    QTRY_VERIFY(fixture.visible("bookmarkListEmptyHint"));
+    QVERIFY(capture(fixture, name + "-quick-annotation-empty"));
+    QVERIFY(fixture.press("bookmarkListClose"));
     if (fixture.visible("readingMenuControlsTop"))
         QVERIFY(fixture.press("readingPage"));
     QTRY_VERIFY(!fixture.visible("readingMenuControlsTop"));
@@ -107,6 +115,16 @@ void ScreenshotTests::directLinks()
         if (QString(mode) == "footnotes")
             QVERIFY(capture(fixture, name + "-tappable-links-choices"));
         QVERIFY(fixture.press(qPrintable(QString("settingsTappableLinks_") + mode)));
+        QTRY_VERIFY(!fixture.visible("settingsTappableLinksPopup"));
+        if (QString(mode) == "footnotes") {
+            QVERIFY(revealSettingsOption(fixture, "settingsFootnoteDetection"));
+            QVERIFY(capture(fixture, name + "-footnotes-detection-settings"));
+            QVERIFY(fixture.press("settingsFootnoteDetection"));
+            QTRY_VERIFY(fixture.visible("settingsFootnoteDetection_standard"));
+            QVERIFY(capture(fixture, name + "-footnotes-detection-choices"));
+            QVERIFY(fixture.press("settingsFootnoteDetection_standard"));
+            QTRY_VERIFY(!fixture.visible("settingsFootnoteDetectionPopup"));
+        }
         QVERIFY(fixture.press("settingsClose"));
         QTRY_VERIFY(!fixture.visible("settingsPanel"));
         if (fixture.visible("readingMenuControlsTop"))
@@ -131,15 +149,23 @@ void ScreenshotTests::directLinks()
     QVERIFY(fixture.press("linkNext"));
     QVERIFY(capture(fixture, name + "-footnotes-page-2"));
     QVERIFY(fixture.press("linkClose"));
-    // A short screen can push the website link to the next page.
-    auto website = fixture.linkPoint(path, "website");
-    for (int turn = 0; turn < 3 && website.x() < 0; ++turn) {
-        fixture.window.readerWindow()->pageButton(1);
-        QTRY_VERIFY(!fixture.state().value("busy").toBool());
-        website = fixture.linkPoint(path, "website");
-    }
-    QVERIFY(website.x() >= 0);
-    QVERIFY(fixture.click(page, website));
+    // A short screen can push the last links to the next page.
+    const auto follow = [&](const QString &label) {
+        auto point = fixture.linkPoint(path, label);
+        for (int turn = 0; turn < 3 && point.x() < 0; ++turn) {
+            fixture.window.readerWindow()->pageButton(1);
+            QTRY_VERIFY(!fixture.state().value("busy").toBool());
+            point = fixture.linkPoint(path, label);
+        }
+        QVERIFY(point.x() >= 0);
+        QVERIFY(fixture.click(page, point));
+    };
+    follow("missing passage");
+    QTRY_VERIFY(fixture.visible("sectionConfirmation"));
+    QVERIFY(capture(fixture, name + "-links-missing-anchor"));
+    QVERIFY(fixture.press("sectionCancel"));
+    QTRY_VERIFY(!fixture.visible("sectionConfirmation"));
+    follow("website");
     QTRY_VERIFY(fixture.visible("browserConfirmation"));
     QVERIFY(capture(fixture, name + "-links-website"));
 }

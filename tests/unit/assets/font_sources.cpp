@@ -2,8 +2,11 @@
 #include "assets/font_catalog.h"
 #include "assets/system_fonts.h"
 #include "engine/blaze/adapter/engine_document.h"
+#include "engine/blaze/extensions/shared_face.h"
+#include "engine/interface_fonts.h"
 #include "reader_inputs.h"
 #include "font_fixtures.h"
+#include "tools/fonts/font_metadata.h"
 #include "support/qt_compat.h"
 
 #include <QCoreApplication>
@@ -12,7 +15,14 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <lvfntman.h>
+#include <hb-ft.h>
+#include FT_MULTIPLE_MASTERS_H
 #include <algorithm>
+#include <vector>
+#ifdef Q_OS_MACOS
+#  include <libproc.h>
+#  include <unistd.h>
+#endif
 
 using namespace kobalt;
 
@@ -22,11 +32,164 @@ static void expect(bool value, const char *message)
         qFatal("%s", message);
 }
 
+// Kobo storage cannot unmount for USB while this process maps a file on it.
+static int mappings(const QString &file)
+{
+    const auto path = QFileInfo(file).canonicalFilePath().toUtf8();
+    expect(!path.isEmpty(), "find the font file");
+#ifdef Q_OS_MACOS
+    proc_regionwithpathinfo region;
+    uint64_t address = 0;
+    int count = 0;
+    while (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &region, sizeof(region)) > 0) {
+        if (path == region.prp_vip.vip_path)
+            ++count;
+        address = region.prp_prinfo.pri_address + region.prp_prinfo.pri_size;
+    }
+    return count;
+#else
+    QFile maps("/proc/self/maps");
+    expect(maps.open(QIODevice::ReadOnly), "read the memory map");
+    return maps.readAll().count(path);
+#endif
+}
+
+// A font on a shared face must measure every glyph as FreeType does.
+static void checkSharedFace(const QString &file, bool variable)
+{
+    const auto path = QFile::encodeName(file);
+    FT_Library library = nullptr;
+    FT_Face face = nullptr;
+    expect(!FT_Init_FreeType(&library) && !FT_New_Face(library, path.constData(), 0, &face),
+           "open the font with FreeType");
+    auto *blob = hb_blob_create_from_file_or_fail(path.constData());
+    expect(blob, "map the font");
+    auto *shared = hb_face_create(blob, 0);
+    for (int pixels : { 19, 47 }) {
+        expect(!FT_Set_Pixel_Sizes(face, 0, pixels), "set the size");
+        if (variable) {
+            FT_MM_Var *axes = nullptr;
+            expect(!FT_Get_MM_Var(face, &axes), "read the axes");
+            std::vector<FT_Fixed> place;
+            for (unsigned i = 0; i < axes->num_axis; ++i)
+                place.push_back((axes->axis[i].def + axes->axis[i].maximum) / 2);
+            expect(!FT_Set_Var_Design_Coordinates(face, axes->num_axis, place.data()),
+                   "move away from the default instance");
+            FT_Done_MM_Var(library, axes);
+        }
+        const auto create = [&] {
+            auto *font = hb_ft_font_create(face, nullptr);
+            hb_ft_font_set_load_flags(font, FT_LOAD_NO_AUTOHINT | FT_LOAD_NO_HINTING);
+            return font;
+        };
+        auto *expected = create();
+        auto *font = blaze::onSharedFace(create(), shared);
+        expect(hb_font_get_face(font) == shared, "use the shared face");
+        const auto metrics = [](hb_font_t *font, hb_codepoint_t glyph) {
+            hb_position_t x = 0, y = 0;
+            hb_glyph_extents_t box{};
+            hb_font_get_glyph_v_origin(font, glyph, &x, &y);
+            hb_font_get_glyph_extents(font, glyph, &box);
+            return QVector<int>{ hb_font_get_glyph_h_advance(font, glyph),
+                                 hb_font_get_glyph_v_advance(font, glyph),
+                                 x,
+                                 y,
+                                 box.x_bearing,
+                                 box.y_bearing,
+                                 box.width,
+                                 box.height };
+        };
+        for (hb_codepoint_t glyph = 0; glyph < qMin<FT_Long>(face->num_glyphs, 3000); ++glyph)
+            expect(metrics(font, glyph) == metrics(expected, glyph),
+                   "a shared face changed the metrics of a glyph");
+        hb_font_destroy(font);
+        hb_font_destroy(expected);
+    }
+    hb_face_destroy(shared);
+    hb_blob_destroy(blob);
+    FT_Done_Face(face);
+    FT_Done_FreeType(library);
+}
+
+static void checkFontRegistration()
+{
+    auto inputs = test::readerFonts();
+    QVector<ReadingFont> inspected;
+    QStringList faces;
+    lUInt32 hash;
+    {
+        auto dynamic = inputs;
+        dynamic.verifiedFontDigests.clear();
+        EngineDocument model(dynamic);
+        inspected = model.fontCatalog();
+        faces = model.fontFaces();
+        expect(!inspected.isEmpty(), "discover the shipped fonts with FreeType");
+        hash = fontMan->GetFontListHash(-1);
+    }
+    {
+        EngineDocument model(inputs);
+        const auto compiled = model.fontCatalog();
+        expect(compiled.size() == inspected.size() && model.fontFaces() == faces
+                       && fontMan->GetFontListHash(-1) == hash,
+               "compiled registration preserves the engine font list");
+        for (int i = 0; i < compiled.size(); ++i) {
+            const auto &a = compiled[i];
+            const auto &b = inspected[i];
+            const auto sameAxis = [](auto x, auto y) {
+                return x.minimum == y.minimum && x.maximum == y.maximum
+                        && x.defaultValue == y.defaultValue;
+            };
+            expect(a.family == b.family && a.origin == b.origin && a.files == b.files
+                           && a.bytes == b.bytes && sameAxis(a.weightAxis, b.weightAxis)
+                           && sameAxis(a.opticalSizeAxis, b.opticalSizeAxis),
+                   "compiled discovery preserves family grouping, order and axes");
+        }
+    }
+
+    // Substitute an absent path after verification to prove that registration
+    // needs no file open. The next manager must reject an unknown digest even
+    // though the candidate path and its filesystem stamp have not changed.
+    QTemporaryDir directory;
+    expect(directory.isValid(), "create isolated font source");
+    const auto path = directory.filePath("ebook-core/test.ttf");
+    const auto digest = inputs.verifiedFontDigests.value(inputs.sources.bundled.first());
+    inputs.sources = { { path }, {}, {} };
+    inputs.verifiedFontDigests = { { path, digest } };
+    const auto catalog = discoverInterfaceFonts(inputs);
+    expect(catalog.size() == 1 && catalog.first().files == QStringList{ path }
+                   && !catalog.first().family.isEmpty(),
+           "discover the verified interface family without opening the file");
+    {
+        EngineDocument model(inputs);
+        expect(model.initializeFonts(), "register verified metadata without opening the file");
+    }
+    inputs.verifiedFontDigests[path] = QByteArray(64, '0');
+    expect(discoverInterfaceFonts(inputs).isEmpty(),
+           "an unknown interface digest needs a readable font");
+    EngineDocument unknown(inputs);
+    expect(!unknown.initializeFonts(), "unknown digest requires real font discovery");
+}
+
 // Checks font-source precedence, KF/NV collection pairs and hidden KF rows that still render under their saved name.
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
-    expect(argc == 3, "supply a bundled font fixture and a book");
+    expect(argc == 4, "supply a font fixture, book and bundled font table");
+    QMap<QString, QByteArray> digests;
+    const auto verified = test::readerFonts().verifiedFontDigests;
+    for (auto it = verified.cbegin(); it != verified.cend(); ++it) {
+        if (it.key().endsWith(".ttf") || it.key().endsWith(".otf"))
+            digests.insert(it.key(), it.value());
+    }
+    QFile table(QString::fromLocal8Bit(argv[3]));
+    expect(table.open(QIODevice::ReadOnly) && table.readAll() == bundledFontTable(digests),
+           "generated metadata matches the reader's verified fonts");
+    checkFontRegistration();
+    for (const char *name :
+         { "NotoSerif-Regular.ttf", "NotoSerifCJK-Regular.ttc", "IBMPlexSans-Regular.ttf" })
+        checkSharedFace(test::readerAssets().file(QStringLiteral("fonts/") + name), false);
+    checkSharedFace(QString::fromLocal8Bit(argv[1]), true);
+    checkSharedFace(test::readerAssets().file("fonts/PlaypenSans.ttf"), true);
     const QVector<ReadingFont> unordered{ { "Zeta", {}, FontOrigin::Recommended, {}, {} },
                                           { "Personal", {}, FontOrigin::Sideloaded, {}, {} },
                                           { "Alpha", {}, FontOrigin::Recommended, {}, {} },
@@ -90,7 +253,27 @@ int main(int argc, char **argv)
     expect(InitFontManager(lString8()) && fontMan->RegisterFont(fontPath),
            "register variable font directly");
     const auto eagerHash = fontMan->GetFontListHash(-1);
+    {
+        const auto small = fontMan->GetFont(20, 400, false, css_ff_serif, lString8());
+        const auto large = fontMan->GetFont(40, 400, false, css_ff_serif, lString8());
+        expect(!small.isNull() && !large.isNull() && small->getSize() != large->getSize(),
+               "load two sizes of one font file");
+        expect(mappings(file) == 1, "all sizes of a font map its file once");
+    }
+    {
+        const auto cjk = test::readerAssets().file("fonts/NotoSerifCJK-Regular.ttc");
+        expect(fontMan->RegisterFont(lString8(cjk.toUtf8().constData())), "register a collection");
+        const auto japanese =
+                fontMan->GetFont(20, 400, false, css_ff_serif, lString8("Noto Serif CJK JP"));
+        const auto korean =
+                fontMan->GetFont(20, 400, false, css_ff_serif, lString8("Noto Serif CJK KR"));
+        expect(!japanese.isNull() && !korean.isNull()
+                       && japanese->getTypeFace() != korean->getTypeFace(),
+               "load two faces of one collection");
+        expect(mappings(cjk) == 1, "the faces of a collection map its file once");
+    }
     ShutdownFontManager();
+    expect(!mappings(file), "the font manager releases every font file when it shuts down");
     expect(InitFontManager(lString8()), "initialize registration from catalog metadata");
     std::shared_ptr<const LVFontFace> metadata;
     QStringList inspectedFiles;
@@ -237,6 +420,10 @@ int main(int argc, char **argv)
     auto sideload = discoverReadingFonts(sources);
     expect(sideload.size() == 1 && sideload.first().origin == FontOrigin::Sideloaded,
            "disabled system source leaves sideload");
+    const auto interfaceFonts = discoverInterfaceFonts({ sources, {}, {} });
+    expect(interfaceFonts.size() == 1 && interfaceFonts.first().family == sideload.first().family
+                   && interfaceFonts.first().files == sideload.first().files,
+           "interface discovery reads sideloaded fonts without a verified digest");
     qint64 sideloadBytes = 0;
     for (const auto &file : sideload.first().files)
         sideloadBytes += QFileInfo(file).size();

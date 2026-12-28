@@ -2,7 +2,7 @@
 
 ## Profile database
 
-`kobalt.sqlite` is in the profile directory, outside every cache. On Kobo its path is `.adds/kobalt/userdata/kobalt.sqlite`. It stores bookmarks, annotations, book state, the standalone Library catalogue, recent-book metadata, reading speed, reading sessions and saved words. Global [reader settings](settings.md) stay in JSON.
+`kobalt.sqlite` is in the profile directory, outside every cache. On Kobo its path is `.adds/kobalt/userdata/kobalt.sqlite`. It stores bookmarks, annotations, book state, the Kobalt Library catalogue, recent-book metadata, reading speed, reading sessions and saved words. Global [reader settings](settings.md) stay in JSON.
 
 - The application ID is `KAN1`. The encoding is UTF-8. The schema version is 4, in `PRAGMA user_version`. It does not follow JSON format versions or app releases.
 - Strings are bound as explicit UTF-8 bytes and read back with an explicit length. This keeps embedded NUL characters and a leading U+FEFF with every Qt SQLite provider.
@@ -15,14 +15,14 @@
 | --- | --- |
 | `books`, `lists`, `entries` | Bookmarks and highlights: one row per book, one per list with its revision and size, and one per entry. See [Annotations and words](annotations.md). |
 | `book_state(identity, format, revision, payload)` | One JSON object per book, at most 16 KiB. See [Book state](book-state.md). |
-| `profile_state(name, format, revision, payload)` | App records: `reading-speed`, `last-book` (recent-book metadata), `bookmark-pins:*`, `activity-hidden-books`, `reading-day:*`, `reading-hours:*`. `last-book` can be 256 KiB and `activity-hidden-books` 64 KiB. Other records are at most 16 KiB. |
-| `library_books` | One row per discovered book: source key, folder, metadata, cover file name, timestamps, progress and read status. The standalone Library saves changed and removed books by key. Opening a book or saving its progress touches only its row. |
+| `profile_state(name, format, revision, payload)` | App records: `reading-speed`, `last-book` (recent-book metadata), `nickel-recent-books`, `pocketbook-recent-books:<profile>`, `bookmark-pins:*`, `crosspoint:*`, `activity-hidden-books`, `reading-day:*`, `reading-hours:*`. The size limit is 256 KiB for `last-book`, `nickel-recent-books`, `bookmark-pins:*` and each `pocketbook-recent-books:<profile>` record. The limit for `activity-hidden-books` is 64 KiB. Other records are at most 16 KiB. |
+| `library_books` | One row per discovered book: source key, folder, metadata, cover file name, timestamps, progress and read status. The Kobalt Library saves changed and removed books by key. Opening a book or saving its progress touches only its row. |
 | `library_folders` | Folder keys, labels and display order. |
 | `reading_sessions` | Reading intervals. See [Reading sessions](#reading-sessions). |
 | `saved_words` | My Words. See [Saved words](annotations.md#saved-words). |
 | `imports(source, digest, record)` | Completed JSON imports. |
 
-- On Kobo, Standalone Mode uses the Library tables. In integrated mode, Nickel manages the library.
+- On Kobo, Kobalt Library stores local entries in the Library tables. It adds shared books from Nickel to the visible shelf at scan time. Nickel keeps its own catalogue.
 - `book_state` and `profile_state` payloads are compact UTF-8 JSON, checked by the app without SQLite JSON extensions. Their record format is 1, apart from the schema version.
 - An unsupported record format, or a malformed or oversized payload, blocks updates.
 - Optional fields, nested values, Unicode and embedded NUL characters survive import and edits.
@@ -44,7 +44,7 @@
 
 - The connection takes an exclusive lock before its first read and holds it until it closes.
 - Before its first change to the file, opening checks ownership, version, encoding, page size and every table's columns, order, types and primary keys.
-- The first open in a process runs SQLite's `quick_check` and `foreign_key_check`. Kobo can reuse this result after a clean book close while Kobalt retains profile ownership. A change to the file identity, size or timestamps, or a remaining recovery journal, requires a new scan. Releasing ownership also clears the result. USB export clears the result. A failed profile operation or checkpoint also clears it. Schema migrations run both scans before and after the change.
+- The first open in a process runs SQLite's `quick_check` and `foreign_key_check`. Kobo can reuse this result after a clean book close while Kobalt retains profile ownership. On Linux, a path-only descriptor keeps the FAT inode stable until SQLite reopens the file or Kobalt discards the result. A change to the file identity, size or timestamps, or a remaining recovery journal, requires a new scan. Releasing ownership also clears the result. USB export clears the result. A failed profile operation or checkpoint also clears it. Schema migrations run both scans before and after the change.
 - A rejected file keeps its content. Only a log left by a crash is folded into it.
 - Opening refuses a read-only file.
 - The connection requests a 2 MiB page cache and turns off memory mapping. This is not a limit on process memory.
@@ -57,7 +57,7 @@
 - Synced commits use `synchronous=FULL`.
 - Reading activity and immediate bookmark, highlight and progress-choice writes use `synchronous=NORMAL`. They do not sync on their own. A later synced commit or checkpoint makes them durable.
 - SQLite's automatic checkpoint, after about 1,000 pages, stays on.
-- If SQLite refuses write-ahead logging, the connection uses a `DELETE` rollback journal with `synchronous=EXTRA`.
+- If SQLite returns a different journal mode when Kobalt requests write-ahead logging, the connection uses a `DELETE` rollback journal with `synchronous=EXTRA`. If an I/O error prevents either mode change, Kobalt stops opening the profile and leaves the database in place.
 - A process crash loses no completed commit, only data still in app memory.
 - A power loss can lose `NORMAL` commits that were not yet synced. It cannot lose a synced commit and does not corrupt the database.
 - A process that ends without closing leaves `kobalt.sqlite-wal`. The log belongs to the database. Keep it with the main file until the next opening replays it. Never delete it to clear a lock. Earlier builds also replay it.
@@ -77,9 +77,9 @@
 - Sleep checkpoints the log. Sleep and host checkpoints wait for their save result.
 - Ordinary standby does not force a batch or a checkpoint.
 - At 5% battery or less, while not charging, activity makes a durable batch due after one minute. Standby first queues dirty reading data and a checkpoint. After a failed checkpoint, standby waits five minutes before asking again. These cooldowns never block standby. The reader uses the existing battery observation and adds no polling.
-- The connection closes when a book closes, when the reader is disposed for a transition, and at USB export.
+- The connection closes when a book closes, when the reader is disposed for a transition, and at USB export. On Kobo, a direct switch between two Kobalt books through Recent books can keep the connection under the same profile lock. The writer drains pending writes and checkpoints the log before the switch. A failed operation or checkpoint, a deferred or refused opening, cancellation and a handoff to Nickel close the connection.
 - An ordinary close drains queued writes. The profile checkpoints, switches back to a `DELETE` journal and closes the file, even when nothing changed. A copy, a computer over USB and older builds then see one plain file.
-- USB saves the reader for at most three seconds, then drops queued reader writes. A running transaction finishes before the connection closes and blocks new transactions. After the close at USB export, every operation fails until the partition is mounted again or USB disconnects before the export. The firmware unmounts lazily before export, so no file may stay open.
+- USB saves the reader for at most three seconds, then drops queued reader writes. A running transaction finishes before the connection closes and blocks new transactions. After the close at USB export, every operation fails until the partition is mounted again or USB disconnects before the export. Release all Kobalt file and directory descriptors and mappings before returning control to Nickel. The USB scripts in 4.38.23852 (Sage) and 4.46.23852 (Clara Colour) run `sync` and then `umount -l`. A lazy unmount can leave existing references usable. On Clara Colour 5.18.270971 and 6.1.286258, the storage function runs `sync` and then `umount -f`. It reports a fatal error if unmount fails. Neither sequence prevents a late write through an existing descriptor.
 - Power-off and reboot save the reader for at most ten seconds. The writer then closes and blocks the profile after the writes already waiting there, and Nickel continues. The reader thread does not wait for this close. When the ten seconds pass first, Kobalt only blocks new transactions, so a running write can keep the file open while Nickel shuts down. The firmware freezes Nickel at power-off. The `-wal` file then holds any unfinished transaction, and the next opening replays or discards it.
 - Only the current USB request can close and block the profile. A cancelled drain cannot block it again. Unplugging cannot reopen it during power-off.
 - The first operation after a close opens the file again.
@@ -145,11 +145,13 @@ Optional `reading-percent:<UUID>` records in `profile_state` store start and end
 
 The Stats caption reads recent days on the writer thread. It reads earlier days while the current streak continues, including unsaved time from the open book. It uses the session start index to find older intervals whose estimated time could reach those dates. If the session has a valid hourly observation on any date, Kobalt skips that estimate. Opening [Activity Overview](../reader/progress.md#activity) reads session counts and book metadata, dates with valid hourly observations, daily totals, book progress and saved-word counts. The first visit to Calendar, Books or Records loads the full history, including positions and hourly amounts. Daily and hourly totals are format-1 `profile_state` records.
 
+- On Kobo, the `dismissed` object in `nickel-recent-books` maps each removed ContentID to its DateLastRead value. This hides that opening from Recent books until the reading date changes. It does not change Nickel’s database.
+- On PocketBook, the `dismissed` object in `pocketbook-recent-books:<profile>` maps each removed file path to the `books_settings.opentime` value as a decimal string. Only the matching opening in that PocketBook profile stays hidden.
 - `activity-hidden-books` holds a `books` array of book keys. It is deleted when empty. A missing, damaged or newer record hides nothing and is not rewritten.
 - `reading-day:<ISO date>:<opening UUID>` holds one opening's active milliseconds for one local date. Newer records also hold the book key.
 - `reading-hours:<session UUID>:<ISO date>` holds active milliseconds per local hour.
 - The reader writes both in the same transaction as the session. A repeated save replaces the opening's total and does not add to it. Unchanged totals are not rewritten.
-- The reader loads other openings off the GUI thread and adds its own total from memory, so queued saves cannot count time twice.
+- The reader queues the total for other openings on the profile worker and adds its own total from memory, so queued saves cannot count time twice. While the read is pending or unavailable, the Today widget counts only the current opening.
 - Local dates keep 23-hour and 25-hour daylight-saving days. Midnight splits the time without a new session.
 - Older builds keep these records but do not update them. Totals from before daily records existed cannot be rebuilt exactly.
 - Deleting a book's activity deletes its sessions and subtracts their time from `reading-day` records. Records with a book key are removed by that key.
@@ -173,7 +175,7 @@ The Stats caption reads recent days on the writer thread. It reads earlier days 
 - A book's bookmarks and highlights import in one transaction. Fields, IDs, timestamps and order stay.
 - Each import is recorded in `imports` inside its data transaction. A retry uses the committed record, never stale JSON, and does not import twice.
 - After the commit, the digest of the source is checked and the source moves to `migration-backup/`. Annotation folders and their path index go to `migration-backup/annotations/`. A failed move can retry.
-- Invalid or unsupported sources block the import. Unknown files, symbolic links, malformed sources and unsupported formats are left alone.
+- An invalid or unsupported source blocks only its own import. The other books import and open. The log names each skipped file as `profile-import-skipped`. The first time that reading data is skipped, the Library or the next reader shows one notice, whichever opens first. Unknown files, symbolic links, malformed sources and unsupported formats are left alone.
 - Annotation imports keep source timestamps, so a changed sideloaded book adopts the newest edition, not the last folder migrated.
 - Fingerprint adoption checks committed records and unmigrated JSON. Retained JSON of an imported book never replaces newer database edits.
 - Library migration rejects duplicate identities, missing folders and unsupported versions instead of dropping records. A failed Library import blocks catalogue saves and shows an error. It never creates an empty catalogue.
@@ -190,14 +192,23 @@ The Stats caption reads recent days on the writer thread. It reads earlier days 
 
 ## Unusable saved data
 
-Profile preparation checks saved data before anything uses it. On Kobo it runs when the first book opens. On Android and desktop it runs when the reader controller starts, and again before a book opens if storage failed.
+Profile preparation checks saved data before anything uses it. On Kobo it runs when the first book opens. On Android and desktop it runs when the reader controller starts, and again before a book opens if the profile had a problem or the database showed damage since.
 
-- Invalid JSON, files over 16 KiB and unsupported schemas are unusable. Reader settings support schema 1. Settings without a schema are upgraded. Sync accounts support schemas 1 and 2 for KOSync and schema 3 for Readwise.
+- Invalid JSON, reader settings over 128 KiB, other files over 16 KiB and unsupported schemas are unusable. Reader settings support schema 1. Settings without a schema are upgraded. Sync accounts support schemas 1 and 2 for KOSync and schema 3 for Readwise.
 - `kobalt.sqlite` is unusable when it has Kobalt's application ID and an unsupported version, or is damaged, empty, foreign or in another encoding.
-- A lock or an I/O error does not make a file unusable.
-- Kobalt renames an unusable file into `backups/` in the profile directory, so the bytes stay the same. A newer file gets `.bak`. A damaged file gets `.corrupted.bak`. A number keeps backups from replacing each other, for example `reader-settings.json.corrupted.2.bak`.
-- The database's `-wal`, `-journal` and `-shm` files move with it. A readable database first folds in a log left by a crash. A file that is not a database loses its log when SQLite opens it.
+- On a read failure Kobalt waits 200 ms, tries again, waits another 200 ms if needed and tries once more. A lock, USB export or failure to start the writer stops preparation without replacing the database. If a migration cannot write or commit, Kobalt leaves the database in place and retries the migration at the next opening. If the error persists, check free space and write access, then open the book again. Do not clear the app’s data. If the problem continues, back up the profile before seeking help.
+- Kobalt backs up an unusable database before it starts a fresh one. See [Damaged database](#damaged-database).
+- Kobalt renames any other unusable file into `backups/` in the profile directory, so the bytes stay the same. A newer file gets `.bak`. A damaged file gets `.corrupted.bak`. A number keeps backups from replacing each other, for example `reader-settings.json.corrupted.2.bak`.
+- The database's `-wal`, `-journal` and `-shm` files move with it. A readable database first folds in a log left by a crash. Kobalt checks the header before handing a file with companion files to SQLite, unless a rollback journal could contain a page that restores it.
 - `backups/` holds these recovery copies and, on Kobo, `legacy-profile/` with the profile files of beta 10 and earlier ([Kobo updates](../reader/kobo-ota.md)). `migration-backup/` holds import snapshots.
-- Settings then start from defaults, the sync account is signed out and the database starts empty. The next reader shows a notice after its first page. It names what was reset and where the backups are.
-- When a file cannot be read or moved, Kobalt does not use the profile. Kobo shows an alert that recommends a file system repair or a reset, and offers Kobo's own reader. Android and desktop refuse to open the book with the same advice. The next opening checks again.
+- Settings then start from defaults, the sync account is signed out and a database from a newer version is replaced by an empty one. The Library or the next reader shows a notice, whichever opens first. The reader shows it after its first page. The notice names what was reset and says that the saved data has been backed up.
+- When Kobalt cannot read settings or move them to a backup, it stops opening the book. The next opening checks again.
 - Settings that become damaged, too large or newer while a book is open stay in place. Close and synchronous checkpoints then skip layout memory and still save the position. A read error still fails those saves, so closing offers Retry.
+
+### Damaged database
+
+Kobalt does not repair databases. It moves the unusable database and its SQLite files to one numbered backup in `backups/`. It syncs both directories before it opens a fresh database. The Library shows the backup notice when it opens. If a book opens first, the reader shows it after the first page. The notice stays until the user closes it. If an opening error covers it, it returns after the error. It appears once. A failed operation during reading triggers a new check before the next book opens. If Kobalt replaces the database while the Library is open, it saves the books and folders still in memory to the new catalogue. If the backup succeeds but the new database cannot open, the error message confirms that the backup exists.
+
+An older build can leave a `kobalt.sqlite.repaired` file. Kobalt backs it up separately. A usable current database takes precedence. If the current database is missing, Kobalt starts fresh after the backup.
+
+A failed database backup disables the profile until restart. The alert asks the reader to check storage. On Kobo the built-in reader remains available. A USB remount cannot clear the failure. If power fails during a move, `.kobalt-backup-pending` names the file and its destination. If the database is still in its place and the destination has no files, nothing moved. Kobalt then removes the marker at the next start and tries again. Kobalt refuses to open a partial set. Preserve both directories and check the files before removing that marker.

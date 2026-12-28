@@ -71,6 +71,9 @@ struct Trace
 };
 
 thread_local Trace trace;
+thread_local bool countingSuspend = false;
+std::atomic<unsigned> suspendWrites{ 0 }, failedWrites{ 0 };
+std::atomic<unsigned> nickelVetoes{ 0 }, kobaltVetoes{ 0 };
 std::atomic<quint64> writingAttempt{ 0 };
 std::atomic<unsigned> pendingSamples{ 0 };
 std::atomic<bool> evidenceEnabled{ false };
@@ -124,6 +127,71 @@ QJsonObject sampleFields(quint64 attempt, const char *phase, quint64 sample)
                         { "sample_monotonic_ms", double(now.monotonic) },
                         { "sample_boot_ms", double(now.boot) },
                         { "sample_realtime_ms", double(now.realtime) } });
+}
+
+// Take cumulative readings on the diagnostics worker. Missing interfaces
+// stay absent. Neither the reader nor the kernel handshake waits for this.
+void readingPower(const QString &root, quint64 attempt, const char *phase, quint64 sample)
+{
+    auto fields = sampleFields(attempt, phase, sample);
+    const auto read = [&](const QString &path, int limit) {
+        QJsonObject status;
+        const auto bytes = readEvidence(root + path, limit, status);
+        if (status.value("read_errno").toInt() || status.value("truncated").toBool())
+            return QByteArray();
+        return bytes.trimmed();
+    };
+    const auto add = [&](const QString &key, const QString &path, int limit) {
+        const auto value = read(path, limit);
+        if (!value.isEmpty())
+            fields[key] = QString::fromLatin1(value);
+    };
+    const QString cpu = QStringLiteral("/sys/devices/system/cpu/");
+    const auto policy = cpu + "cpu0/cpufreq/";
+    add("online", cpu + "online", 64);
+    for (const auto *key : { "scaling_governor", "scaling_min_freq", "scaling_max_freq",
+                             "scaling_cur_freq", "scaling_available_frequencies" })
+        add(key, policy + key, 256);
+    add("sampling_rate", cpu + "cpufreq/ondemand/sampling_rate", 32);
+    add("time_in_state", policy + "stats/time_in_state", 1024);
+    for (int i = 0; i < 4; ++i) {
+        const auto state = QStringLiteral("state%1").arg(i);
+        const auto base = cpu + "cpu0/cpuidle/" + state + "/";
+        const auto name = read(base + "name", 64);
+        if (name.isEmpty())
+            break;
+        fields[state + "_name"] = QString::fromLatin1(name);
+        add(state + "_time_us", base + "time", 32);
+        add(state + "_usage", base + "usage", 32);
+    }
+    add("process_io", "/proc/self/io", 512);
+    // Keep task data separate to stay within the diagnostic record limit.
+    diagnostic("reading-power", fields, false);
+    fields = sampleFields(attempt, phase, sample);
+    // Keep only numeric task IDs and utime + stime. The comm field can
+    // contain spaces and parentheses, so count fields after its last ')'.
+    const QString tasks = QStringLiteral("/proc/self/task/");
+    const auto ids = QDir(root + tasks).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    QJsonObject ticks;
+    for (const auto &id : ids.mid(0, 64)) {
+        if (!id.toUInt())
+            continue;
+        const auto stat = read(tasks + id + "/stat", 2048);
+        const auto end = stat.lastIndexOf(')');
+        if (end < 0)
+            continue;
+        const auto parts = stat.mid(end + 1).simplified().split(' ');
+        bool user = false, system = false;
+        const auto utime = parts.value(11).toULongLong(&user);
+        const auto stime = parts.value(12).toULongLong(&system);
+        if (user && system)
+            ticks[id] = QString::number(utime + stime);
+    }
+    fields["task_ticks"] = ticks;
+    fields["tasks_truncated"] = ids.size() > 64;
+    fields["elapsed_ms"] =
+            double(clocks().monotonic) - fields.value("sample_monotonic_ms").toDouble();
+    diagnostic("reading-tasks", fields, false);
 }
 
 void kernelCapabilities(const QString &root)
@@ -320,9 +388,45 @@ extern "C" __attribute__((visibility("default"))) ssize_t kobalt_touch_read(int 
     return result;
 }
 
+void recordStandbyRefusal(bool nickel)
+{
+    (nickel ? nickelVetoes : kobaltVetoes).fetch_add(1, std::memory_order_relaxed);
+}
+
+SleepEvidence SleepEvidence::snapshot()
+{
+    const auto now = clocks();
+    return { now.boot,
+             now.monotonic,
+             suspendWrites.load(),
+             failedWrites.load(),
+             nickelVetoes.load(),
+             kobaltVetoes.load() };
+}
+
+QJsonObject SleepEvidence::since(const SleepEvidence &start) const
+{
+    QJsonObject fields;
+    fields["nickel_refusals"] = double(nickelRefusals - start.nickelRefusals);
+    fields["kobalt_refusals"] = double(kobaltRefusals - start.kobaltRefusals);
+    fields["observed_suspend_writes"] = double(writes - start.writes);
+    if (writes != start.writes)
+        fields["failed_suspend_writes"] = double(failures - start.failures);
+    if (start.boot >= 0 && boot >= start.boot) {
+        const auto elapsed = boot - start.boot;
+        fields["elapsed_ms"] = double(elapsed);
+        const auto awake = monotonic - start.monotonic;
+        if (start.monotonic >= 0 && awake >= 0 && awake <= elapsed + 1)
+            fields["suspended_ms"] = double(qMax<qint64>(0, elapsed - awake));
+    }
+    return fields;
+}
+
 PowerWriteTrace::PowerWriteTrace(const QString &path, quint64 attempt)
 {
     const PreserveErrno preserve;
+    if (!countingSuspend && path == QLatin1String("/sys/power/state"))
+        countingSuspend = counting = true;
     if (trace.active || !diagnosticsActive())
         return;
     trace = {};
@@ -333,6 +437,8 @@ PowerWriteTrace::PowerWriteTrace(const QString &path, quint64 attempt)
 
 PowerWriteTrace::~PowerWriteTrace()
 {
+    if (counting)
+        countingSuspend = false;
     if (!active)
         return;
     const int savedError = errno;
@@ -370,11 +476,24 @@ extern "C" __attribute__((visibility("default"))) ssize_t kobalt_power_write(int
                                                                              const void *bytes,
                                                                              size_t count)
 {
-    if (!trace.active)
+    if (!trace.active && !countingSuspend)
         return nativePowerWrite(fd, bytes, count);
+    const bool suspend =
+            countingSuspend && bytes && count == 3 && std::memcmp(bytes, "mem", 3) == 0;
+    const auto write = [&] {
+        const auto result = nativePowerWrite(fd, bytes, count);
+        if (suspend) {
+            suspendWrites.fetch_add(1, std::memory_order_relaxed);
+            if (result != ssize_t(count))
+                failedWrites.fetch_add(1, std::memory_order_relaxed);
+        }
+        return result;
+    };
+    if (!trace.active)
+        return write();
     if (trace.count == 8) {
         ++trace.omitted;
-        return nativePowerWrite(fd, bytes, count);
+        return write();
     }
     auto &record = trace.writes[trace.count++];
     record.fd = fd;
@@ -390,7 +509,7 @@ extern "C" __attribute__((visibility("default"))) ssize_t kobalt_power_write(int
     writingAttempt.store(trace.attempt, std::memory_order_relaxed);
     record.enter = clocks();
     errno = priorError;
-    record.result = nativePowerWrite(fd, bytes, count);
+    record.result = write();
     record.error = errno;
     record.exit = clocks();
     writingAttempt.store(0, std::memory_order_relaxed);
@@ -402,6 +521,7 @@ void collectStandbyEvidence(const QString &root, quint64 attempt, const char *ph
 {
     static std::atomic<quint64> sequence{ 0 };
     const auto sample = ++sequence;
+    readingPower(root, attempt, phase, sample);
     if (!attempt) {
         kernelCapabilities(root);
         inventory(root);

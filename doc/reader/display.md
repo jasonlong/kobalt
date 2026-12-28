@@ -17,16 +17,18 @@
 The shared reader decides when to request a screen cleanup and supplies refresh intent for text, covers and reading pages. Qt supplies the painted damage. The page also supplies image and colour regions from both pages and can request a sweep for a completed turn. Kobo maps those requests to its native waveforms, update modes and batching while Nickel owns the display.
 
 - Kobalt paints one completed frame per page turn. Ordinary turns use Kobo's reading policy for the detected display backend.
-- On firmware 4's i.MX backend, Kobalt queries Nickel's hardware capabilities and the native DisableRegal setting. It uses partial REAGL when Regal is supported and enabled, or partial GLKW16 in dark mode when Eclipse is supported. Other i.MX revisions use driver-selected automatic updates.
+- On firmware 4's i.MX backend, Kobalt queries Nickel's hardware capabilities and the native DisableRegal setting. Standard uses partial REAGL when Regal is supported and enabled, or partial GLKW16 in dark mode when Eclipse is supported. Other i.MX revisions use driver-selected automatic updates.
 - On firmware 4 with the mxcfb v2 display hook, Kobalt skips the black frame that Kobo sends when switching between portrait and landscape in the reader. The first painted frame uses the normal refresh policy. This works with page animations turned off in Settings.
 - With Standard, ordinary MediaTek page turns use partial GLR16/GLRC16 or dark GLKW16 in one submission. Unknown backends keep Kobo's automatic policy.
-- Ordinary turns on i.MX and unknown backends use one whole-screen update with their existing mode and waveform. On MediaTek, a page turn with a large image or with colour refreshes the whole screen once in full update mode using the reading waveform for that content.
-- The full update can drive pixels whose values stayed the same, depending on the waveform. A turn uses this full update when the outgoing or incoming page has an image covering at least 10% of the reading image. On colour devices, any colour region also uses it, including coloured text and backgrounds, and so does a page with coloured highlights.
+- Standard turns on i.MX and unknown backends use one whole-screen update with their existing mode and waveform. On MediaTek, a page turn with a large image or with colour refreshes the whole screen once in full update mode using the reading waveform for that content.
+- The full update can drive pixels whose values stayed the same, depending on the waveform. A turn uses this full update when the outgoing or incoming page has a loaded image covering at least 10% of the reading image. A loading outline does not count towards this threshold. On colour devices, any colour region also uses it, including coloured text and backgrounds, and so does a page with coloured highlights.
 - Page turns do not request a cleanup for pictures, coloured book content or highlights. Adding, changing or removing a coloured highlight still cleans up its area. Requested cleanups use GC16, GCK16 in dark mode and GCC16 for colour.
 - Entering dark mode requests one whole-screen cleanup. On MediaTek in light mode, opening the plain reading bars uses one screen-spanning partial text update, even on illustrated pages. The bars appear together and unchanged pixels between them stay as they are. Bottom panels keep localized updates.
 - Opening the menu in dark mode requests one whole-screen cleanup.
 - Closing the menu with a tap on the page or the title requests one full cleanup to clear ghosting. In dark mode, returning from the menu also requests cleanup when it closes another way.
   - In light mode, closing a reading-menu panel another way, or jumping from Chapters or Search, does not flash.
+  - Jumping from Chapters, Navigate preview, Bookmarks, Annotations, Saved Words, Search, Links or Return to page keeps the open panel visible (with the tapped row highlighted) until the destination page is ready, then transitions directly to the new page in one update without showing the previous page again.
+- Closing a book from the reading menu keeps Back highlighted until the library replaces the menu. A sync prompt, finish prompt or save error replaces the menu if the reader needs an answer. Open Settings and appearance panels apply their changes before the book closes.
 - Zen Mode is the exception: every way out of its menu requests one full cleanup, and turning Zen Mode on or off requests one when Settings closes.
   - In Zen Mode, opening Chapters or Bookmarks and returning from Settings to the menu submit the whole screen in one update, as opening the reading bars does, instead of one update per group.
 - Refresh the screen, on the Display tab, decides which page turns also flash.
@@ -35,7 +37,15 @@ The shared reader decides when to request a screen cleanup and supplies refresh 
   - Every 6, 10 or 20 pages flashes on that many turns since the last flash, in either direction. Manually skips scheduled cleanup on page turns.
 - Dismissing a visible sync notice requests one full cleanup, including after success, cancellation or a timeout. Sleep and closing keep their own screen handoff.
 - Any requested screen cleanup restarts the count and logs a `full-flash` event with its reason. A cleanup on a page turn replaces its animation.
-- System > Nitpicks > Page turn refresh strength appears on MediaTek Kobo devices where the display hook is available. Standard is the default. Strong uses one whole-screen update in full mode with the normal reading waveform on eligible turns, like the stock reader. This takes the place of the sweep. The selected cleanup frequency still applies.
+- System > Nitpicks > Page turn refresh strength appears on i.MX EPDC and MediaTek Kobo devices with a working display hook. Standard is the default. With animations off, Strong requests one whole-screen update in full mode with the normal reading waveform. With animations on, eligible turns still sweep. Each band uses partial mode for Standard or full mode for Strong. The selected cleanup frequency still applies.
+
+## Grayscale on Kobo
+
+Grayscale applies to Nickel and Kobalt, including Home, My Books, covers, menus and reading pages. Kobalt loads the saved choice when it checks the profile at startup and after USB access. Switching modes asks visible windows to repaint. Kobalt leaves the book, cover files, cached images and saved highlight colors unchanged.
+
+On a supported MediaTek color Kobo, the Qt Widgets adapter tracks each window's painted region from `QBackingStore::beginPaint` until just before `endPaint`. It converts the RGB channels of those pixels in the raster backing store and preserves alpha. It skips shared images, active painters, unfamiliar formats and scaled stores. Screens drawn outside Qt Widgets, including the boot screen, are outside its scope.
+
+Kobalt keeps the existing refresh requests. On [firmware 4 and 6.1.286258](../nickel-views.md#compositing), the MediaTek backend can use the RGB values to choose a grayscale waveform for automatic updates. The setting does not force a faster waveform. Physical refresh speed and ghosting need device checks.
 
 ## Targeted updates
 
@@ -78,17 +88,21 @@ On MediaTek Kindles, Settings > Display offers Page turn animations when Kobalt 
 - Page animations use NickelDissolve's runtime compatibility policy.
   - Devices with MediaTek's `hwtcon` display driver show “Animations are fully supported on this device in light and dark mode.” These include Clara Colour, Libra Colour, Clara BW and their Tolino counterparts: shine color, vision color and shine.
   - Devices with the i.MX `mxcfb` interface can also enable animations, with a warning: “Animations are only potentially working in light mode on this device. Turn this off if they do not work correctly.” This includes Libra 2 and Clara 2E, but compatibility depends on the hardware revision.
-  - The driver decides availability, not a model allowlist. Unknown drivers and Allwinner/sunxi remain unavailable.
+  - Allwinner devices such as the original Elipsa and Sage use the separate `disp` controller. Kobalt offers the compatibility warning and attempts sweeps in both themes. A blank framebuffer name alone does not enable them.
+  - The driver decides availability. Unknown drivers remain unavailable.
 - Animations follow NickelDissolve's sweep. On i.MX, dark mode suppresses animations without changing the saved preference. Returning to light mode restores the chosen behavior. MediaTek animations remain available in both themes.
-- Text and images below 10% of the reading image can use the sweep. Strong turns on MediaTek and turns with a full update for a large image, colour or coloured highlights skip the sweep. Colour alone does not trigger this policy on monochrome devices.
+- Text and images below 10% of the reading image can use the sweep. Turns with a large image, colour or coloured highlights skip the sweep at either strength. Colour alone does not trigger this policy on monochrome devices.
 - Both the outgoing and incoming pages are checked. Kobalt keeps the final page pixels throughout the turn and does not flash image regions separately after a sweep. These are Kobalt's conservative thresholds, not a claim about Nickel's internal thresholds.
-- A failed band or wait requests whole-page cleanup instead of leaving stale bands. Each animated turn logs a `page-animation` event.
+- On MediaTek colour panels, including the Clara Colour and Libra Colour, both sweep strengths keep the reading waveform. Light mode uses GLR16 and dark mode uses GLKW16.
+- A failed send or submission wait requests whole-page cleanup. With detailed diagnostics, a successful `page-animation` event records the band waveform in `waveform` and whether the bands used full mode in `full`.
 - Animations are off by default. A missing display hook also disables the option. Tolino and i.MX animation behavior still need physical-device validation. `-DKOBALT_PAGE_ANIMATIONS=OFF` removes them from a build.
 
-- The compatibility reference is [NickelDissolve at `3449254`](https://github.com/nicoverbruggen/NickelDissolve/tree/3449254ef098a4360ff5264abc34cda92f994de4), built with Qt5 Widgets for firmware 4.
-  - Its source classifies hwtcon as supported and mxcfb as uncertain, more broadly than its README's named models. It has no firmware-version cutoff; it recognizes update requests and symbols. Kobalt keeps its own supported firmware/package requirements and requires its display hook.
-  - Both Qt5 refresh-policy ABIs can submit page animations. On mxcfb it recognizes only the 72-byte send request, preserves the original waveform and fields, and animates only partial GL16, REAGL, REAGLD or GLKW16 reading updates. Full flashes, automatic and unknown waveforms pass through.
-  - It uses the reference's 30 ms delay between bands because mxcfb has no submission wait. This does not establish animation quality or speed on a physical panel.
+- The compatibility reference is [NickelDissolve](https://github.com/nicoverbruggen/NickelDissolve) v1.0, built with Qt5 Widgets for firmware 4.
+  - Kobalt keeps its own firmware and package requirements. Both Qt5 refresh-policy ABIs can submit page animations.
+  - On mxcfb, Kobalt recognizes the 72-byte send request and keeps the original GL16, REAGL, REAGLD or GLKW16 reading waveform. Standard accepts partial updates and Strong accepts full updates. Cleaning flashes, automatic and unknown waveforms pass through.
+  - On i.MX, Kobalt places any remaining pixels in the rightmost band and waits 30 ms between sends. On MediaTek, it waits for the driver to accept each band.
+  - On i.MX and MediaTek, both strengths keep Kobo's original marker on the last band. Kobalt asks Nickel to skip marker tracking for text sweeps and returns after submission. The reader can accept input while the panel finishes the turn. Pictures, scheduled flashes and repairs keep their usual synchronization.
+  - On Allwinner, Kobalt uses NickelDissolve's target of 0.687 inches per GL16 band, with a maximum of 12 bands. Kobalt uses the page width and panel density. This gives the original Elipsa 9 bands in portrait and 12 in landscape. Each band waits for its own frame ID with no added delay. Unknown modes and other rectangles pass through unchanged. Page turn refresh strength is unavailable on this controller.
 
 - Kobalt installs its animation hook when its reader first opens, after startup mods have loaded.
   - It preserves the existing display hook so older NickelDissolve installations keep controlling the built-in reader's animations. The two animation settings are independent. An `animation-hook` event records whether installation succeeded; if it fails, Kobalt leaves its animation setting unavailable.
@@ -97,9 +111,10 @@ On MediaTek Kindles, Settings > Display offers Page turn animations when Kobalt 
 ## Page buffers
 
 - Ordinary page turns reuse chapter pages and the available font list in memory.
+  - If a book resource fails to load after opening, the reader still refreshes usable pages and shows the warning in the footer. The warning does not prevent Settings from closing.
   - Chapter pages update when the pagination or the chapter list changes. A turn with unchanged appearance and viewport skips appearance validation; rotation can change the viewport without opening Settings. Adjacent page images are prepared after the current page is painted.
   - Page images use the byte order of the screen's backing store when the platform reports one, so painting a page copies its pixels without converting them. The Kobo Qt 6 integration reports RGBA bytes at the first window flush.
-  - One retired page buffer can be reused when no session or interface holds its pixels. Resize, appearance changes and image-resource changes discard it. Images discovered on adjacent pages load before those pages are requested.
+  - One retired page buffer can be reused when no session or interface holds its pixels. Resize, appearance changes and image-resource changes discard it. The reader starts loading images it finds on adjacent pages. If the reader turns the page before a large image is ready, the reader marks its space with a two-pixel outline on the page background at every screen density. A centred image icon shows that the image is loading. The reader clears the indicator when the image arrives, even if its pixels match the paper. If the transfer or decoding fails, the icon changes to a reload arrow. Tap anywhere inside the failed image to retry. Other taps and swipes still navigate. Holding a placeholder does not open the viewer or select text.
 
 ## Time remaining format
 
@@ -108,7 +123,14 @@ On MediaTek Kindles, Settings > Display offers Page turn animations when Kobalt 
   - It rounds positive estimates up to 15, 30 or 45 minutes below an hour, then to whole hours. For example, 46 minutes shows about an hour, and 61 minutes shows about 2 hours. Unknown estimates keep their existing learning or hidden state.
   - Zero estimates show no time in Approximate mode. The choice does not change reading pace, saved estimates or elapsed reading times. It takes effect when Settings closes and applies to all books.
 
-## MediaTek panel refreshes
+## Kobo panel refreshes
+
+- The Text panel repaints the alignment row as one region. If two alignment settings produce the same visible lines, the preview stays on screen without another refresh.
+- When switching from Bookmarks or Annotations to Words, the tab stays black while the reader loads the list. A fast read shows the list or empty message directly. After 200 ms, the reader shows the available words or a loading message.
+- On touch, Navigate selects the tab on release with the blank page outlines and either the slider or the read-only progress indicator. The reader loads the thumbnails in the background and fills the cards together. With the whole book laid out, one request covers all missing visible pages. The worker can prepare them while the screen refreshes.
+  - All cards use the same image size, up to 1,048,576 pixels each. On ARM with NEON, the reader averages the source pixels by area for opaque 32-bit pages reduced by up to a factor of two. Other sizes and formats use Qt smooth scaling.
+
+- On i.MX, one paint of ordinary text controls uses one partial update over the changed areas and the space between them. This includes a slider and its value, a Settings tab and its contents, and a dictionary popup and its arrow. The adapter keeps the device’s reading waveform. A separate button press or a later page preview still has its own update.
 
 - On MediaTek, damage inside one panel, such as a slider and its value, refreshes as one rectangle.
   - In light mode, a change inside an open Text or Layout panel, such as a slider row or the font sample, uses a partial update so only its changed pixels refresh. Showing or hiding the whole panel keeps its full update.

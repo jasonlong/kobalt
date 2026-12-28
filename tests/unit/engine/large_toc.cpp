@@ -1,7 +1,9 @@
 #include <QDir>
 #include <QFileInfo>
 #include "engine/blaze/adapter/engine_document.h"
+#include "engine/blaze/adapter/stop_point.h"
 #include "platform/api/position_codec.h"
+#include "reading/opening_job.h"
 #include "book_fixtures.h"
 #include "check.h"
 #include "reader_inputs.h"
@@ -13,10 +15,116 @@
 
 using namespace kobalt;
 
+// Exercise gaps, mixed tags, backward jumps and duplicate targets in a long sibling list.
+static void checkChapterPaths()
+{
+    auto book = test::songbook(80);
+    book["songs.xhtml"].replace("<p id='song", "<hr/><p id='song");
+    book["songs.xhtml"].replace("<body>", "<body><h2 id='heading'>Songs</h2>");
+    auto &toc = book["toc.ncx"];
+    for (int i : { 6, 8, 10 }) {
+        const auto number = QByteArray::number(i);
+        const auto target = "<p id='song" + number + "'>";
+        book["songs.xhtml"].replace(target, "<h2 id='title" + number + "'>Title</h2>" + target);
+        toc.replace("#song" + number + "'", "#title" + number + "'");
+    }
+    toc.replace("#song2'", "#song10'");
+    toc.replace("#song4'", "#song3'");
+    toc.replace("#song5'", "#heading'");
+    QTemporaryDir directory;
+    require(test::writeBook(directory.path(), "mixed.epub", book), "Cannot write mixed songbook");
+    QFile file(directory.filePath("mixed.epub"));
+    require(file.open(QIODevice::ReadOnly), "Cannot read mixed songbook");
+    EngineDocument model(test::readerFonts());
+    QString error;
+    require(model.open(file.readAll(), QSize(600, 800), {}, &error), qPrintable(error));
+    const auto links = model.chapters();
+    auto *view = static_cast<LVDocView *>(
+            const_cast<void *>(ReaderSourceIndexProbe::currentView(model)));
+    auto *group = view->getDocument()->getToc()->getChild(0);
+    require(links.size() == 80 && group && group->getChildCount() == 9, "Missing mixed entries");
+    for (int i = 0; i < 10; ++i) {
+        auto pointer = (i ? group->getChild(i - 1) : group)->getXPointer();
+        require(!pointer.isNull()
+                        && ReaderSourceIndexProbe::cre(links[i].position) == pointer.toString(),
+                "Batched chapter path differs from the individual path");
+    }
+    if (!model.partOfBook())
+        return;
+
+    // A native graph can share all destinations or diverge only at the end.
+    while (model.refinePageEstimate()) { }
+    auto graph = links;
+    graph.last().words = 37;
+    graph.last().title = "Graph end";
+    model.setChapters(links, graph);
+    ReaderFrame frame;
+    captureChapters(frame, model);
+    require(frame.chapters.last().page > frame.chapters.first().page
+                    && frame.chapterGraph.last().page == frame.chapters.last().page
+                    && frame.chapterGraph.last().words == 37
+                    && frame.chapterGraph.last().title == "Graph end",
+            "The graph lost its own metadata or a shared page");
+    graph.last().position = links.first().position;
+    model.setChapters(links, graph);
+    captureChapters(frame, model);
+    require(frame.chapterGraph.last().page == frame.chapters.first().page
+                    && frame.chapterGraph.last().page != frame.chapters.last().page,
+            "The graph reused a page for a different destination");
+
+    require(model.prepareFullDocument({}) == Engine::FullDocument::Ready
+                    && model.setChapterMode(false, {}, {}),
+            "Cannot adopt a songbook with native destinations");
+#ifdef KOBLAZE_CANCEL_CHECK
+    // Adopt immediately, without an idle turn to finish the native indexes.
+    try {
+        const StopCheck check([] { return false; });
+        const auto whole = model.chapters();
+        const auto wholeGraph = model.chapterGraph();
+        require(whole.size() == links.size() && wholeGraph.size() == graph.size()
+                        && wholeGraph.last().page == whole.first().page
+                        && wholeGraph.last().words == 37,
+                "The whole book lost native destinations or word counts");
+    } catch (const KoblazeRenderCancelled &) {
+        require(false, "Adoption left native indexing on the first turn");
+    }
+#endif
+}
+
+#ifdef KOBLAZE_CANCEL_CHECK
+static void checkInterruptedIndex(EngineDocument &model, const QVector<ChapterLink> &links)
+{
+    const auto interrupt = [&] {
+        int checks = 0;
+        try {
+            const StopCheck check([&] { return ++checks < 8; });
+            model.chapters();
+        } catch (const KoblazeRenderCancelled &) {
+            return;
+        }
+        require(false, "A long contents pass did not check for waiting work");
+    };
+
+    auto native = links;
+    native.last().title = "Native title";
+    model.setChapters(native, {});
+    interrupt();
+    model.setChapters({}, {});
+    require(model.chapters().constData() == links.constData(),
+            "An interrupted native index displaced the complete EPUB index");
+    model.setChapters(native, {});
+    require(model.chapters() == native, "Retry lost native destinations");
+    model.setChapters({}, {});
+    interrupt();
+    require(model.chapters() == links, "Retry accepted a partial EPUB index");
+}
+#endif
+
 // Checks total TOC boundaries, hierarchy, exact titles and layout/cache refresh.
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    checkChapterPaths();
     for (int count : { 1025, 1023, 1024, 9999, 10000, 10001 }) {
         QTemporaryDir directory;
         require(directory.isValid(), "Cannot create songbook directory");
@@ -39,11 +147,48 @@ int main(int argc, char **argv)
                                 && chapterLinks[i].depth == (i % 10 == 0 ? 0 : 1)
                                 && !chapterLinks[i].position.isEmpty(),
                         "Chapter layout lost a title, destination or hierarchy");
+            // A full contents list must not evict bookmarks from the source index.
+            if (count == 10000) {
+                while (model.refinePageEstimate()) { }
+                QStringList positions;
+                for (const auto &link : chapterLinks)
+                    positions.append(link.position);
+                const QVector<int> indices{ 0, 1, count / 2, count - 1 };
+                QStringList sample;
+                for (int i : indices)
+                    sample.append(positions[i]);
+                const auto reference = model.bookPages(sample);
+                const auto usage = ReaderSourceIndexProbe::usage(model);
+                const auto pages = model.bookPages(positions);
+                require(pages.size() == count && pages.first() > 0, "Missing song pages");
+                for (int i = 0; i < indices.size(); ++i)
+                    require(pages[indices[i]] == reference.value(i),
+                            "Indexed song page differs from its individual destination");
+                require(ReaderSourceIndexProbe::usage(model) == usage,
+                        "The contents filled the bookmark index with song destinations");
+
+                int checks = 0;
+                require(model.wordCounts([&] { return ++checks < 20; }).total == -1
+                                && model.totalWords() == -1,
+                        "A cancelled source scan published a partial word count");
+                const auto counts = model.wordCounts();
+                require(counts.total == 16 * count && counts.chapters.size() == count,
+                        "The source scan lost songs across batches");
+                for (int i = 0; i < count; ++i)
+                    require(counts.chapters[i].firstWord == i * 16
+                                    && counts.chapters[i].words == 16,
+                            "Wrong source word interval after retry");
+                require(model.wordCounts().cached, "Repeated source count missed its cache");
+            }
             require(model.prepareFullDocument({}) == Engine::FullDocument::Ready
                             && model.setChapterMode(false, {}, {}),
                     "Cannot adopt the whole songbook for page and cache checks");
         }
         const auto links = model.chapters();
+#ifdef KOBLAZE_CANCEL_CHECK
+        if (count == 10000)
+            checkInterruptedIndex(model, links);
+#endif
         {
             // The contents index places every entry itself. The engine's own
             // pass over the same entries would place each of them again.
@@ -65,6 +210,10 @@ int main(int argc, char **argv)
                     "TOC lost a title, destination, hierarchy or stable order");
         }
         for (int i : { 0, 1022, qMin(1024, expected - 1), expected / 2, expected - 1 }) {
+            const auto page =
+                    ReaderSourceIndexProbe::pages(model, { links[i].position }, false, nullptr);
+            require(page.value(0, -1) == links[i].page,
+                    "Chapter page differs from the engine's linear page lookup");
             require(model.goTo(links[i].position), "Cannot jump to song");
             require(model.chapterTitle(links[i].position) == links[i].title,
                     "Wrong title at an exact song destination");

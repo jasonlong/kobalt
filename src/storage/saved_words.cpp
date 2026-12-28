@@ -160,7 +160,8 @@ void SavedWords::record(SavedWord word, std::function<void(bool)> finished)
                         "title=CAST(? AS TEXT),author=CAST(? AS TEXT) "
                         "WHERE book=CAST(? AS TEXT) AND word_key=CAST(? AS TEXT)");
                 // A word saved without a dictionary entry keeps an entry it had.
-                const bool defined = !word.definition.isEmpty();
+                // Firmware 4's driver binds a bool as text, which SQL reads as false.
+                const int defined = word.definition.isEmpty() ? 0 : 1;
                 update.addBindValue(word.lookedUp);
                 update.addBindValue(defined);
                 update.addBindValue(profileBytes(word.dictionary));
@@ -244,19 +245,32 @@ void SavedWords::relocate(const QString &book, const QString &sourceKey, const Q
             {});
 }
 
-void SavedWords::load(const QString &book, Loaded loaded, Fields fields)
+void SavedWords::load(const QString &book, Loaded loaded, Fields fields,
+                      const QString &sourceFolder)
 {
     auto result = std::make_shared<QVector<SavedWord>>();
     enqueue(
-            [book, result, fields](QSqlDatabase &db) {
+            [book, result, fields, sourceFolder](QSqlDatabase &db) {
                 QSqlQuery query(db);
                 query.setForwardOnly(true);
-                query.prepare(
-                        QString("SELECT %1 FROM saved_words %2 ORDER BY looked_up DESC,word_key")
-                                .arg(fields == Fields::List ? listColumns : columns,
-                                     book.isEmpty() ? "" : "WHERE book=CAST(? AS TEXT)"));
+                QString sql = QString("SELECT %1 FROM saved_words")
+                                      .arg(fields == Fields::List ? listColumns : columns);
+                if (!book.isEmpty())
+                    sql += " WHERE book=CAST(? AS TEXT)";
+                if (!sourceFolder.isEmpty()) {
+                    // Match a literal path prefix without loading paths into every list row.
+                    sql += book.isEmpty() ? " WHERE " : " AND ";
+                    // Firmware 4's driver binds a QByteArray as text, which never equals a BLOB.
+                    sql += "substr(CAST(source_key AS BLOB),1,?)=CAST(? AS BLOB)";
+                }
+                query.prepare(sql + " ORDER BY looked_up DESC,word_key");
                 if (!book.isEmpty())
                     query.addBindValue(profileBytes(book));
+                if (!sourceFolder.isEmpty()) {
+                    const auto prefix = profileBytes(sourceFolder + '/');
+                    query.addBindValue(int(prefix.size()));
+                    query.addBindValue(prefix);
+                }
                 if (!query.exec())
                     return false;
                 while (query.next())

@@ -1,3 +1,7 @@
+#include "ui/controls/options/described_option.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/dialogs/modal_overlay.h"
+#include "ui/controls/options/radio_list.h"
 #include "fixture.h"
 #include "platform/api/display_refresh.h"
 
@@ -16,14 +20,13 @@ void checkPageAnimationCompatibility(int preset, bool dark)
                         return platform::readerRefreshWindow() ? support
                                                                : PageAnimationSupport::Unavailable;
                     };
-                    if (support == PageAnimationSupport::Supported) {
+                    if (support != PageAnimationSupport::Unavailable) {
                         const auto available = [&refreshAvailable] { return refreshAvailable; };
                         services.display.screenRefreshSupported = available;
                         services.display.strongPageTurnRefreshSupported = available;
                     } else {
                         services.display.strongPageTurnRefreshSupported = {};
-                        if (support == PageAnimationSupport::Unavailable)
-                            services.display.screenRefreshSupported = {};
+                        services.display.screenRefreshSupported = {};
                     }
                 });
         QVERIFY(fixture.prepared);
@@ -73,7 +76,7 @@ void checkPageAnimationCompatibility(int preset, bool dark)
         auto *frequency =
                 dynamic_cast<ui::CaptionButton *>(fixture.widget("settingsScreenRefresh"));
         QCOMPARE(bool(frequency), support != PageAnimationSupport::Unavailable);
-        if (support == PageAnimationSupport::Supported) {
+        if (support != PageAnimationSupport::Unavailable) {
             QVERIFY(frequency);
             QTRY_VERIFY(fixture.reveal(frequency));
             QVERIFY(fixture.press("settingsScreenRefresh"));
@@ -87,14 +90,15 @@ void checkPageAnimationCompatibility(int preset, bool dark)
         QVERIFY(openNitpicks(fixture));
         auto *strength = dynamic_cast<ui::CaptionButton *>(
                 fixture.widget("settingsPageTurnRefreshStrength"));
-        QCOMPARE(bool(strength), support == PageAnimationSupport::Supported);
+        QCOMPARE(bool(strength), support != PageAnimationSupport::Unavailable);
         if (strength) {
             QCOMPARE(strength->font(), frequency->font());
             QVERIFY(revealNitpick(fixture, "settingsPageTurnRefreshStrength"));
             QVERIFY(fixture.press("settingsPageTurnRefreshStrength"));
             QTRY_VERIFY(fixture.visible("refreshStrengthStandard"));
-            QVERIFY(capture(fixture,
-                            screenshotVariant(preset, dark) + "-settings-refresh-strength"));
+            if (support == PageAnimationSupport::Uncertain)
+                QVERIFY(capture(fixture,
+                                screenshotVariant(preset, dark) + "-settings-refresh-strength"));
             QTRY_VERIFY(fixture.reveal(fixture.widget("refreshStrengthStrong")));
             QVERIFY(fixture.press("refreshStrengthStrong"));
             QTRY_VERIFY(!fixture.visible("refreshStrengthStrong"));
@@ -164,8 +168,10 @@ void checkImageViewer(int preset, bool dark, bool screenshots)
     QVERIFY(pageImageAtPoint(page->image, imagePoint));
     const auto at = view->mapFromScene(
             page->mapTo(fixture.window.readerWindow(), imagePoint + QPoint(0, page->topHeight())));
-    const auto openImage = [&] {
+    const auto openImage = [&](bool waitForHold = false) {
         QTest::mousePress(view->viewport(), Qt::LeftButton, Qt::NoModifier, at);
+        if (!waitForHold)
+            finishPageHold(page);
         const bool visible = QTest::qWaitFor([&] { return fixture.visible("imageViewer"); }, 2000);
         QTest::mouseRelease(view->viewport(), Qt::LeftButton, Qt::NoModifier, at);
         return visible;
@@ -176,10 +182,31 @@ void checkImageViewer(int preset, bool dark, bool screenshots)
     QTRY_VERIFY(fixture.visible("scrubberImage"));
     QCOMPARE(qobject_cast<QPushButton *>(fixture.widget("scrubberImage"))->text(),
              strings::get("image.zoom_suggestion"));
-    QVERIFY(fixture.press("scrubberImage"));
-    QTRY_VERIFY(fixture.visible("imageViewer"));
     auto *image = fixture.widget("imageCanvas");
     QVERIFY(image);
+    if (!screenshots && preset == 1 && !dark) {
+        // Deliver the first preview while the same viewer awaits the second one.
+        const auto first = holdEngine();
+        auto releaseFirst = qScopeGuard([first] { first->release.release(); });
+        QVERIFY(fixture.press("scrubberImage"));
+        QTRY_VERIFY(fixture.visible("imageViewer"));
+        QVERIFY(fixture.press("imageClose"));
+        QTRY_VERIFY(!fixture.visible("imageViewer"));
+        const auto second = holdEngine();
+        const auto releaseSecond = qScopeGuard([second] { second->release.release(); });
+        QVERIFY(fixture.press("readingPage"));
+        QTRY_VERIFY(fixture.visible("scrubberImage"));
+        QVERIFY(fixture.press("scrubberImage"));
+        QTRY_VERIFY(fixture.visible("imageViewer"));
+        first->release.release();
+        releaseFirst.dismiss();
+        QTRY_VERIFY(second->entered.load());
+        QCoreApplication::processEvents();
+        QVERIFY(!image->property("imageReady").toBool());
+    } else {
+        QVERIFY(fixture.press("scrubberImage"));
+        QTRY_VERIFY(fixture.visible("imageViewer"));
+    }
     QTRY_VERIFY(image->property("imageReady").toBool());
     QCOMPARE(image->property("imageSize").toSize(), QSize(600, 851));
     QCOMPARE(image->property("imageZoom").toDouble(), 1.0);
@@ -271,7 +298,8 @@ void checkImageViewer(int preset, bool dark, bool screenshots)
     const auto rememberedOffset = image->property("imageOffset").toPointF();
     QVERIFY(fixture.press("imageClose"));
     QTRY_VERIFY(!fixture.visible("imageViewer"));
-    QVERIFY(openImage());
+    // Exercise the real hold delay once per variant. Later holds set up other checks.
+    QVERIFY(openImage(true));
     QTRY_VERIFY(image->property("imageReady").toBool());
     QCOMPARE(image->property("imageZoom").toDouble(), rememberedZoom);
     QVERIFY((image->property("imageOffset").toPointF() - rememberedOffset).manhattanLength() < 1);
@@ -294,6 +322,19 @@ void checkImageViewer(int preset, bool dark, bool screenshots)
     QVERIFY(fixture.press("imageFit"));
     QCOMPARE(image->property("imageZoom").toDouble(), 1.0);
     QCOMPARE(image->property("imageOffset").toPointF(), QPointF());
+    if (!screenshots) {
+        const auto wheel = [image](QPoint delta, Qt::ScrollPhase phase) {
+            const auto center = image->rect().center();
+            QWheelEvent event(center, image->mapToGlobal(center), {}, delta, Qt::NoButton,
+                              Qt::NoModifier, phase, false);
+            QCoreApplication::sendEvent(image, &event);
+            return image->property("imageZoom").toDouble();
+        };
+        QCOMPARE(wheel({ 0, 120 }, Qt::ScrollUpdate), 1.25);
+        QCOMPARE(wheel({}, Qt::ScrollEnd), 1.25);
+        QCOMPARE(wheel({ 120, 0 }, Qt::ScrollUpdate), 1.25);
+        QCOMPARE(wheel({ 0, -120 }, Qt::ScrollUpdate), 1.0);
+    }
     QVERIFY(!fixture.widget("imageZoomOut")->isEnabled());
     QVERIFY(fixture.widget("imageZoomIn")->isEnabled());
     QVERIFY(fixture.press("imageClose"));
@@ -562,12 +603,10 @@ void buttonMapping(Fixture &fixture, const QString &name, bool volume)
     QVERIFY(fixture.press(qPrintable("buttonDiagram_" + buttons.first().id)));
     QVERIFY(fixture.press("buttonChoose_none"));
     QVERIFY(fixture.press("settingsButtonControlsDone"));
-    QTRY_COMPARE(storage::readJson(fixture.paths.preferences())
-                         .value(pageButtons::preferenceKey)
-                         .toObject()
-                         .value(buttons.first().id)
-                         .toString(),
-                 QString("none"));
+    QVERIFY(!storage::readJson(fixture.paths.preferences())
+                     .value(pageButtons::preferenceKey)
+                     .toObject()
+                     .contains(buttons.first().id));
     QTRY_COMPARE(entry->caption(),
                  (strings::get("buttons.none") + " / " + strings::get("buttons.next")).toUpper());
     QCOMPARE(storage::readJson(fixture.paths.preferences())
@@ -581,11 +620,11 @@ void buttonMapping(Fixture &fixture, const QString &name, bool volume)
         QVERIFY(fixture.press("settingsButtonControls"));
         QVERIFY(fixture.press("invertLandscapeButtons"));
         QVERIFY(fixture.press("settingsButtonControlsDone"));
-        QTRY_VERIFY(storage::readJson(fixture.paths.preferences())
-                            .value(pageButtons::preferenceKey)
-                            .toObject()
-                            .value(pageButtons::invertLandscapeKey)
-                            .toBool());
+        QVERIFY(!storage::readJson(fixture.paths.preferences())
+                         .value(pageButtons::preferenceKey)
+                         .toObject()
+                         .value(pageButtons::invertLandscapeKey)
+                         .toBool());
         QTRY_VERIFY(!fixture.widget("settingsButtonControlsPopup"));
         QVERIFY(fixture.press("settingsButtonControls"));
         auto *saved = qobject_cast<QCheckBox *>(fixture.widget("invertLandscapeButtons"));
@@ -594,6 +633,12 @@ void buttonMapping(Fixture &fixture, const QString &name, bool volume)
         QVERIFY(fixture.press("settingsButtonControlsDone"));
     }
     QVERIFY(fixture.press("settingsClose"));
+    QTRY_COMPARE(storage::readJson(fixture.paths.preferences())
+                         .value(pageButtons::preferenceKey)
+                         .toObject()
+                         .value(buttons.first().id)
+                         .toString(),
+                 QString("none"));
 }
 
 void checkAndroidBrightness(int preset, bool dark, bool supportsWarmth, bool screenshots)

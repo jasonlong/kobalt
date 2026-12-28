@@ -1,16 +1,22 @@
 #include "../common/uninstall_marker.h"
 #include "display_format.h"
+#include "refresh.h"
 #include "../common/diagnostics.h"
 #include "../common/sync_exclusion.h"
 #include "hosts/kobo/common/native_symbol.h"
 #include "support/qt_compat.h"
+#include "hosts/kobo/display/framebuffer_driver.h"
 #include "hooks.h"
+#include "periodic_sync.h"
 #include "hosts/kobo/common/native_tile_cover.h"
 #include "hosts/kobo/common/standby_diagnostics.h"
 #include "hosts/kobo/common/startup_recovery.h"
 #include "hosts/kobo/common/book_menu.h"
+#include "hosts/kobo/common/provider_loader.h"
 #include "storage/reader_storage.h"
+#include "storage/record_writer.h"
 #include "storage/preview_store.h"
+#include "hosts/kobo/common/native_fallback.h"
 #include "hosts/kobo/common/native_lifecycle.h"
 #include "hosts/kobo/common/native_publication.h"
 #include "hosts/kobo/common/native_progress.h"
@@ -22,7 +28,7 @@
 #include "hosts/kobo/common/reader_environment.h"
 #include "hosts/kobo/common/reader_coordinator.h"
 #include "hosts/kobo/common/address_hook.h"
-#include "hosts/kobo/common/standalone_entry.h"
+#include "hosts/kobo/common/library_tab.h"
 #include "hosts/kobo/common/kobalt_settings.h"
 #include <NickelHook.h>
 #include <QApplication>
@@ -60,7 +66,7 @@ ReaderEnvironment &environment()
     return value;
 }
 
-std::function<bool(const void *, const void *)> beginOpening;
+std::function<bool(const void *, const void *, kobalt::LibraryOpening)> beginOpening;
 bool alternativeEnabled();
 bool nativeInitialized = false;
 bool nativeFinishing = false;
@@ -85,10 +91,12 @@ extern "C" __attribute__((visibility("default"))) void
 kobalt_handle_opener(void *mixin, const void *volume, const void *context)
 {
     kobalt::nickel::forgetHomeSleepScreen();
-    if (!kobalt::NativeLifecycle::stockStorageBlocked() && !kobalt::standalone::enabled()
-        && kobalt::readerChoice(volume, alternativeEnabled()) && beginOpening
-        && beginOpening(volume, context))
+    kobalt::LibraryOpening opening;
+    if (!kobalt::NativeLifecycle::stockStorageBlocked()
+        && kobalt::readerChoice(volume, alternativeEnabled(), &opening) && beginOpening
+        && beginOpening(volume, context, opening))
         return;
+    kobalt::nickel::ReaderCoordinator::openingInNickel();
     nativeHandleOpener(mixin, volume, context);
 }
 
@@ -116,6 +124,8 @@ void kobalt_unplugged(void *manager)
 
 bool enabled()
 {
+    if (kobalt::storage::profileDisabled(QString::fromLatin1(profileDir)))
+        return false;
 #ifdef KOBALT_READER_HARDWARE
     return QFile::exists(KOBALT_CONFIG_DIR "/" KOBALT_UNINSTALL_MARKER);
 #else
@@ -176,6 +186,9 @@ void updatePrerendering()
         block = benchmarkReader != 0;
 #endif
     const bool next = block && settingsReady && readerAvailable();
+    // Cache the choice at startup and after USB. A Home paint must not
+    // read settings from storage while the finger is on the screen.
+    kobalt::platform::setHomePressEnabled(next && alternativeEnabled());
     if (next == prerenderSuppressed)
         return;
     prerenderSuppressed = next;
@@ -215,9 +228,11 @@ void logReaderChoice(bool previous, bool on, const char *source)
 
 bool setAlternativeEnabled(bool on, const char *source)
 {
-    auto config = readJson(selectionPath);
-    // Reuse this read for the log. An empty object is a missing file, which
-    // means Kobalt opens books, as alternativeEnabled() treats it.
+    const auto read = kobalt::storage::readJsonFile(selectionPath);
+    if (read.status != kobalt::storage::ReadStatus::Ok
+        && read.status != kobalt::storage::ReadStatus::Missing)
+        return false;
+    auto config = read.object;
     const bool previous = config.value("enabled").toBool(config.isEmpty());
     config["enabled"] = on;
     if (!writeJson(selectionPath, config))
@@ -226,14 +241,31 @@ bool setAlternativeEnabled(bool on, const char *source)
     return true;
 }
 
-bool setAlternativeFromKobalt(bool on)
+void saveReaderChoice(bool on, const char *source, std::function<void(bool)> done)
 {
-    return setAlternativeEnabled(on, "kobalt");
+    static kobalt::storage::RecordWriter writer(kobalt::storage::RecordWriter::Delivery::All);
+    writer.post([on, source] { return setAlternativeEnabled(on, source); },
+                [on, done = std::move(done)](bool saved) {
+                    kobalt::qt::invoke(
+                            qApp,
+                            [saved, on, done] {
+                                if (saved)
+                                    kobalt::platform::setHomePressEnabled(on
+                                                                          && prerenderSuppressed);
+                                done(saved);
+                            },
+                            Qt::QueuedConnection);
+                });
 }
 
-bool setAlternativeFromNickel(bool on)
+void setAlternativeFromKobalt(bool on, std::function<void(bool)> done)
 {
-    return setAlternativeEnabled(on, "nickel");
+    saveReaderChoice(on, "kobalt", std::move(done));
+}
+
+void setAlternativeFromNickel(bool on, std::function<void(bool)> done)
+{
+    saveReaderChoice(on, "nickel", std::move(done));
 }
 
 extern "C" __attribute__((visibility("default"))) void kobalt_settings_constructor(QWidget *view,
@@ -242,13 +274,21 @@ extern "C" __attribute__((visibility("default"))) void kobalt_settings_construct
     settingsConstructor(view, parent);
     if (!settingsReady)
         return;
-    kobalt::nickel::installKobaltSettings(view, { alternativeEnabled, setAlternativeFromNickel });
+    kobalt::nickel::installKobaltSettings(
+            view,
+            { alternativeEnabled, setAlternativeFromNickel, kobalt::libraryTab::saved,
+              kobalt::libraryTab::saveInBackground,
+              environment().setSystemGrayscale ? systemGrayscaleEnabled : nullptr,
+              [] { return environment().grayscaleConfirmed; },
+              [](bool on, std::function<void(bool)> done) {
+                  environment().saveSystemGrayscale(on, std::move(done));
+              } });
 }
 #ifdef KOBALT_READER_HARDWARE
 #  ifdef KOBALT_READER_TEMPORARY
 bool armFlag(const char *path, const QByteArray &message)
 {
-    const int fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    const int fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0)
         return false;
     bool ok = ::write(fd, message.constData(), message.size()) == message.size();
@@ -256,7 +296,7 @@ bool armFlag(const char *path, const QByteArray &message)
         ok = false;
     if (::close(fd) != 0)
         ok = false;
-    const int directory = ::open(KOBALT_CONFIG_DIR, O_RDONLY | O_DIRECTORY);
+    const int directory = ::open(KOBALT_CONFIG_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0)
         return false;
     if (::fsync(directory) != 0)
@@ -287,8 +327,8 @@ bool uninstall()
     const auto remove = [](const char *path) { return ::unlink(path) == 0 || errno == ENOENT; };
     const bool active = remove(activePath);
     const bool startup = remove(startupPath);
-    // Give Kobalt's folder back to Nickel's library scan.
-    kobalt::nickel::excludeKobaltFolder(false);
+    // Nickel keeps skipping Kobalt's folder. The covers and images that stay
+    // there would otherwise show up as books.
     return remove(KOBALT_CONFIG_DIR "/" KOBALT_UNINSTALL_MARKER) && active && startup;
 }
 #endif
@@ -339,7 +379,7 @@ public:
         kobalt::qt::later(0, this, [this] { attempt(false); });
     }
 
-    bool open(const void *volume, const void *context)
+    bool open(const void *volume, const void *context, kobalt::LibraryOpening opening)
     {
         kobalt::diagnostic("startup-opener",
                            kobalt::qt::object({ { "native_initialized", nativeInitialized },
@@ -351,12 +391,15 @@ public:
             return false;
         }
         attempt(true);
-        return controller && controller->begin([&] {
-            auto request = std::make_unique<kobalt::NativeOpening>();
-            if (!request->retain(volume, context))
-                return std::unique_ptr<kobalt::NativeOpening>();
-            return request;
-        });
+        return controller
+                && controller->begin(
+                        [&] {
+                            auto request = std::make_unique<kobalt::NativeOpening>();
+                            if (!request->retain(volume, context))
+                                return std::unique_ptr<kobalt::NativeOpening>();
+                            return request;
+                        },
+                        opening);
     }
 
     void attempt(bool fromOpener)
@@ -400,6 +443,7 @@ public:
         if (nativeWaitResult == WaitResult::Waiting || nativeWaitResult == WaitResult::TimedOut) {
             if (nativeWaitResult == WaitResult::TimedOut) {
                 retry.stop();
+                reportStartupFailure();
                 environment().reportSession(
                         kobalt::qt::object({ { "status", "stock" },
                                              { "reason", "Waiting for native initialization" } }));
@@ -412,6 +456,7 @@ public:
             return;
         }
         if (nativeWaitResult == WaitResult::Recovered) {
+            cancelStartupFailure();
             // Resume bounded retries if the screen or native services need more time.
             ticks = 0;
             retry.start();
@@ -453,6 +498,7 @@ public:
             rejected = true;
             retry.stop();
             kobalt::diagnostic("startup-arm-failed", {}, kobalt::DiagnosticSeverity::Error);
+            reportStartupFailure(true);
             return;
         }
 #endif
@@ -466,6 +512,7 @@ public:
                 rejected = true;
                 retry.stop();
                 kobalt::diagnostic("startup-disarm-failed", {}, kobalt::DiagnosticSeverity::Error);
+                reportStartupFailure(true);
             }
 #endif
             initializing = false;
@@ -477,14 +524,18 @@ public:
             finish();
             return;
         }
-        CoordinatorBindings bindings{ readerAvailable };
+        CoordinatorBindings bindings{ readerAvailable, elapsed };
+        bindings.holdLibraryWifi = holdLibraryWifi;
         bindings.automaticBookOpening = alternativeEnabled;
-        // The setting shows only where the mode can run.
-        if (kobalt::standalone::supported()) {
-            bindings.standaloneMode = kobalt::standalone::saved;
-            bindings.setStandaloneMode = kobalt::standalone::saveInBackground;
+        // Show the switch only on firmware that supports the tab.
+        if (kobalt::libraryTab::supported()) {
+            bindings.showKobaltLibrary = kobalt::libraryTab::requested;
+            bindings.setShowKobaltLibrary = kobalt::libraryTab::saveInBackground;
         }
         bindings.setAutomaticBookOpening = setAlternativeFromKobalt;
+        bindings.beginOpeningFeedback = kobalt::platform::beginOpeningFeedback;
+        bindings.readerPageAppearing = kobalt::platform::readerPageAppearing;
+        bindings.endOpeningFeedback = kobalt::platform::endOpeningFeedback;
 #if defined(KOBALT_BENCHMARK_API) || defined(KOBALT_SCENARIO_PLAYER)
         bindings.setBenchmarkReader = setBenchmarkReader;
 #endif
@@ -515,13 +566,14 @@ public:
             return;
         }
 #endif
+        cancelStartupFailure();
         controller = candidate;
-        kobalt::standalone::watchNavigation(kobalt::standalone::saved(),
+        kobalt::libraryTab::watchNavigation(kobalt::libraryTab::saved(),
                                             [coordinator = QPointer<ReaderCoordinator>(candidate)] {
                                                 if (coordinator)
                                                     coordinator->openLibrary();
                                             });
-        kobalt::standalone::setInterfaceFonts(
+        kobalt::libraryTab::setInterfaceFonts(
                 [coordinator = QPointer<ReaderCoordinator>(candidate)] {
                     return coordinator && coordinator->loadInterfaceFonts();
                 });
@@ -551,6 +603,9 @@ private:
 #endif
     void waiting(const QString &reason)
     {
+        // A book opening can reach a new failure after the timer stops.
+        if (ticks >= 120 && nativeInitialized && !rejected)
+            reportDeferredStartup(reason);
         if (lastWait == reason)
             return;
         lastWait = reason;
@@ -578,6 +633,7 @@ int initialize()
     kobalt::initializeDiagnostics(QString::fromLatin1(configDir) + "/diagnostics",
                                   kobalt::diagnosticsRequested(QString::fromLatin1(configDir)));
     kobalt::setDiagnosticsMarker(QString::fromLatin1(configDir));
+    kobalt::nickel::checkOnboardRecoveryFiles(QStringLiteral("/mnt/onboard"));
     kobalt::initializeStandbyDiagnostics();
     kobalt::diagnostic(
             "startup-hooks",
@@ -593,6 +649,7 @@ int initialize()
     if (!armFlag(KOBALT_CONFIG_DIR "/uninstall-now",
                  "Temporary reader: remove on the next Nickel start.\n")) {
         kobalt::diagnostic("removal-arm-failed", {}, kobalt::DiagnosticSeverity::Error);
+        reportStartupFailure(true);
         nh_log("reader: cannot arm removal; disabling library");
         nh_delete_file("/usr/local/Kobo/libkobalt.so.failsafe");
         return 0;
@@ -604,6 +661,7 @@ int initialize()
     }
     if (!firmwareSupported()) {
         kobalt::diagnostic("firmware-rejected", {}, kobalt::DiagnosticSeverity::Warning);
+        reportStartupFailure();
         return 0;
     }
     prerenderManager = kobalt::symbol<decltype(prerenderManager)>(
@@ -614,12 +672,14 @@ int initialize()
         || !kobalt::NativeProgress::available() || !kobalt::NativeLifecycle::powerAvailable()
         || !prerenderManager || !stopPrerendering) {
         kobalt::diagnostic("native-api-unavailable", {}, kobalt::DiagnosticSeverity::Warning);
+        reportStartupFailure();
         return 0;
     }
     kobalt::nickel::redirectUsbDialog();
 #ifdef KOBALT_READER_HARDWARE
     if (!supportedFirmware()) {
         kobalt::diagnostic("hardware-rejected", {}, kobalt::DiagnosticSeverity::Warning);
+        reportStartupFailure();
         environment().reportSession(
                 { { "status", "stock" },
                   { "reason", "Requires firmware 5.18 or later 5.x, or 6.x" } });
@@ -634,22 +694,26 @@ int initialize()
     kobalt::installDisplayFormatHook();
     // Only on supported firmware: keep wallpapers and PNGs in Kobalt's folder
     // out of My Books.
-    if (!kobalt::nickel::excludeKobaltFolder(true))
+    if (!kobalt::nickel::excludeKobaltFolder())
         kobalt::diagnostic("sync-exclusion-failed", {}, kobalt::DiagnosticSeverity::Warning);
     kobalt::initializeNativeTileCoverProbe();
+    if (kobalt::colorKoboPanel(qgetenv("PRODUCT"), kobalt::framebufferDriver())) {
+        if (installSystemGrayscale())
+            environment().setSystemGrayscale = setSystemGrayscale;
+        else
+            kobalt::diagnostic("grayscale-unavailable", {}, kobalt::DiagnosticSeverity::Warning);
+    }
     auto *startup = new Startup(qApp);
-    beginOpening = [startup](const void *volume, const void *context) {
-        return startup->open(volume, context);
+    beginOpening = [startup](const void *volume, const void *context,
+                             kobalt::LibraryOpening opening) {
+        return startup->open(volume, context, opening);
     };
     nativeInitializationFinished = [startup] {
         kobalt::qt::later(0, startup, [startup] { startup->attempt(false); });
     };
-    // Keep Kobalt in book menus until the Standalone Mode tab is registered.
-    kobalt::configureBookMenu(
-            [] {
-                return !kobalt::standalone::enabled() && readerAvailable() && bool(beginOpening);
-            },
-            alternativeEnabled);
+    const auto &providers = kobalt::native::loadBookProviders(QStringLiteral(KOBALT_CONFIG_DIR));
+    kobalt::configureBookMenu([] { return readerAvailable() && bool(beginOpening); },
+                              alternativeEnabled, providers);
     environment().assetsChanged = updatePrerendering;
     startup->start();
 #ifdef KOBALT_PACKAGE_READER

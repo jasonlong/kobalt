@@ -6,8 +6,8 @@
 #include "support/host_presentation.h"
 #include "platform/posix/diagnostics.h"
 #include "hosts/kobo/common/browser_handoff.h"
-#include "app/reader/views/annotation_exporter.h"
-#include "app/reader/panels/activity_view.h"
+#include "app/reader/annotations/annotation_exporter.h"
+#include "app/reader/activity/activity_view.h"
 #include "storage/record_writer.h"
 #include "tools/scenario/files.h"
 #include <QStatusBar>
@@ -16,8 +16,7 @@
 #include <QScrollBar>
 #include <QScrollArea>
 #include <QtGui/private/qeventpoint_p.h>
-#include "ui/controls/options.h"
-#include "ui/controls/rows.h"
+#include "ui/controls/rows/list_header.h"
 #include <future>
 #include <initializer_list>
 #include "ui/controls/keyboard.h"
@@ -25,11 +24,12 @@
 #include "assets/bundled_fonts.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
+#include "ui/style/metrics.h"
 #include "ui/style/private_text.h"
 #include "ui/style/scale.h"
 #include "ui/style/theme.h"
 #include "app/reader/views/reading_page.h"
-#include "app/reader/views/appearance_preview.h"
+#include "app/reader/settings/appearance_preview.h"
 #include "render/page_content.h"
 #include "render/page_refresh_regions.h"
 #include "app/reader/views/kosync_notice.h"
@@ -43,14 +43,13 @@
 #include <QTableWidget>
 #include <QResizeEvent>
 #include "hosts/desktop/services.h"
-#include "app/reader/views/opening.h"
 #include "support/diagnostics.h"
 #include "support/main_thread.h"
-#include "hosts/standalone/start_screen.h"
+#include "hosts/shared/start_screen.h"
 #include "assets/font_catalog.h"
-#include "hosts/standalone/canvas.h"
-#include "hosts/standalone/reader.h"
-#include "hosts/standalone/window_geometry.h"
+#include "hosts/shared/canvas.h"
+#include "hosts/shared/reader_lifecycle_controller.h"
+#include "hosts/shared/window_geometry.h"
 #include <QStackedLayout>
 #include <QProgressBar>
 #include "hosts/android/boox_frame_queue.h"
@@ -62,7 +61,6 @@
 #include "reading/appearance_settings.h"
 #include "settings/text_presets.h"
 #include "reading/rendering_mode.h"
-#include "app/reader/settings/text_presets_panel.h"
 #include "storage/profile_database.h"
 #include "storage/reader_storage.h"
 #include "storage/reading_history.h"
@@ -88,20 +86,14 @@
 #include "support/percentage_text.h"
 #include "engine/blaze/adapter/engine_document.h"
 #include "ui/controls/page_scrubber.h"
-#include "ui/controls/panels.h"
 #include "ui/controls/loading.h"
-#include "app/reader/settings/dictionaries_page.h"
-#include "app/reader/panels/dictionary_panel.h"
-#include "app/reader/panels/link_panel.h"
-#include "app/reader/panels/choice_screen.h"
-#include "app/reader/panels/bookmark_list.h"
+#include "app/reader/settings/pages/dictionaries_page.h"
+#include "app/reader/dictionaries/dictionary_panel.h"
+#include "app/reader/annotations/bookmark_list.h"
 #include "app/reader/panels/search_panel.h"
-#include "app/reader/panels/chapter_graph.h"
-#include "app/reader/settings/header_footer_panel.h"
+#include "app/reader/navigation/chapter_graph.h"
 #include "app/reader/settings/settings_panel.h"
-#include "app/reader/settings/text_size_dialog.h"
-#include "app/reader/settings/mode_row.h"
-#include "app/about/acknowledgments.h"
+#include "app/reader/settings/dialogs/text_size_dialog.h"
 #include "ui/controls/paged_text.h"
 #include <lvtinydom.h>
 
@@ -128,7 +120,7 @@
 #include <QFontInfo>
 #include <QGraphicsView>
 #include <QLabel>
-#include "app/reader/views/sleep_screen.h"
+#include "app/reader/sleep/sleep_screen.h"
 #include <QLineEdit>
 #include <QTextEdit>
 #include <QIntValidator>
@@ -152,8 +144,8 @@
 #include <cstdlib>
 #include <tuple>
 #include <QTimer>
+#include <QTimerEvent>
 
-#include "app/reader/panels/word_list.h"
 #include "storage/saved_words.h"
 #include "engine/engine_activity.h"
 #include "support/qt_compat.h"
@@ -219,6 +211,9 @@ bool createBook(const QString &directory, const QString &filename = "text.epub")
 
 // Gallery rows named "-large" capture the light theme with 150% interface
 // text, as Large Print or a system font size sets it.
+// Copies an EPUB as a different book with the same pages. An exact copy would start
+// with the saved record of the original.
+bool copyAsOtherBook(const QString &from, const QString &to);
 bool largeTextVariant();
 
 // Exercise the reader's production light handlers without platform hardware.
@@ -335,6 +330,8 @@ public:
 
     int brightness() const override { return state->brightness; }
 
+    int brightnessStep() const override { return state->brightnessStep; }
+
     bool gesturing() const override { return state->active; }
 
 private:
@@ -397,6 +394,32 @@ private:
 // Activity's today in every fixture. Captures and checks use this date.
 inline const QDate activityToday(2026, 11, 14);
 
+// Deliver the timeout before a queued short release.
+inline void latePageTap(QWidget *page, QPoint point)
+{
+    QTest::mousePress(page, Qt::LeftButton, Qt::NoModifier, point);
+    auto *timer = page->findChild<QTimer *>("readingPageHoldTimer");
+    QVERIFY(timer && timer->isActive());
+    QTimerEvent event(timer->id());
+    QCoreApplication::sendEvent(timer, &event);
+    QTest::lastMouseTimestamp += 85;
+    QTest::mouseRelease(page, Qt::LeftButton, Qt::NoModifier, point);
+}
+
+// For setup gestures, deliver the armed hold timer's event before releasing the mouse.
+// Leave non-default durations to the tests that exercise the long-press setting.
+inline void finishPageHold(QWidget *page)
+{
+    auto *timer = page->findChild<QTimer *>("readingPageHoldTimer");
+    if (!timer || !timer->isActive() || !timer->isSingleShot()
+        || timer->interval() != ui::metrics::lookup::holdMilliseconds)
+        return;
+    // QTest uses its own clock. Advance it by the same interval as the timer.
+    QTest::lastMouseTimestamp += timer->interval();
+    QTimerEvent event(timer->id());
+    QCoreApplication::sendEvent(timer, &event);
+}
+
 struct Fixture
 {
     QTemporaryDir directory{ QDir::tempPath() + "/kobalt-profile-XXXXXX" };
@@ -409,18 +432,19 @@ struct Fixture
     // `library` fills the profile with a synthetic library; `reading` marks one book in progress.
     explicit Fixture(bool dark = false, bool variableFont = false, bool library = false,
                      bool reading = true, bool annotationExports = false,
-                     bool standaloneSettings = false,
+                     bool readerSettings = false,
                      std::function<void(ReaderHostServices &)> configure = {},
-                     QString fontDirectory = {})
+                     QString fontDirectory = {}, bool recentBooks = false)
         : fontInputs(fixtureFonts(variableFont ? directory.path() + "/fonts"
                                                : std::move(fontDirectory))),
           window(
-                  prepare(dark, variableFont, library, reading), fontInputs, fixturePlaceholder(),
+                  prepare(dark, variableFont, library, reading, recentBooks), fontInputs,
+                  fixturePlaceholder(),
                   [this] {
                       ++clockReads;
                       return QStringLiteral("09:00");
                   },
-                  [this, annotationExports, standaloneSettings,
+                  [this, annotationExports, readerSettings,
                    configure](ReaderHostServices &services) {
                       if (annotationExports)
                           services.integrations.annotationExporter = [this](QWidget *reader) {
@@ -428,9 +452,9 @@ struct Fixture
                                       reader, paths.directory + "/Kobalt/Annotations",
                                       platform::writeLocalExport, paths.directory);
                           };
-                      // Dictionary management belongs to standalone hosts. Its
+                      // Dictionary management belongs to application hosts. Its
                       // gallery rows use the same reader sizes without Kobo chrome.
-                      if (standaloneSettings)
+                      if (readerSettings)
                           services.display.devicePreview = [] { return false; };
                       services.lifecycle.inputMilliseconds = test::inputMilliseconds;
                       // Activity's dates stay fixed, so its captures keep their pixels.
@@ -457,11 +481,12 @@ struct Fixture
         }
     }
 
-    storage::Paths prepare(bool dark, bool variableFont, bool library, bool reading)
+    storage::Paths prepare(bool dark, bool variableFont, bool library, bool reading,
+                           bool recentBooks)
     {
         paths.stateReport = directory.path() + "/state.json";
-        if (library)
-            prepareLibrary(reading);
+        if (library || recentBooks)
+            prepareLibrary(reading, recentBooks);
         prepared = directory.isValid()
                 && storage::writeJson(paths.preferences(),
                                       { { "dark_mode", dark }, { "highlight_help_seen", true } });
@@ -475,7 +500,7 @@ struct Fixture
     // Invented books and authors exercise series, sorting and cover layouts.
     // The folder does not exist, so
     // the start-up check keeps these books instead of rescanning them.
-    void prepareLibrary(bool reading)
+    void prepareLibrary(bool reading, bool recentBooks = false)
     {
         struct Run
         {
@@ -561,6 +586,17 @@ struct Fixture
                     book["percent"] = number < 2 ? 100 : 38;
                     book["finished"] = number < 2;
                 }
+                if (recentBooks && number < 14) {
+                    const auto path = directory.filePath(QString::number(number) + ".epub");
+                    QVERIFY(QFile::copy(desktop_tests::book, path));
+                    book["key"] = path;
+                    // Keep the familiar five titles first, with more books for wide screens.
+                    const int order =
+                            number < 3 || number == 5 || number == 13 ? number + 14 : number;
+                    book["opened"] = double(1710000000000LL + order * 1000);
+                    book["percent"] = (number * 17 + 12) % 100;
+                    book["finished"] = false;
+                }
                 books.append(book);
             }
         storage::writeJson(
@@ -585,18 +621,16 @@ struct Fixture
         auto *reader = window.readerWindow();
         if (!reader)
             return storage::readJson(paths.stateReport);
-        reader->checkpoint();
-        // The writer thread renames each new report over the last one. In a
-        // folder that a container shares from the host, a read during that
-        // rename can find no file, so read again until the report is there.
-        QElapsedTimer waited;
-        waited.start();
-        auto report = storage::readJson(paths.stateReport);
-        while (report.isEmpty() && waited.elapsed() < 1000) {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-            report = storage::readJson(paths.stateReport);
-        }
-        return report;
+        return reader->automation().inspect();
+    }
+
+    // Applying a preview can still block page input after the session goes idle.
+    bool readingReady()
+    {
+        const auto current = state();
+        return !current.value("busy").toBool(true)
+                && !current.value("appearance_applying").toBool(true)
+                && !visible("readingMenuControlsTop");
     }
 
     bool turnPage(int direction)
@@ -856,9 +890,12 @@ struct Fixture
             return false;
         QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, start);
         bool recognized = true;
-        if (holdFirst)
+        if (holdFirst) {
+            finishPageHold(target);
+            QTest::mouseMove(canvas->viewport(), start + QPoint(1, 0));
             recognized = QTest::qWaitFor(
                     [this] { return state().value("annotation_dragging").toBool(); }, 2000);
+        }
         for (int i = 1; i <= 8; ++i) {
             QTest::mouseMove(canvas->viewport(), start + (end - start) * i / 8);
             QTest::qWait(5);
@@ -900,10 +937,10 @@ struct Fixture
             return original(point, boundary);
         };
         QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, at);
-        const bool ready = QTest::qWaitFor([&] { return recognized; }, 2000);
+        finishPageHold(page);
         QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, at);
         page->annotationDragStarted = original;
-        return ready;
+        return recognized;
     }
 
     bool startAnnotation(QWidget *target, QPoint position)
@@ -1149,7 +1186,9 @@ bool visibleReturnCaption(const QImage &button, const QLabel *title, const QColo
 
 bool writeCaptureRecord();
 
-bool capture(Fixture &fixture, const QString &name, QWidget *nativeScreen = nullptr);
+enum class CaptureTiming { AfterEvents, CurrentFrame };
+bool capture(Fixture &fixture, const QString &name, QWidget *nativeScreen = nullptr,
+             CaptureTiming timing = CaptureTiming::AfterEvents);
 
 // Captures each page of a paged list. READY, when given, must hold before
 // each capture, for lists that fill their rows after a page turn.
@@ -1560,10 +1599,11 @@ void textPresetsTour(Fixture &fixture, const Scene &scene, bool screenshots)
         QTRY_COMPARE(fixture.widget("textPresetToggle")->accessibleDescription(),
                      QString("Evening"));
         QVERIFY(!fixture.visible("textPresetUpdate"));
+        QTRY_COMPARE(textpresets::load(storage::readJson(fixture.paths.preferences())).size(),
+                     textpresets::examples().size() + 1);
         const auto saved = textpresets::load(storage::readJson(fixture.paths.preferences()));
-        QCOMPARE(saved.size(), textpresets::examples().size() + 1);
         QCOMPARE(saved.first().name, QString("Evening"));
-        QCOMPARE(saved.first().halfPoints, 23);
+        QCOMPARE(saved.first().quarterPoints, 46);
     }
     QVERIFY(fixture.press("textPresetAll"));
     QTRY_VERIFY(fixture.visible("textPresetGallery"));

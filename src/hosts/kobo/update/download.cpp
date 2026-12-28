@@ -16,6 +16,16 @@ bool hasUpdateApi()
     return sizeof(KOBALT_UPDATE_API_URL) > 1;
 }
 
+static bool trialUrl(const QUrl &url)
+{
+    return url.path().split('/').contains(QStringLiteral("trial"));
+}
+
+bool hasTrialApi()
+{
+    return trialUrl(QUrl(QStringLiteral(KOBALT_UPDATE_API_URL)));
+}
+
 Download::Download(int major, std::function<bool()> permit)
     : available(std::move(permit)),
       qtMajor(major),
@@ -32,12 +42,16 @@ void Download::useDeviceFixture()
     assets = QUrl(QStringLiteral("https://sync.fixture.test:8443/ota/download/"));
 }
 
-void Download::useFixture(quint16 port)
+void Download::useFixture(quint16 port, bool trial)
 {
     const auto origin = QStringLiteral("http://127.0.0.1:%1").arg(port);
-    releases = QUrl(origin + "/releases");
+    if (!trial)
+        releases = QUrl(origin + "/releases");
     assets = QUrl(origin + "/download/");
-    channelApi = QUrl(origin + "/ota");
+    channelApi = QUrl(origin + (trial ? "/ota/trial/example" : "/ota"));
+    const int limit = qgetenv("KOBALT_TEST_SILENCE_LIMIT").toInt();
+    if (limit > 0)
+        silenceLimit = limit;
 }
 #endif
 
@@ -47,14 +61,16 @@ QUrl Download::assetUrl(const QString &tag, const QString &filename) const
 }
 
 bool Download::get(QUrl url, QIODevice &sink, qint64 limit, QString &error,
-                   const Progress &progress)
+                   const Progress &progress, bool emergencyCapable)
 {
     networkFailure = false;
-    // Keep redirect policy identical on Qt 5.2 and Qt 6. Never downgrade TLS.
+    // A trial uses only its compiled server. The build checks local HTTP addresses.
+    const bool trial = trialUrl(channelApi);
     for (int hop = 0; hop <= 5; ++hop) {
-        if (url.scheme() != "https"
-            && !(url.scheme() == releases.scheme() && url.host() == releases.host()
-                 && url.port() == releases.port())) {
+        const auto &origin = trial ? channelApi : releases;
+        const bool sameOrigin = url.scheme() == origin.scheme() && url.host() == origin.host()
+                && url.port() == origin.port();
+        if (!sameOrigin && (trial || url.scheme() != "https")) {
             error = QStringLiteral("Insecure update redirect");
             return false;
         }
@@ -63,6 +79,8 @@ bool Download::get(QUrl url, QIODevice &sink, qint64 limit, QString &error,
             return false;
         }
         QNetworkRequest request(url);
+        if (!hop && emergencyCapable)
+            request.setRawHeader("X-Kobalt-Emergency", "1");
         request.setRawHeader("User-Agent", "Kobalt-Kobo-Updater");
 #if QT_VERSION >= QT_VERSION_CHECK(5, 9, 0)
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
@@ -80,6 +98,8 @@ bool Download::get(QUrl url, QIODevice &sink, qint64 limit, QString &error,
                 const auto bytes = reply->read(65536);
                 if (bytes.isEmpty())
                     break;
+                // The limit is for silence. A slow download can take longer.
+                timer.start();
                 if (status != 200)
                     continue;
                 if (bytes.size() > limit - written || sink.write(bytes) != bytes.size()) {
@@ -111,7 +131,7 @@ bool Download::get(QUrl url, QIODevice &sink, qint64 limit, QString &error,
             });
             storage.start(250);
         }
-        timer.start(180000);
+        timer.start(silenceLimit);
         if (!reply->isFinished())
             loop.exec();
         if (error.isEmpty())
@@ -149,31 +169,52 @@ bool Download::check(const QString &installed, Package &release, QString &error,
         error = QStringLiteral("Kobo update verification is not configured");
         return false;
     }
+    const bool trial = trialUrl(channelApi);
+    if (trial != (channel == UpdateChannel::Trial)) {
+        error = QStringLiteral("Invalid update channel for this build");
+        return false;
+    }
     const auto name = QStringLiteral("Kobalt-qt%1.zip").arg(qtMajor);
-    const QString channelName = channel == UpdateChannel::Stable ? QStringLiteral("stable")
-            : channel == UpdateChannel::Nightly                  ? QStringLiteral("nightly")
-                                                                 : QStringLiteral("beta");
+    const QString channelName = trial           ? QStringLiteral("trial")
+            : channel == UpdateChannel::Stable  ? QStringLiteral("stable")
+            : channel == UpdateChannel::Nightly ? QStringLiteral("nightly")
+                                                : QStringLiteral("beta");
     QUrl endpoint = channelApi;
     endpoint.setPath(channelApi.path() + '/' + channelName + QStringLiteral("/qt%1").arg(qtMajor));
     QBuffer body;
     body.open(QIODevice::ReadWrite);
-    if (!get(endpoint, body, 8192, error))
+    const bool emergencyCapable =
+            channel == UpdateChannel::Stable || channel == UpdateChannel::Beta;
+    if (!get(endpoint, body, 8192, error, {}, emergencyCapable))
         return false;
     const auto feed = QJsonDocument::fromJson(body.data()).object();
     const auto source = feed.value("source").toString();
     if (source == "none")
         return true;
-    const bool upload = source == "upload" && channel == UpdateChannel::Nightly;
+    if (trial && source != "upload") {
+        error = QStringLiteral("Invalid trial update source");
+        return false;
+    }
+    const bool emergency = feed.contains("emergencyChannel");
+    if (emergency
+        && (!emergencyCapable || source != "upload"
+            || feed.value("emergencyChannel").toString() != channelName)) {
+        error = QStringLiteral("Invalid emergency update channel");
+        return false;
+    }
+    const bool upload =
+            source == "upload" && (trial || channel == UpdateChannel::Nightly || emergency);
     if (upload || (source == "github" && feed.contains("tag"))) {
         const auto tag = feed.value("tag").toString();
         const auto size = feed.value("size").toDouble(-1);
         const auto hex = feed.value("sha256").toString().toLatin1();
         const auto digest = QByteArray::fromHex(hex);
         const int number = packageBuildNumber(feed);
-        if (number < 0 || feed.value("target").toString() != QStringLiteral("qt%1").arg(qtMajor)
+        if (number < 0 || ((trial || emergency) && !number)
+            || feed.value("target").toString() != QStringLiteral("qt%1").arg(qtMajor)
             || ((upload || !hex.isEmpty()) && (digest.size() != 32 || digest.toHex() != hex))
-            || (channel == UpdateChannel::Stable && tag.contains('-')) || size <= 0
-            || size > 512 * 1024 * 1024 || size != qint64(size)) {
+            || !acceptsTag(channel, tag, emergency) || size <= 0 || size > 512 * 1024 * 1024
+            || size != qint64(size)) {
             error = QStringLiteral("Invalid update release details");
             return false;
         }
@@ -183,7 +224,7 @@ bool Download::check(const QString &installed, Package &release, QString &error,
                     QStringLiteral("^/test-builds/[0-9a-f]{48}/[a-zA-Z0-9_.-]+\\.zip\\z"),
                     QRegularExpression::CaseInsensitiveOption);
             if (!downloadPath.match(path).hasMatch()) {
-                error = QStringLiteral("Invalid nightly download path");
+                error = QStringLiteral("Invalid update download path");
                 return false;
             }
             selectedAsset = endpoint.resolved(QUrl(path));
@@ -196,9 +237,11 @@ bool Download::check(const QString &installed, Package &release, QString &error,
         error = QStringLiteral("Invalid update channel response");
         return false;
     }
-    QString candidate = installed;
-    int candidateBuild = installedBuild;
     // Include published betas. GitHub's /latest endpoint excludes prereleases.
+    // A rebuild can have a higher build number but a lower version. Pick
+    // each group's winner first so a legacy asset cannot change which
+    // numbered build wins as we page through the feed.
+    Package numbered, legacy;
     for (int page = 1; page <= 100; ++page) {
         QUrl url = releases;
         url.setQuery(QStringLiteral("per_page=30&page=%1").arg(page));
@@ -215,8 +258,8 @@ bool Download::check(const QString &installed, Package &release, QString &error,
             const auto entry = item.toObject();
             const auto tag = entry.value("tag_name").toString();
             if (!entry.value("draft").isBool() || entry.value("draft").toBool()
-                || (channel == UpdateChannel::Stable
-                    && (entry.value("prerelease").toBool(true) || tag.contains('-'))))
+                || !acceptsTag(channel, tag)
+                || (channel == UpdateChannel::Stable && entry.value("prerelease").toBool(true)))
                 continue;
             for (const auto &file : entry.value("assets").toArray()) {
                 const auto asset = file.toObject();
@@ -238,11 +281,12 @@ bool Download::check(const QString &installed, Package &release, QString &error,
                 bool valid = false;
                 const int number = match.hasMatch() ? match.captured(1).toInt(&valid) : 0;
                 if ((match.hasMatch() && (!valid || number > 2100000000))
-                    || !newerPackage(tag, number, candidate, candidateBuild))
+                    || !newerPackage(tag, number, installed, installedBuild))
                     continue;
-                candidateBuild = number;
-                candidate = tag;
-                release = { tag, name, hash, qint64(size), number };
+                auto &best = number ? numbered : legacy;
+                if (best.tag.isEmpty() || number > best.buildNumber
+                    || (number == best.buildNumber && newerRelease(tag, best.tag)))
+                    best = { tag, name, hash, qint64(size), number };
             }
         }
         if (feed.array().size() < 30)
@@ -252,6 +296,7 @@ bool Download::check(const QString &installed, Package &release, QString &error,
             return false;
         }
     }
+    release = numbered.tag.isEmpty() || newerRelease(legacy.tag, numbered.tag) ? legacy : numbered;
     if (release.tag.isEmpty())
         return true;
     verified = release;

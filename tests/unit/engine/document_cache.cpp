@@ -1,8 +1,12 @@
 #include "book_fixtures.h"
 #include "check.h"
+#include "page_checksum.h"
 #include "reader_inputs.h"
 #include "engine/blaze/adapter/engine_document.h"
+#include "engine/blaze/adapter/column_view.h"
 #include "engine/blaze/adapter/document_cache.h"
+#include "publication/book_provider.h"
+#include "publication/local_resources.h"
 #include "support/qt_compat.h"
 #include "storage/reader_storage.h"
 #include "storage/record_writer.h"
@@ -24,15 +28,166 @@
 #include <new>
 #include <utility>
 
-static QByteArray hash(const QImage &image)
+using kobalt::test::samePixels;
+
+namespace kobalt {
+// Give a saved document another parser key without changing the publication,
+// rendering policy or contents. The engine still has to find it in the index.
+struct DocumentCacheProbe
 {
-    return QCryptographicHash::hash(
-            QByteArray::fromRawData(reinterpret_cast<const char *>(image.constBits()),
-                                    image.bytesPerLine() * image.height()),
-            QCryptographicHash::Sha256);
-}
+    // Write the last page format before columnShift. Let the usual cache writer
+    // compress and checksum the block alongside a real parsed document.
+    static void legacyPages(EngineDocument &book)
+    {
+        struct PageBuffer : lxmlDocBase
+        {
+            static auto member() { return &PageBuffer::_pagesData; }
+        };
+
+        auto *doc = book.engine_->getDocument();
+        doc->getProps()->setString("kobalt.rendering.policy", lString32(U"old"));
+        auto &buf = doc->*PageBuffer::member();
+        buf.reset();
+        buf.putMagic("PageList");
+        const int start = buf.pos();
+        buf << lUInt32(1) << lUInt32(0) << lUInt16(100) << lUInt8(0) << lUInt16(0) << lUInt8(0);
+        for (int i = 0; i < 6; ++i)
+            buf << lUInt16(0);
+        buf.putMagic("PageList");
+        buf.putCRC(buf.pos() - start);
+        require(!buf.error(), "Cannot write legacy pages");
+    }
+
+    lString32 name;
+    lUInt32 checksum;
+
+    DocumentCacheProbe(const EngineDocument &book, int format)
+        : name(Utf8ToUnicode(book.cacheFingerprint_.constData())),
+          checksum(book.parsedBookChecksum(format))
+    {
+    }
+
+    void rekey(const QString &directory) const
+    {
+        const QDir folder(directory);
+        const auto files = folder.entryList({ "*.cr3" }, QDir::Files);
+        require(files.size() == 1, "Expected a single cache file to rekey");
+        auto path = Utf8ToUnicode(folder.filePath(files.first()).toUtf8().constData());
+        DocumentCacheScope cache(directory);
+        require(cache.enabled() && !ldomDocCache::koblazeIndexed(name, checksum, 0)
+                        && ldomDocCache::renameExisting(name, checksum, 0, path)
+                        && ldomDocCache::koblazeIndexed(name, checksum, 0),
+                "Could not move the test document to another parser key");
+    }
+};
+} // namespace kobalt
 
 namespace {
+void markdownDocuments()
+{
+    using namespace kobalt;
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create a Markdown fixture folder");
+    const auto cache = directory.filePath("cache");
+    require(QDir().mkpath(cache), "Cannot create a Markdown cache folder");
+    const BookRequest request{ directory.filePath("Letters & Notes.MARKDOWN") };
+    const auto *provider = BookProviders::builtIn().resolve(request);
+    require(provider && provider->id == "markdown", "Markdown provider is missing");
+    auto write = [&](const QByteArray &text) {
+        QFile file(request.path);
+        require(file.open(QIODevice::WriteOnly) && file.write(text) == text.size(),
+                "Cannot save the Markdown fixture");
+    };
+    auto open = [&](EngineDocument &document, const QJsonObject &settings = {}) {
+        QString error;
+        BookInspection inspection;
+        auto endpoint = provider->open(request, &inspection, &error);
+        require(bool(endpoint), qPrintable(error));
+        auto factory = endpoint->resources(std::make_shared<SourceLease>());
+        const auto &publication = inspection.publication;
+        auto resources = factory(publication.sizes(), {}, {});
+        document.setDocumentCache(cache, publication.fingerprint(), "markdown", inspection.size);
+        require(document.openResources(resources, publication.sizes(), QSize(600, 800), settings,
+                                       &error),
+                qPrintable(error));
+    };
+    // Blaze only writes a parsed-book cache for files of at least 30,000 bytes.
+    write("# First\n\nAn **important** word.\n\n"
+          "![Remote](https://example.org/image.jpg)\n\n<img src=\"file:///book.jpg\">\n\n"
+          + QByteArray("A paragraph of ordinary *text*.\n\n").repeated(1000) + "## Second\n\nFin.");
+    QString anchor;
+    {
+        EngineDocument parsed(test::readerFonts());
+        // A kernel without MemAvailable can have less free memory than the reserve.
+        setMemorySampleProvider([] {
+            const QByteArray info =
+                    "MemTotal: 500000 kB\nMemFree: 60000 kB\nInactive(file): 110000 kB\n";
+            return MemorySample{ totalMemoryKib(info), availableMemoryKib(info), -1 };
+        });
+        open(parsed);
+        setMemorySampleProvider({});
+        const auto chapters = parsed.chapters();
+        require(!parsed.openedFromCache() && parsed.pages() > 1,
+                "A new Markdown document did not paginate");
+        require(parsed.title() == "Letters & Notes",
+                qPrintable("Wrong Markdown title: " + parsed.title()));
+        require(chapters.size() == 2 && chapters.first().title == "First"
+                        && chapters.last().title == "Second",
+                "Markdown headings did not produce the book contents");
+        while (!parsed.prepareSearch()) { }
+        require(!parsed.searchText("important word", {}, 5).hits.isEmpty(),
+                "Search found Markdown syntax instead of the rendered passage");
+        anchor = chapters.last().position;
+        Location location;
+        require(parsed.locationOf(anchor, &location) && parsed.goTo(anchor) && parsed.page() > 0,
+                "A Markdown heading had no usable source position");
+        require(parsed.saveDocumentCache(), "Could not cache a parsed Markdown document");
+    }
+    const auto sharedKey = [&] {
+        EngineDocument restored(test::readerFonts());
+        open(restored, { { "position", anchor } });
+        require(restored.openedFromCache(), "Reopening Markdown parsed the source again");
+        require(restored.page() > 0, "Restoring Markdown lost its position");
+        require(restored.chapters().size() == 2, "Restoring Markdown lost its headings");
+        EngineDocument preview(test::readerFonts());
+        QString error;
+        const auto position = restored.position();
+        const int pixels = restored.state().value("font_pixels").toInt();
+        const appearance::Patch larger(qt::object({ { "font_pixels", pixels + 2 } }));
+        require(preview.openPreview(restored, QSize(800, 600), &error, larger), qPrintable(error));
+        require(preview.position() == position && preview.page() > 0
+                        && preview.state().value("font_pixels").toInt() == pixels + 2
+                        && restored.state().value("font_pixels").toInt() == pixels,
+                "A Markdown preview lost its passage or changed the source font");
+        const DocumentCacheProbe current(restored, 1);
+        DocumentCacheScope scope(cache);
+        require(scope.enabled() && ldomDocCache::koblazeIndexed(current.name, current.checksum, 0),
+                "New Markdown documents must use format 1");
+        return DocumentCacheProbe(restored, 27);
+    }();
+    sharedKey.rekey(cache);
+    const auto oldKey = [&] {
+        EngineDocument legacy(test::readerFonts());
+        open(legacy, { { "position", anchor } });
+        require(!legacy.openedFromCache() && legacy.page() > 0 && legacy.chapters().size() == 2,
+                "Markdown must reject format 27 and restore the saved passage and headings");
+        return DocumentCacheProbe(legacy, 26);
+    }();
+    oldKey.rekey(cache);
+    {
+        EngineDocument incompatible(test::readerFonts());
+        open(incompatible, { { "position", anchor } });
+        require(!incompatible.openedFromCache() && incompatible.page() > 0,
+                "Markdown must reject format 26 and keep the saved passage");
+    }
+    write("# Hi");
+    EngineDocument shortNote(test::readerFonts());
+    open(shortNote);
+    require(!shortNote.openedFromCache() && shortNote.chapters().size() == 1
+                    && shortNote.chapters().first().title == "Hi",
+            "A short note fell back to plain text or stale cache data");
+}
+
 void nameTableCacheRestoresAndCopiesEntries()
 {
     LDOMNameIdMap names(2);
@@ -64,6 +219,84 @@ void nameTableCacheRestoresAndCopiesEntries()
     names.AddItem(65521, lString32(U"large-id"), nullptr);
     require(names.idByName("large-id") == 65521,
             "Growing the live table must not wrap its capacity at a large name ID");
+}
+
+void directoryIndexReplacement()
+{
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create a document cache directory");
+    const auto path = Utf8ToUnicode(directory.path().toUtf8().constData());
+    const auto open = [&] { return ldomDocCache::init(path, 1024 * 1024); };
+    const auto index = directory.filePath("cr3cache.inx");
+    const auto temporary = index + ".tmp";
+    lString32 file;
+    require(open() && ldomDocCache::createNew(U"alpha", 1, 0, 10, file).get()
+                    && ldomDocCache::createNew(U"beta", 2, 0, 10, file).get(),
+            "Cannot populate the document index");
+    ldomDocCache::close();
+    const auto contents = [&] {
+        QFile input(index);
+        require(input.open(QIODevice::ReadOnly), "Missing document index");
+        return input.readAll();
+    };
+    const auto original = contents();
+    // An interrupted save leaves a partial sibling. Block the next write
+    // as well, then retry the same reorder without reopening the cache.
+    QFile interrupted(temporary);
+    require(interrupted.open(QIODevice::WriteOnly) && interrupted.write("partial") == 7,
+            "Cannot simulate an interrupted index write");
+    interrupted.close();
+    require(open() && ldomDocCache::koblazeIndexed(U"alpha", 1, 0)
+                    && ldomDocCache::koblazeIndexed(U"beta", 2, 0),
+            "An interrupted index replacement lost a book");
+    require(QFile::remove(temporary) && QDir().mkdir(temporary),
+            "Cannot block the temporary index");
+    require(ldomDocCache::openExisting(U"alpha", 1, 0, file).get() && contents() == original,
+            "A failed replacement changed the live index");
+    require(QDir().rmdir(temporary) && ldomDocCache::openExisting(U"alpha", 1, 0, file).get()
+                    && contents() != original && !QFile::exists(temporary),
+            "A failed replacement prevented retry");
+    ldomDocCache::close();
+    require(open() && ldomDocCache::koblazeIndexed(U"alpha", 1, 0)
+                    && ldomDocCache::koblazeIndexed(U"beta", 2, 0),
+            "Reopening the replaced index lost a book");
+    ldomDocCache::close();
+    require(QFile::remove(index) && QDir().mkdir(index) && !open() && !QFile::exists(temporary),
+            "A failed rename left a temporary index or reported success");
+}
+
+class ShortRead : public StreamProxy
+{
+public:
+    using StreamProxy::StreamProxy;
+    bool fail = true;
+
+    lvopen_mode_t GetMode() override { return _base->GetMode(); }
+
+    lverror_t Read(void *data, lvsize_t size, lvsize_t *read) override
+    {
+        if (fail && GetPos() == 0) {
+            fail = false;
+            *read = 0;
+            return LVERR_OK;
+        }
+        return StreamProxy::Read(data, size, read);
+    }
+};
+
+void bufferedReadRetries()
+{
+    char source[] = "retry";
+    LVStreamRef base(new ShortRead(LVCreateMemoryStream(source, sizeof(source))));
+    auto stream = LVCreateBufferedStream(base, 4096);
+    char result[sizeof(source)] = {};
+    lvsize_t count = 1;
+    require(stream->Read(result, sizeof(result), &count) == LVERR_FAIL && count == 0
+                    && stream->GetPos() == 0,
+            "A short buffered read consumed data");
+    require(stream->Read(result, sizeof(result), &count) == LVERR_OK && count == sizeof(source)
+                    && std::memcmp(result, source, count) == 0,
+            "A retry reused the incomplete block");
 }
 
 class BufferedWriteFault : public StreamProxy
@@ -236,7 +469,7 @@ static void nodeSaveYields()
         require(document.open(bytes, QSize(1072, 1328), {}, &error), qPrintable(error));
     };
 
-    QByteArray savedPage;
+    QImage savedPage;
     int pages = 0;
     {
         kobalt::EngineDocument document(kobalt::test::readerFonts());
@@ -265,14 +498,14 @@ static void nodeSaveYields()
         require(finished && turned && trace.nodeSteps >= 4,
                 "The finite save did not resume across multiple node blocks");
         require(document.page() == pages - 1, "The queued turn did not move to the last page");
-        savedPage = hash(document.image(pages - 1));
+        savedPage = document.image(pages - 1);
     }
 
     kobalt::EngineDocument restored(kobalt::test::readerFonts());
     open(restored);
     require(restored.openedFromCache() && restored.pages() == pages,
             "The resumed node save did not reopen from the cache");
-    require(restored.go(pages - 1) && hash(restored.image(pages - 1)) == savedPage,
+    require(restored.go(pages - 1) && samePixels(restored.image(pages - 1), savedPage),
             "The resumed cache changed the final page");
 }
 
@@ -376,7 +609,7 @@ static void checkCompatibility(const QByteArray &bytes, const QString &root, boo
                 for (int page = 0; page < fresh.pages(); ++page) {
                     require(fresh.go(page) && cached.go(page), "Cannot select compatibility page");
                     const auto freshImage = fresh.image(page), cachedImage = cached.image(page);
-                    require(hash(freshImage) == hash(cachedImage),
+                    require(samePixels(freshImage, cachedImage),
                             "Previous-engine cached page differs from a fresh upgraded parse");
                 }
                 const int middle = fresh.pages() / 2;
@@ -493,7 +726,7 @@ static void terminalStyleInvalidatesLayout()
 
 // A whole-book build that opened the parsed book from the cache and is given up leaves that
 // cache valid. One that parsed the book and is given up leaves no cache that looks valid.
-static void stoppedWholeBookBuild(const QByteArray &bytes)
+static void wholeBookBuild(const QByteArray &bytes, bool saveBeforeTurn)
 {
     QTemporaryDir cacheRoot;
     require(cacheRoot.isValid(), "Cannot create a document cache directory");
@@ -536,6 +769,17 @@ static void stoppedWholeBookBuild(const QByteArray &bytes)
                 chapter.prepareFullDocument([&] { return stopAt <= 0 || ++calls < stopAt; });
         require((result == kobalt::Engine::FullDocument::Ready) == (stopAt <= 0),
                 "The whole-book build did not stop where the test stopped it");
+        if (saveBeforeTurn) {
+            bool done = false;
+            for (int step = 0; !done && step < 100; ++step)
+                done = chapter.saveDocumentCacheStep(20);
+            const auto files = cacheFiles();
+            require(done && files.size() == 1 && dirty(files.first()) == 0,
+                    "The completed Hybrid layout did not save before the first turn");
+            require(chapter.bookFraction() >= 0 && chapter.fullDocumentReady(),
+                    "Saving the completed layout replaced the visible chapter");
+            return;
+        }
         if (result == kobalt::Engine::FullDocument::Ready)
             require(chapter.setChapterMode(false, kobalt::appearance::Patch(QJsonObject()), QSize(),
                                            {}, {}),
@@ -547,6 +791,12 @@ static void stoppedWholeBookBuild(const QByteArray &bytes)
         require(again.open(bytes, size, {}, &error), qPrintable(error));
         return again.openedFromCache();
     };
+
+    if (saveBeforeTurn) {
+        build(0);
+        require(opensFromCache(), "The idle Hybrid save did not reopen after closing on a chapter");
+        return;
+    }
 
     // Without a cache, a build that is given up while it parses leaves no valid cache.
     build(5);
@@ -593,12 +843,16 @@ int main(int argc, char **argv)
     terminalStyleInvalidatesLayout();
     newContentsRootHasNoPageNumbers();
     bufferedCacheWriteRetries();
+    bufferedReadRetries();
+    directoryIndexReplacement();
     if (const char *cacheError = ldomDocCache::koblazeCacheWriteFailureChecks())
         require(false, cacheError);
     temporaryFontCopies(bytes);
     parkedCache();
     nodeSaveYields();
-    stoppedWholeBookBuild(bytes);
+    wholeBookBuild(bytes, false);
+    wholeBookBuild(bytes, true);
+    markdownDocuments();
     {
         // A book saved to the document cache opens without parsing. It must
         // match a parsed book, including Kobalt's prose markers, and a changed
@@ -616,42 +870,35 @@ int main(int argc, char **argv)
         };
         prepare();
         const QByteArray fingerprint(64, 'a'), policy("document-cache-test");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 16),
+        const auto epubChecksum = kobalt::documentCacheChecksum(policy, 1, kobalt::epubCacheFormat);
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 16),
                 "A cache created before landmark and printed-page parsing still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 17),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 17),
                 "A cache created before the raw style and script parsing fix still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 18),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 18),
                 "A cache created before object-fit was stored still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 19),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 19),
                 "A cache created before the custom spacing markers still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 20),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 20),
                 "A cache created before UTF-16 surrogate pairs and both corner radii were kept "
                 "still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 21),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 21),
                 "A cache created before opening paragraphs were marked still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 22),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 22),
                 "A format 22 cache can be loaded without the book line-height cascade");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 23),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 23),
                 "A cache with stale leading image markers still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 1, 24),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 24),
                 "A cache that merged EPUB head stylesheets still matches");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        == kobalt::documentCacheChecksum(policy, 1, 25),
-                "The document cache did not use its declared format version");
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, 25),
+                "A cache that treated a whole Vellum chapter as a heading still matches");
+        for (int format : { 26, 27 })
+            require(epubChecksum != kobalt::documentCacheChecksum(policy, 1, format),
+                    "An EPUB cache with dropped attributes and incorrect Western text still matches");
         require(kobalt::documentCacheChecksum(policy, 1, 16)
                         != kobalt::documentCacheChecksum(policy, 1, 15),
                 "An incompatible cache format reused the document cache identity");
-        require(kobalt::documentCacheChecksum(policy, 1)
-                        != kobalt::documentCacheChecksum(policy, 2),
+        require(epubChecksum != kobalt::documentCacheChecksum(policy, 2, kobalt::epubCacheFormat),
                 "An incompatible DOM reused the document cache identity");
         // CREngine leaves books under 30 kB out of its cache.
         const qint64 cachedBytes = 1024 * 1024;
@@ -668,14 +915,43 @@ int main(int argc, char **argv)
             require(!uncached.openedFromCache() && !uncached.saveDocumentCache(),
                     "A book without a cache directory used the cache");
         }
+        // Old pages can be rebuilt in place only if the parsed book is still valid.
+        for (int format : { 26, 27, kobalt::epubCacheFormat }) {
+            const bool compatible = format == kobalt::epubCacheFormat;
+            QTemporaryDir directory;
+            require(directory.isValid(), "Cannot create an upgrade cache directory");
+            const auto sharedKey = [&] {
+                kobalt::EngineDocument book(kobalt::test::readerFonts());
+                book.setDocumentCache(directory.path(), fingerprint, policy, cachedBytes);
+                require(book.open(bytes, QSize(1072, 1328), settings, &error), qPrintable(error));
+                kobalt::DocumentCacheProbe::legacyPages(book);
+                require(book.saveDocumentCache(), "Could not cache the upgrade fixture");
+                return kobalt::DocumentCacheProbe(book, format);
+            }();
+            if (!compatible)
+                sharedKey.rekey(directory.path());
+            kobalt::EngineDocument upgraded(kobalt::test::readerFonts());
+            upgraded.setDocumentCache(directory.path(), fingerprint, policy, cachedBytes);
+            require(upgraded.open(bytes, QSize(1072, 1328), settings, &error)
+                            && upgraded.openedFromCache() == compatible,
+                    "The cached EPUB was not checked against the current parser format");
+            require(upgraded.resourceStats()["model_layout_reused"] == false
+                            && upgraded.pages() > 1,
+                    "The old page list was used without repagination");
+            require(upgraded.saveDocumentCache(), "Could not save the upgraded layout");
+        }
         kobalt::EngineDocument parsed(kobalt::test::readerFonts());
         opened(parsed, fingerprint, policy, settings);
         require(!parsed.openedFromCache(), "An empty cache restored a book");
+        require(parsed.resourceStats()["model_layout_reused"] == false,
+                "A cold open reported cached pages");
         require(parsed.saveDocumentCache(), "Cannot save a parsed book to the document cache");
         prepare();
         kobalt::EngineDocument restored(kobalt::test::readerFonts());
         opened(restored, fingerprint, policy, settings);
         require(restored.openedFromCache(), "A saved book was parsed again");
+        require(restored.resourceStats()["model_layout_reused"] == true,
+                "An unchanged book was paginated again");
         const auto cacheFiles = QDir(cacheDirectory).entryList({ "*.cr3" }, QDir::Files);
         require(cacheFiles.size() == 1, "A cold save did not create exactly one document cache");
         const auto cachePath = cacheDirectory + "/" + cacheFiles.first();
@@ -694,7 +970,7 @@ int main(int argc, char **argv)
                 "A restored book changed its pages or title");
         for (int i = 0; i < parsed.pages(); ++i)
             require(parsed.go(i) && restored.go(i)
-                            && hash(parsed.image(i)) == hash(restored.image(i)),
+                            && samePixels(parsed.image(i), restored.image(i)),
                     "A restored page differs from the parsed page");
         const auto parsedChapters = parsed.chapters(), restoredChapters = restored.chapters();
         require(parsedChapters.size() == restoredChapters.size(), "A restored book lost chapters");
@@ -713,10 +989,11 @@ int main(int argc, char **argv)
                 plainAgain(kobalt::test::readerFonts());
         opened(emphasized, fingerprint, policy, prefixSettings);
         require(!emphasized.openedFromCache(), "Bionic reading reused cached normal pagination");
-        const auto prefixImage = hash(emphasized.image(0));
+        const auto prefixImage = emphasized.image(0);
         require(emphasized.saveDocumentCache(), "Cannot cache Bionic reading");
         opened(emphasizedAgain, fingerprint, policy, prefixSettings);
-        require(emphasizedAgain.openedFromCache() && hash(emphasizedAgain.image(0)) == prefixImage,
+        require(emphasizedAgain.openedFromCache()
+                        && samePixels(emphasizedAgain.image(0), prefixImage),
                 "Cached Bionic reading changed its rendering");
         require(emphasizedAgain.applyAppearance(kobalt::appearance::Patch(settings))
                         && emphasizedAgain.saveDocumentCache(),
@@ -724,7 +1001,7 @@ int main(int argc, char **argv)
         opened(plainAgain, fingerprint, policy, settings);
         require(plainAgain.openedFromCache(),
                 "A mode change saved the wrong document cache identity");
-        require(hash(plainAgain.image(0)) == hash(parsed.image(0)),
+        require(samePixels(plainAgain.image(0), parsed.image(0)),
                 "A mode change saved different cached pages");
         // A different typography reuses the parsed book but lays it out again.
         const auto larger =
@@ -736,9 +1013,11 @@ int main(int argc, char **argv)
         opened(restoredLarger, fingerprint, policy, larger);
         require(restoredLarger.openedFromCache() && restoredLarger.pages() == parsedLarger.pages(),
                 "Cached book did not lay out new typography");
+        require(restoredLarger.resourceStats()["model_layout_reused"] == false,
+                "Changed typography reported cached pages");
         for (int i = 0; i < parsedLarger.pages(); i += 3)
             require(parsedLarger.go(i) && restoredLarger.go(i)
-                            && hash(parsedLarger.image(i)) == hash(restoredLarger.image(i)),
+                            && samePixels(parsedLarger.image(i), restoredLarger.image(i)),
                     "A cached book drew different pages with new typography");
         require(restoredLarger.saveDocumentCache(),
                 "Cannot save changed typography to the existing cache");
@@ -746,8 +1025,10 @@ int main(int argc, char **argv)
         opened(largerAgain, fingerprint, policy, larger);
         require(largerAgain.openedFromCache() && largerAgain.pages() == parsedLarger.pages(),
                 "Changed typography was not saved in the document cache");
+        require(largerAgain.resourceStats()["model_layout_reused"] == true,
+                "Reopening with the saved typography repeated pagination");
         for (int i = 0; i < parsedLarger.pages(); i += 3)
-            require(largerAgain.go(i) && hash(largerAgain.image(i)) == hash(parsedLarger.image(i)),
+            require(largerAgain.go(i) && samePixels(largerAgain.image(i), parsedLarger.image(i)),
                     "A saved typography change restored different pages");
         kobalt::EngineDocument otherPolicy(kobalt::test::readerFonts()),
                 otherBook(kobalt::test::readerFonts());

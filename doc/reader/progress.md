@@ -7,11 +7,15 @@ Kobo lock screens use the percentage shown in Stats.
   - Firmware 5 and 6 can save that percentage while the book is still marked Reading. Firmware 4 caps the saved percentage at 99% until the book is marked finished.
 
 - Kobalt saves the position in its own profile while you read.
-  - Background saves skip an unchanged position and never run during a page turn. The local position is written on a separate thread after two seconds without input, or after a short pause when 30 seconds have passed without a save.
-  - Kernel standby between page turns does not advance this wait. A failed background save is logged as `local-save-failed` and shows no message. The next save, sleep or close writes the same position again.
-  - Sleep shows a message when its save fails, and closing offers Retry save and close. When Nickel wants to enter standby while a save is waiting, Kobalt keeps the device awake until it has started the save.
+  - After five minutes, the next page turn, jump or layout change queues a [background save](../storage/database.md#write-batching). When the battery is at 5% or less and the device is not charging, Kobalt shortens the interval to one minute and queues pending changes before standby.
+  - Sleep shows a message when its save fails, and closing offers Retry save and close.
 
-- When a book opens, Kobalt attempts to mark it as being read in Nickel once, before the reader takes input.
+- On Kobo and Tolino, a book listed in both My Books and [Kobalt’s Library](library.md) uses the same reading position from either screen.
+  - Kobalt asks Nickel to open the exact catalogue entry. Nickel checks access before Kobalt reads the book. A saved word opens its passage only when the book’s fingerprint still matches.
+  - Use My Books to mark these books as unread or finished, or to remove them. Closing a book opened from Kobalt’s Library returns you there.
+  - Files that only Kobalt knows, including Markdown files, keep their position and reading history in Kobalt. Kobalt does not add them to My Books or send their progress to Nickel.
+
+- When a book opens through Nickel, Kobalt attempts to mark it as being read once, before the reader takes input.
   - It writes the position and progress to Nickel before sleep, before USB export, at power-off and when the book closes. A busy database or an unresolved change to Nickel progress keeps the local position without overwriting Nickel. See [When Kobalt writes](../sync-data.md#when-kobalt-writes).
 
 - The first opening imports Nickel's saved position.
@@ -20,7 +24,7 @@ Kobo lock screens use the percentage shown in Stats.
   - A downloaded book with no position yet opens at the start. Nickel stores `#` for such a book, for example when a store server sends a reading state without a location.
   - If Kobalt tries to restore its own saved position and the passage no longer resolves, opening fails.
 
-- Kobalt recognizes a changed book by the file size and the ZIP directory, which holds the checksum of every file in the book. When the book changes, for example after an update from the store, Kobalt discards its saved position and typography for that book and imports Nickel's position.
+- Kobalt recognizes a changed EPUB by the file size and the ZIP directory, which holds the checksum of every file in the book. When the book changes, for example after an update from the store, Kobalt discards its saved position and typography for that book and imports Nickel's position when available.
 
 - The per-book file also records the CREngine DOM version that wrote the position.
   - Kobalt opens the book with that version again, so a saved position stays valid after an update to CREngine. A new book uses the current version. Saving progress preserves extra fields in the book's supported saved record.
@@ -47,24 +51,27 @@ Kobo lock screens use the percentage shown in Stats.
 - When a position cannot be mapped to Nickel's format at all, Kobalt records only the last-read date, reading status and percentage.
   - On Tolino, it refuses the native save instead, because the bookmark call also changes page metadata and the sync flag. Nickel keeps its own position and sync flag, and Kobalt requests no bookmark upload. Kobalt keeps the exact position locally.
 
+- On open and wake, Kobalt asks Nickel for the server position of eligible Kobo books. A newer bookmark at a different position opens the same choice as a change in Nickel's database. Kobalt waits for your choice before it writes progress to Nickel.
 - While reading, Kobalt checks Nickel's progress when Nickel reports a sync, an account update or a USB connection, including one that happened while the device slept.
   - If Nickel's signals are unavailable, it also checks once a minute. If the committed position changes, it asks "Keep reading here" or "Go to synced position", including when the timestamp is unchanged or older. It never jumps without asking.
   - If a KEPUB sync round trip only removes the character offset from the same span at the same timestamp, Kobalt keeps its precise local position without asking.
 
 - Books downloaded through servers compatible with Kobo's built-in sync mechanism use the server's book ID unchanged. Kobalt accepts safe string IDs in Nickel's download directory, including numeric IDs. It does not require UUID syntax. The EPUB format and protection checks still apply.
 
-- If Kobo is syncing when you select Exit Kobalt, the menu closes and Kobalt waits for sync to finish.
+- If Kobo is syncing when you select Back or Library in the reading menu, the menu closes and Kobalt waits for sync to finish.
   - Wait for sync to complete confirms the wait. Dismiss the dialog to cancel the exit and keep reading. Exit without sending progress saves your place in Kobalt and closes the book. Kobo keeps its own position.
-  - A book that Kobo does not track, such as a book from the Library in [Standalone Mode](library.md#kobo-standalone-mode), does not wait for Kobo's sync. Kobo's sync cannot change its position.
+  - A book that only Kobalt tracks does not wait for Kobo's sync.
   - If you wait, Kobalt checks for a changed Kobo position before it closes.
 
-- On exit, Kobalt asks whether to mark the book finished when the zero-based page index is at least 90% of the total page count.
-  - A forward turn with no next linear page also asks, including before trailing non-linear sections and in very short books.
+- On exit, Kobalt asks whether to mark the book finished when the zero-based page index is at least 90% of the total page count. When only part of the book has a layout, Kobalt uses the reading percentage for the whole book.
+  - If there is no next linear page, Kobalt asks on exit or on a forward turn even below 90%. This includes very short books and books that end with non-linear sections.
+  - Kobalt saves your place in its profile before it shows the question. If the reader stops while the question is open, the book remains in progress at that passage.
+  - Turn on Settings > System > Nitpicks > Never ask whether the book is finished to skip both questions for all books. Kobalt does not mark the book finished automatically. Turn the option off to use each book’s own choice again.
   - Select Don’t ask again for this book before choosing Still reading or Mark as finished to stop future finish prompts for this book. The choice survives closing and restarting. Other books keep their prompts.
   - Mark as unread clears this choice with the book’s other settings. Opening a finished book starts it at the beginning and marks it as reading again. This also applies to books marked finished in the host library.
   - Book appearance, dictionary choice, finish-prompt suppression, bookmarks and annotations are preserved. Books still in progress keep their saved position.
 
-- Kobalt also reports reading sessions and page turns to Nickel, including the estimated words on the page just left.
+- On Kobo, Kobalt reports reading sessions and page turns for books opened through Nickel, including the estimated words on the page just left.
 - Page-turn reports fire Nickel's event from the interface thread, as Nickel's reader does.
   - The event needs Nickel's record of the book. Kobalt looks it up for the first page event of a reading interval and keeps it, as Nickel's reader keeps its own.
   - It looks the record up again after Nickel reports a sync, an account update or the end of a USB session, and for each new reading interval.
@@ -91,7 +98,7 @@ Kobo lock screens use the percentage shown in Stats.
   - Letter and number runs form words across inline markup. One internal apostrophe or hyphen joins a run. Combining marks and format characters do not split it. Han and kana letters count individually; Thai and other scripts have no dictionary segmentation.
   - The total includes visible text before chapter headings and in non-linear spine sections. It excludes hidden elements, SVG text and ruby annotations.
   - Chapter intervals follow the EPUB's table of contents. Duplicate destinations keep separate entries, with the interval assigned to the last duplicate. A word crossing a chapter anchor belongs to the interval where it began. In full layout, time estimates skip contents entries that point to a missing file.
-  - Kobalt counts once before showing the first reader page and saves completed counts with the parsed document. Page turns, reflow and a compatible cached opening reuse them. If counting fails, the word total stays hidden and the chart uses chapter lengths in pages.
+  - In Accurate mode, Kobalt counts words after the first page paints. In Hybrid mode, it counts during background pagination. Stats and time estimates update when the count arrives. Kobalt saves completed counts with the parsed document. Page turns, reflow and a compatible cached opening reuse them. If counting fails, the word total stays hidden and the chart uses chapter lengths in pages.
   - The chart uses the longest chapter as one linear scale for the whole book.
     - Long chapters keep their proportions across graph pages. Very short chapters keep a minimum visible height of 20 pixels at 300 PPI, scaled to the screen density. The minimum shrinks only when the available chart height is smaller.
     - Larger screens give the bars some extra height, especially when chapter lengths vary widely, while leaving part of the reading page exposed.
@@ -102,8 +109,8 @@ Kobo lock screens use the percentage shown in Stats.
     - Minus shows more chapters; plus shows wider bars. The button shows the next zoom action and does not stay selected. The saved choice applies to all books, regardless of chapter count.
     - Switching modes opens the graph page that contains the current reading chapter and keeps the reading position. On a short screen, the bars shrink so the word totals and the chapter, book and session cells fit above the tabs.
   - The unit beside a figure takes a second line before it shortens.
-    - On Kobo, the chapter and book cells use Nickel's reading pace, including its existing history and default pace when there are too few samples. The estimates use Kobalt's word counts and chapter progress, so they can differ from Nickel's reader.
-    - On Android and desktop, time estimates start at a rough 250 words per minute and adapt to accepted reading samples. In the header and footer, a `≈` prefix marks estimates until at least 5 minutes and 3 page samples have accumulated.
+    - For Kobo books opened through Nickel, the chapter and book cells use Nickel's reading pace, including its existing history and default pace when there are too few samples. The estimates use Kobalt's word counts and chapter progress, so they can differ from Nickel's reader.
+    - For files opened directly by Kobalt, time estimates start at a rough 250 words per minute and adapt to accepted reading samples. In the header and footer, a `≈` prefix marks estimates until at least 5 minutes and 3 page samples have accumulated.
     - Stats marks all time estimates with `≈`.
   - The profile saves this history across books and app sessions, including partial history.
     - Samples use the chapter's words per page and time between consecutive forward turns. Rapid paging, jumps, backward turns, pauses, layout changes and idle periods longer than 5 minutes do not add samples.
@@ -113,14 +120,14 @@ Kobo lock screens use the percentage shown in Stats.
 ## Reading history
 
 - Android, desktop and Kobo save reading intervals in Kobalt’s profile database.
-  - Kobo also keeps reporting sessions to Nickel. Opening a usable reading page starts an interval. Backgrounding the app, hiding the reader or closing a book ends it. Returning starts another interval. With Ignore inactive reading time enabled (the default), Kobalt excludes time in the reading menu and Settings, including standby with a menu open. Returning to the page resumes the same local counter. Nickel keeps its usual session timing on Kobo.
+  - Opening a usable reading page starts an interval. Backgrounding the app, hiding the reader or closing a book ends it. Returning starts another interval. With Ignore inactive reading time enabled (the default), Kobalt excludes time in the reading menu and Settings, including standby with a menu open. Returning to the page resumes the same local counter. Nickel keeps its usual session timing for Kobo books it opens.
   - Reading without a page turn still counts. Intervals stay in memory and save in the background with the routine activity batch.
   - The batch runs on the first activity five minutes after the last successful save, or one minute after it at 5% battery or less while not charging. Opening Activity saves at once. Pausing and sleep also save the interval.
   - Closing waits for the final interval to be saved. After an interrupted run, history keeps only the last saved duration and excludes time while the app was closed. See [Database and recovery](../storage/database.md#reading-sessions) for the fields and migration rules.
 
 - If another Kobalt app already owns the profile, opening a book asks you to close that app first. Separate Mac worktree builds use separate profiles and can run alongside each other.
 
-- History stays saved when a book is marked unread or removed from the library. Changed editions stay distinguishable. Recording starts with this feature; previous reading-speed samples cannot supply historical sessions. Kobo continues to use Nickel's reading pace for time estimates.
+- History stays saved when a book is marked unread or removed from the library. Changed editions stay distinguishable. Previous reading-speed samples cannot supply historical sessions.
 
 ## Activity
 

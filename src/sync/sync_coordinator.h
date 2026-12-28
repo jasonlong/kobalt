@@ -45,6 +45,10 @@ public:
                     Observer observer, bool prepareNetwork, QObject *parent = nullptr);
     ~SyncCoordinator() override;
 
+    using AnnotationDone = std::function<void(QString, AnnotationResult)>;
+    std::function<void(QObject *, AnnotationDone)> annotations;
+    // After progress sync, keep temporary Wi-Fi until a started probe finishes.
+    std::function<bool(Done)> discoverServer;
     bool busy() const;
     bool connected() const;
     bool finalPending() const;
@@ -53,10 +57,15 @@ public:
 
     void resetBackgroundFailures() { backgroundFailures_ = 0; }
 
+    enum class Order { LocalAhead, RemoteAhead, Same, Unknown, Stale };
+    using Compared = std::function<void(Order)>;
+    std::function<void(const QString &, Compared)> comparePositions;
+
     // False means another attempt still owns the request or connection.
     bool start(Connection connection, bool retryRead);
     bool login(const QString &server, const QString &username, const QString &password,
-               Client::Done done, Client::ServerDetected detected = {});
+               Client::Done done, Client::ServerDetected detected = {},
+               ServerType type = ServerType::Automatic);
     bool readwiseLibrary(Client::ReadwiseLibrary done);
     // The owner decides eligibility. Only an existing connection may be used.
     // An older upload finishes before the final read/write exchange starts.
@@ -67,6 +76,9 @@ public:
     // owners call this on return; there is no readiness polling while hidden.
     void resume();
 
+    // Android WorkManager owns progress while the reader still owns the book.
+    void syncPausedAnnotations();
+
     bool pendingProgress() const { return progress_.pending(); }
 
     bool needsSync(const QString &position) const { return progress_.needsSync(position); }
@@ -75,7 +87,16 @@ public:
 
     bool automaticCandidate() const { return progress_.pending() && automaticCandidate_; }
 
-    void requireProgressChoice() { automaticCandidate_ = false; }
+    bool smartJumpFrom(const QString &position) const
+    {
+        return progress_.pending() && !position.isEmpty() && smartJumpFrom_ == position;
+    }
+
+    void requireProgressChoice()
+    {
+        automaticCandidate_ = false;
+        smartJumpFrom_.clear();
+    }
 
     QJsonObject deferredBaseline() const { return progress_.deferredBaseline(); }
 
@@ -86,30 +107,43 @@ public:
     void resetProgress() { progress_ = {}; }
 
 private:
-    void completeProgressSync(bool finalUpload);
+    enum class FinalPhase { Idle, WaitingForUpload, Exchanging };
+    enum class Outcome { Normal, InteractiveConnectionFailed, TimedOut };
+
     static constexpr int finishBudget = 2000;
     Client &client_;
     SyncNetworkFactory networkFactory_;
     std::unique_ptr<SyncNetwork> network_;
     ContextSource context_;
     Observer observer_;
+    QObject *annotationRun_ = nullptr;
+    void stopAnnotations();
     QTimer deadline_, readerRetry_;
     QElapsedTimer finishingElapsed_;
     Reconciler progress_;
     Done readerReady_, finished_;
     quint64 epoch_ = 0;
-    bool connecting_ = false, authenticating_ = false, uploading_ = false, finishing_ = false;
-    bool flushWaiting_ = false, releaseWifi_ = false, retryRead_ = false;
-    bool automaticCandidate_ = false;
+    FinalPhase finalPhase_ = FinalPhase::Idle;
+    bool connecting_ = false, authenticating_ = false, uploading_ = false;
+    bool discovering_ = false, releaseWifi_ = false, retryRead_ = false;
+    bool automaticCandidate_ = false, comparing_ = false;
+    QString smartJumpFrom_;
     int backgroundFailures_ = 0;
 
     Context context() const;
     void notify(EventKind kind, const QString &message = {}, bool finalUpload = false,
                 bool interactiveConnectionFailed = false);
     void prepareNetwork(bool interactive, Done ready);
-    void exchange(bool finalUpload, bool interactive = false);
+    void exchange(bool interactive = false);
+    void compare(const QByteArray &document, const Metadata &metadata, const Progress &local,
+                 const Progress &remote);
+    void upload(const QByteArray &document, const Metadata &metadata, const Progress &local);
+    void synced();
+    void finishReadwise(QString progressMessage = {});
+    enum class ProgressResult { Synced, PendingChoice, Deferred };
+    void finishWithAnnotations(ProgressResult progress);
     void whenReady(Done ready);
-    void complete(const QString &message, bool interactiveConnectionFailed = false);
+    void complete(const QString &message, Outcome outcome = Outcome::Normal);
     void cancel(bool keepConnection);
     void releaseConnection();
 };

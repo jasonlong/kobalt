@@ -8,11 +8,12 @@
 #include <cmath>
 
 namespace kobalt::storage {
-bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record, bool *found)
+bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record, bool *found,
+                         const QSet<QString> &skipped)
 {
     mainthread::blocking("read Readwise session outbox");
     *found = false;
-    return profileTransaction(directory, [record, found](QSqlDatabase &db) {
+    return profileTransaction(directory, [record, found, &skipped](QSqlDatabase &db) {
         QSqlQuery query(db);
         query.setForwardOnly(true);
         if (!query.exec(
@@ -25,6 +26,8 @@ bool nextReadwiseSession(const QString &directory, ReadwiseSessionRecord *record
                     "ORDER BY r.started DESC,r.id"))
             return false;
         while (query.next()) {
+            if (skipped.contains(query.value(0).toString()))
+                continue;
             const auto bytes = query.value(7).toByteArray();
             if (query.value(6).toInt() != 1 || bytes.size() > 16384)
                 continue;

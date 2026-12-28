@@ -146,6 +146,40 @@ void DesktopTests::deviceEmulation()
     QVERIFY(off->isVisible() && !sleep->isEnabled());
     shutdown->trigger();
     QVERIFY(off->isHidden());
+
+    // Power Off disables the reader. A failed save must not wait for a
+    // confirmation behind that screen or leave the Power On button disabled.
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 10000);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QPointer<ReaderWindow> reader = fixture.window.readerWindow();
+    reader->checkpoint();
+    const auto current = fixture.state().value("position");
+    const auto sql = [&](const QString &statement) {
+        return storage::profileTransaction(fixture.paths.directory, [&](QSqlDatabase &db) {
+            return QSqlQuery(db).exec(statement);
+        });
+    };
+    QVERIFY(fixture.turnPage(1));
+    QTRY_VERIFY(!fixture.state().value("busy").toBool()
+                && fixture.state().value("position") != current);
+    QVERIFY(sql("CREATE TRIGGER refuse_power_off BEFORE UPDATE ON book_state "
+                "BEGIN SELECT RAISE(ABORT,'test'); END"));
+    shutdown->trigger();
+    QVERIFY(off->isVisible());
+    const auto retry = [&] {
+        return reader ? reader->findChild<QPushButton *>("closeSaveRetry") : nullptr;
+    };
+    QTRY_VERIFY(fixture.window.idle() || retry());
+    if (!fixture.window.idle()) {
+        QVERIFY(sql("DROP TRIGGER refuse_power_off"));
+        retry()->click();
+        QTRY_VERIFY(fixture.window.idle());
+        QFAIL("Power Off left a save prompt behind the power screen");
+    }
+    QVERIFY(power->isEnabled());
+    power->click();
+    QVERIFY(off->isHidden() && picker->isEnabled());
 }
 
 void DesktopTests::refreshPreview()
@@ -189,6 +223,11 @@ void DesktopTests::refreshPreview()
     picker->setCurrentIndex(1);
     QCOMPARE(picker->currentText(), QString("Fake Kaleido"));
     QTRY_VERIFY(flash->isVisible());
+    // Submit the profile's own repaint and its queued capture before comparing
+    // the retained frame with the cleanup that the next page turn requests.
+    flash->parentWidget()->repaint();
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(settled());
     const auto old = frame();
     QVERIFY(fixture.turnPage(1));
     QTRY_VERIFY(!settled());
@@ -366,6 +405,26 @@ void DesktopTests::refreshPreview()
     page->refreshContent(false, true);
     QVERIFY(fixture.turnPage(1));
     QVERIFY(settled());
+
+    // The white flash at 425 ms asks the reader for its current theme.
+    // Closing before that step must retire the animation with the reader.
+    QTRY_COMPARE(animation->state(), QTimeLine::NotRunning);
+    picker->setCurrentIndex(1);
+    QTRY_VERIFY(flash->isVisible());
+    flash->parentWidget()->repaint();
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(settled());
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("readingMenuControlsTop"));
+    revealControls();
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(!fixture.visible("readingMenuControlsTop"));
+    QTRY_VERIFY(!settled() && effect->duration() == 750);
+    beginStep(225);
+    reader->close();
+    QTRY_VERIFY(fixture.window.idle());
+    QVERIFY(settled());
+    QVERIFY(flash->isHidden());
 }
 
 // Reset requires confirmation, drains an open book, and removes only the active profile.
@@ -444,9 +503,18 @@ void DesktopTests::desktopControls()
     auto *rotate = fixture.window.findChild<QAction *>("desktopRotateDevice");
     auto *toolbar = fixture.window.findChild<QAction *>("desktopShowToolbar");
     QVERIFY(resolution && rotate && toolbar);
+    auto *dpiMenu = fixture.window.findChild<QMenu *>("desktopResolutionMenu");
+    QVERIFY(dpiMenu);
+    QCOMPARE(dpiMenu->actions().size(), resolution->count());
     const auto original = fixture.state();
     for (int index : { 0, 2, 1 }) {
-        resolution->setCurrentIndex(index);
+        if (index == 0)
+            dpiMenu->actions().at(index)->trigger();
+        else
+            resolution->setCurrentIndex(index);
+        QCOMPARE(resolution->currentIndex(), index);
+        for (auto *action : dpiMenu->actions())
+            QCOMPARE(action->isChecked(), action->data().toInt() == index);
         QTRY_VERIFY(!fixture.state().value("busy").toBool());
         QCOMPARE(fixture.state().value("position"), original.value("position"));
         QCOMPARE(fixture.state().value("pages"), original.value("pages"));
@@ -465,9 +533,18 @@ void DesktopTests::desktopControls()
     toolbar->trigger();
     QTRY_VERIFY(fixture.window.findChild<QWidget *>("desktopPreviewToolbar")->isVisible());
     auto *screen = fixture.window.findChild<QComboBox *>("desktopScreenPicker");
+    auto *deviceMenu = fixture.window.findChild<QMenu *>("desktopDeviceMenu");
+    QVERIFY(screen && deviceMenu);
+    QCOMPARE(deviceMenu->actions().size(), screen->count());
     QVERIFY(fixture.buildAppearance());
     for (int preset : { 3, 1 }) {
-        screen->setCurrentIndex(preset);
+        if (preset == 3)
+            deviceMenu->actions().at(preset)->trigger();
+        else
+            screen->setCurrentIndex(preset);
+        QCOMPARE(screen->currentIndex(), preset);
+        for (auto *action : deviceMenu->actions())
+            QCOMPARE(action->isChecked(), action->data().toInt() == preset);
         QTRY_VERIFY(!fixture.state().value("busy").toBool());
         auto *phoneCard = fixture.widget("headerFooterPreset_phone");
         QVERIFY(phoneCard);
@@ -490,7 +567,9 @@ void DesktopTests::desktopControls()
     QTest::mouseClick(previous, Qt::LeftButton);
     QTRY_VERIFY(!fixture.state().value("busy").toBool()
                 && fixture.state().value("page").toInt() == page);
-    // The return divider depends on the gap, including the exact cell-width boundary.
+    // A host without switching draws the return divider only when the gap
+    // reaches a full cell. With Recent books beside Back it always draws one.
+    fixture.window.readerWindow()->openRecentBook = {};
     screen->setCurrentIndex(0);
     QTRY_VERIFY(!fixture.state().value("busy").toBool());
     if (!fixture.visible("readingMenuControlsTop"))

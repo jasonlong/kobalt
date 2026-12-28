@@ -4,18 +4,24 @@ This guide explains how Kobalt works, what it does with your reading data, how i
 
 ## How Kobalt works on a Kobo
 
-- Kobalt is a reader for EPUB books. On a Kobo it runs inside Kobo's own software, which Kobo calls Nickel. Kobo's software stays in charge of everything outside the book: the Home screen, your library, the store, sync, Wi-Fi, sleep and the dictionaries. Kobalt only replaces the screen you read on.
+- On a Kobo, Kobalt runs inside Kobo's own software, Nickel. You can read EPUBs from My Books and browse EPUBs and Markdown documents in Kobalt Library. Nickel still manages Home, the store, sync, Wi-Fi, sleep and dictionaries.
 
 - You can make Kobalt your default reader, or open a book with it from the book's long-press menu. When you close the book, you return to Kobo's own screens.
 
-- In Standalone Mode, Kobalt works on its own, as KOReader does. A Kobalt tab at the bottom of the screen opens Kobalt's own library, and Kobo's software opens your books in My Books itself. Kobalt then keeps your progress to itself and does not tell Kobo's software where you are. Put books that only Kobalt should show in `.adds/kobalt/books`. Turn it on in Kobalt's Settings > System; your Kobo restarts to apply it.
+- To show the Kobalt tab, turn on **Settings > System > Show Kobalt Library**. Tap **Open Library** to browse your books. You can still choose the default reader for My Books independently. To show only a private collection, put at least one readable book in `.adds/kobalt/books`. Remove the last readable book from this folder to see the normal shelf again.
 
-- Kobalt keeps its reader settings, bookmarks, highlights and notes in `.adds/kobalt/userdata/` on your Kobo. In integrated mode, it also tells Kobo's software where you are in each book, so the Home screen, your library and Kobo's sync show the right progress.
+- On supported Kobo Clara Colour and Libra Colour readers, select **Use grayscale across your Kobo** under **More > Settings > Manage Kobalt** or **Settings > System** in a book. Both menus list it under **System Integration**. The first time you turn it on, Kobalt asks you to confirm. Close the reader's Settings to apply changes you make in a book. Home, My Books, covers and menus also appear in black and white. You can turn the switch off in either menu to restore color. The physical color filter and its grain remain visible.
+
+- To find a setting, open **Settings** and tap the magnifying glass. Type a word from the name or description, such as `spacing`. Tap a result to go to its page. A line marks the setting so you can find it before you make a change.
+
+- In Kobalt Library, choose **More > Settings** to change reader preferences. Open a book to change settings for that book.
+
+- Kobalt keeps its reader settings, bookmarks, highlights and notes in `.adds/kobalt/userdata/` on your Kobo. For books in My Books, it also tells Kobo's software where you are, so the Home screen, your library and Kobo's sync show the right progress.
 
 ## What Kobalt cannot do
 
 - **Protected books.** Books with any kind of DRM open in Kobo's own reader instead. This includes protected Kobo store books and library loans. Kobalt contains nothing that can remove or work around DRM.
-- **Other formats.** PDFs, comics, previews and other formats that are not EPUB also open in Kobo's own reader. You see "Opening in built-in reader" when this happens.
+- **Other formats.** PDFs, comics and previews also open in Kobo's own reader. You see "Opening in built-in reader" when this happens.
 - **Highlights and notes in Kobo's cloud.** Kobalt keeps your bookmarks, highlights and notes on the device. They are not sent to Kobo or to a sync server, and they do not appear in Kobo's own reader.
 - **Firmware.** Kobalt needs a supported Kobo software version: 4.38 or later 4.x with the Qt 5 package, or 5.18 or later with the Qt 6 package. Check your version before you install.
 
@@ -51,9 +57,22 @@ Kobalt can sync in two ways:
 
 - KOSync is a free sync system that KOReader and other readers also use. Kobalt can use it for any book that does not come from your Kobo account.
 
-- To set it up, open **Settings → Sync** and sign in with your KOSync server, user name and password. Create the account on your server first; Kobalt does not create accounts. Kobalt does not store your password, only a key made from it.
+- Open **Settings → Sync** and sign in with your server address, username and password. Create the account on your server first.
+- Review your choices. Kobalt always syncs your reading position. CrossPoint Sync also supports highlights, notes and bookmarks. You can turn off annotation sync or sending the file name, title and authors before you confirm. Underlines sync as highlights. Pin icons and your choice of underline stay on this device. Kobalt warns you when a passage, note or bookmark name is too long to sync. You can still save it here. If you edit a note or bookmark name on two devices, Kobalt keeps both versions. Open **Settings → Sync → Review changes** to choose which one to keep.
+- Tap **Start syncing** to sync now, or **Finish later** to stay signed in with sync paused. In a manual mode, **Finish setup** saves your choices and waits for you to tap **Sync now**.
+- To change your choices later, open **Device and sync options**. To change servers or sign out, open **Account**.
 
-Open **Automatic sync** on the Sync page to choose when Kobalt syncs.
+Open **Settings → Sync → Sync mode** to choose how to sync.
+
+- **Automatic sync** follows your schedule.
+- **Fully manual** syncs when you tap the toolbar button or **Sync now**. Kobalt asks before moving you.
+- **Manual with smart sync** uses the same buttons. Like CrossPoint, Kobalt keeps the furthest position. It asks you to choose if it can't tell which position is further along.
+
+For example, you sync chapter 3 in Kobalt, then read to chapter 5 on another device and sync there. Tap **Sync now** in Kobalt and smart sync takes you to chapter 5. Read on to chapter 6 and tap again to send chapter 6 to the server.
+
+If you go back to reread chapter 3 and want to sync that earlier position, choose **Fully manual**. Smart sync would take you back to chapter 6.
+
+Select **Automatic sync**, then tap **Automatic sync settings** to change the schedule and choose whether Kobalt jumps ahead.
 
 - **While you read** sets how often Kobalt sends your progress as you read.
   - Choose every page, every minute, every 5, 15 or 30 minutes, every hour, or never. The default is every 15 minutes. Kobalt checks when you turn a page, so a book you leave open does not sync until you read on.
@@ -70,45 +89,60 @@ On a Kobo you also choose what happens while you read and Wi-Fi is off:
 
 - The sync when you open a book and the sync after you wake the device can also turn Wi-Fi on. See [Battery and Wi-Fi](#battery-and-wi-fi) for when Kobalt turns it off again.
 
-- If Kobalt cannot connect three times in a row, it stops trying until you wake the device or tap **Sync now**. If you turn automatic sync off, a sync button appears in the reading toolbar, and Kobalt syncs only when you tap it.
+- If Kobalt cannot connect three times in a row, it stops trying until you wake the device or tap **Sync now**.
 
-- KOSync receives only what it needs to find your place: an identifier for the book, your position, the percentage, and your device's name and identifier. It does not receive highlights, notes or reading time.
+- A progress update sends the book identifier, your position and percentage, and your device's name and identifier. **Send document metadata** adds the file name, title and authors. If you enable **Sync highlights, notes and bookmarks**, CrossPoint Sync also receives those items and their deletions. Kobalt does not send reading time.
 
 ## Battery and Wi-Fi
 
 - Wi-Fi uses a lot of battery on an e-reader. Kobo's software turns it on for syncs and downloads, and a few seconds after every wake, and turns it off again after a while.
 
+### Page numbers after a layout change
+
+Open **Settings → System → Power Savings → Hybrid engine pagination** to choose when Kobalt recalculates page numbers after you change the text settings or layout. You can keep reading while Kobalt shows estimated page numbers.
+
+- **Default** waits 15 seconds or until you turn a page, whichever comes first. Opening **Navigate** also ends the wait.
+- **Battery Efficient** waits until at least 60 seconds have passed and you have turned at least three pages.
+- **Quick** starts right away.
+
+If you try another layout, the wait starts again. This lets you compare fonts without recalculating the whole book after each change.
+
 ### When Wi-Fi goes off
 
 Kobo's software turns Wi-Fi off:
 
-- about 20 seconds after the device goes to sleep
+- about 20 seconds after the device goes to sleep if Wi-Fi is already on and Kobo permits shutdown
 - about 2 minutes after the last network activity, on Kobo software 5 and 6
 - on Kobo software 4, only when 15 minutes have also passed since Kobo's software last started or last opened a book in its own reader. Because of this, Wi-Fi can stay on for about 15 minutes after a sync.
+
+On supported versions of Kobo software 4, Kobalt asks Kobo to check again after two minutes without network activity if Bluetooth is off. This works while you read. Kobalt waits for a pause in touch input and leaves the decision to Kobo. Turning Wi-Fi off can briefly delay a tap.
+
+If Wi-Fi turns on after the device goes to sleep on Kobo software 4, Kobalt waits 20 seconds before asking Kobo to check whether it can turn Wi-Fi off. Kobalt leaves active syncs alone and cancels the check when the device wakes.
 
 ### When Kobalt turns Wi-Fi off
 
 - If Kobalt turned Wi-Fi on to sync with KOSync, it turns Wi-Fi off when that sync ends. This is also true when the sync fails, or when you tap **Cancel sync**, close the book or put the device to sleep during the sync.
-- If Wi-Fi was already on, a KOSync sync leaves it on. Kobalt turns it off only through the setting below; Kobo's own idle timeout can also turn it off.
+- If Wi-Fi was already on, a KOSync sync leaves it on. Kobo's idle timeout still applies.
 - **Sign in**, **Sync now** and the sync button in the toolbar leave Wi-Fi as it is.
 
 ### Smart Wi-Fi power saving
 
-Kobo builds currently hide Smart Wi-Fi power saving and keep it off. The following rules describe how the setting works when available.
+On supported Kobo devices with firmware 4, **Smart Wi-Fi power saving** is on by default. You can turn it off under **Settings → System → Power Savings**.
 
-- To save battery, Kobalt can turn Wi-Fi off as soon as you open a book.
+- To save battery, Kobalt can turn Wi-Fi off after the first page appears. It waits for one second without input so you can turn a page or open the menu immediately.
   - With **Smart Wi-Fi power saving** on, Kobalt also turns Wi-Fi off at once when the device goes to sleep, after the sleep sync if KOSync syncs at sleep. Without it, Kobo's software does this about 20 seconds later.
-  - You find this setting under **Settings → System → Power management**. It is off by default.
+  - If you turn Wi-Fi on in **Connections**, the power saver leaves it alone until you turn it off or close the book. Kobo's own timeouts still apply.
 
 - Kobalt turns Wi-Fi off only when nothing needs it.
   - Bluetooth is off. Kobalt leaves Wi-Fi alone while Bluetooth is on, or when it cannot tell.
   - The book is outside your Kobo account. Kobo's sync needs Wi-Fi to send your progress for books in your account.
   - When a book opens, automatic KOSync is off or you have yet to set up KOSync. At sleep, the sleep sync has already ended, so automatic KOSync does not keep Wi-Fi on.
   - Kobo's software is not syncing at that moment.
+  - If you enabled automatic update checks and today's check is due, Kobalt keeps an existing connection for the check after the first page appears.
 
-- Turning Wi-Fi off takes a moment, so Kobalt does it while the book is still opening, before you can turn a page, or while the device goes to sleep.
+- Kobo's software takes a moment to turn Wi-Fi off. A tap during that step can take longer to respond.
 
-- While a book is open, the same setting also keeps Kobo's software from turning Wi-Fi on by itself, for example a few seconds after you wake the device. The rules are the same as when a book opens. KOSync's own syncs, **Sync now**, Kobo's sync and the browser still turn Wi-Fi on when they need it.
+- When you wake the device, Kobalt skips Kobo's automatic Wi-Fi reconnect if it recognizes the request and the same rules as at book opening apply. Scheduled sync, **Sync now**, the store and the browser can still connect. While Kobalt Library or a local document is open, Kobalt can defer scheduled sync.
 
 ### Bluetooth
 

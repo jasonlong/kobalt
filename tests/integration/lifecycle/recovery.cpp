@@ -52,8 +52,14 @@ void ReaderLifecycleTests::automaticUpdateOnOpen_data()
     QTest::newRow("default-off") << false << true << QString() << 0;
     QTest::newRow("offline") << true << false << QString() << 0;
     QTest::newRow("already-checked") << true << true << QStringLiteral("2026-11-24") << 0;
+    QTest::newRow("trial-not-now") << true << true << QStringLiteral("2026-11-23") << 1;
     QTest::newRow("not-now") << true << true << QStringLiteral("2026-11-23") << 1;
     QTest::newRow("update-now") << true << true << QStringLiteral("2026-11-23") << 1;
+    QTest::newRow("viewer-not-now") << true << true << QStringLiteral("2026-11-23") << 1;
+    QTest::newRow("viewer-update-now") << true << true << QStringLiteral("2026-11-23") << 1;
+    QTest::newRow("viewer-error-first") << true << true << QStringLiteral("2026-11-23") << 1;
+    QTest::newRow("viewer-error-last") << true << true << QStringLiteral("2026-11-23") << 1;
+    QTest::newRow("viewer-suspended") << true << true << QStringLiteral("2026-11-23") << 1;
 }
 
 // Check that a connected reader only checks once a day after opt-in and never installs automatically.
@@ -64,6 +70,7 @@ void ReaderLifecycleTests::automaticUpdateOnOpen()
     QFETCH(QString, lastCheck);
     QFETCH(int, requests);
     const auto paths = testPaths();
+    const bool trial = QByteArray(QTest::currentDataTag()) == "trial-not-now";
     QJsonObject prefs{ { "update_channel", "nightly" },
                        { "last_automatic_update_check", lastCheck } };
     if (enabled)
@@ -72,9 +79,13 @@ void ReaderLifecycleTests::automaticUpdateOnOpen()
     ReaderFixture host(paths, testFonts, testPlaceholder);
     CloseHost cleanup{ host };
     std::function<void()> acceptTrial;
+    int shutdowns = 0;
     int checks = 0;
-    bool installed = false;
+    UpdateOffer pending;
+    int installs = 0;
+    bool suspended = false;
     host.configureServices = [&](ReaderHostServices &services) {
+        services.lifecycle.suspended = [&] { return suspended; };
         services.lifecycle.firstPagePainted = [&](std::function<void()> done) {
             acceptTrial = done;
         };
@@ -87,52 +98,113 @@ void ReaderLifecycleTests::automaticUpdateOnOpen()
         services.hardware.observeWifi = [&](QObject *, std::function<void(WifiStatus)> changed) {
             changed({ connected, connected, -1 });
         };
+        services.hardware.turnOffWifi = [&](QObject *, std::function<void(bool)> done) {
+            ++shutdowns;
+            done(connected);
+        };
+        services.integrations.otaTrial = trial;
         services.integrations.checkForUpdate = [&](UpdateChannel channel, UpdateCheckMode mode,
                                                    UpdateOffer offer) {
             ++checks;
-            QCOMPARE(channel, UpdateChannel::Nightly);
+            QCOMPARE(channel, trial ? UpdateChannel::Trial : UpdateChannel::Nightly);
             QCOMPARE(mode, UpdateCheckMode::Automatic);
-            offer("v1.2.3", [&] { installed = true; });
+            pending = std::move(offer);
         };
     };
     QSignalSpy opened(&host, &ReaderFixture::opened);
     host.open(textBook, nativeSize);
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
     QVERIFY(!acceptTrial);
+    bool presented = false;
+    host.window()->preparePresentation([&](bool ready) { presented = ready; });
+    QTRY_VERIFY(presented);
+    QCOMPARE(shutdowns, 0);
     Canvas canvas(host.window(), nativeSize);
     canvas.resize(900, 900);
     canvas.show();
     QVERIFY(QTest::qWaitForWindowExposed(&canvas));
     QTRY_VERIFY(acceptTrial);
     QCOMPARE(checks, 0);
+    QCOMPARE(shutdowns, 0);
+    const QByteArray scenario(QTest::currentDataTag());
+    const bool failWrite = scenario.startsWith("viewer-error-");
+    if (failWrite)
+        QVERIFY(storage::writeJson(paths.preferences(), { { "schema", 2 } }));
+    const auto restore = qScopeGuard([&] {
+        if (failWrite)
+            storage::writeJson(paths.preferences(), prefs);
+    });
     acceptTrial();
     if (!requests)
         QTRY_VERIFY(host.window()->findChild<QWidget *>("firstPagePainted"));
     QTRY_COMPARE(checks, requests);
     if (requests) {
-        QTRY_COMPARE(storage::readPreferences(paths.preferences())
-                             .object.value("last_automatic_update_check")
-                             .toString(),
-                     QStringLiteral("2026-11-24"));
-        auto *choice = host.window()->findChild<QWidget *>("automaticUpdateAvailable");
+        if (!failWrite) {
+            QTRY_COMPARE(storage::readPreferences(paths.preferences())
+                                 .object.value("last_automatic_update_check")
+                                 .toString(),
+                         QStringLiteral("2026-11-24"));
+        }
+        QVERIFY(pending);
+        ImageViewer *viewer = nullptr;
+        if (scenario.startsWith("viewer-")) {
+            viewer =
+                    dynamic_cast<ImageViewer *>(host.window()->findChild<QWidget *>("imageViewer"));
+            QVERIFY(viewer);
+            viewer->setGeometry(host.window()->rect());
+            viewer->open();
+            QVERIFY(viewer->isVisible());
+        }
+        const auto confirm = [&] {
+            return host.window()->findChild<QPushButton *>("settingsWriteErrorConfirm");
+        };
+        const auto dismissError = [&] {
+            QTRY_VERIFY(confirm() && confirm()->isVisible());
+            QVERIFY(click(canvas, confirm()));
+            QTRY_VERIFY(!confirm());
+            QCOMPARE(storage::readJson(paths.preferences()).value("schema").toInt(), 2);
+        };
+        if (scenario == "viewer-error-first")
+            QTRY_VERIFY(confirm() && confirm()->isVisible());
+        suspended = scenario == "viewer-suspended";
+        pending("v1.2.3", [&] { ++installs; });
+        QPointer<QWidget> choice = host.window()->findChild<QWidget *>("automaticUpdateAvailable");
+        if (suspended) {
+            suspended = false;
+            QVERIFY(!choice);
+            QCOMPARE(installs, 0);
+            QVERIFY(viewer && viewer->isVisible());
+            return;
+        }
+        if (scenario == "viewer-error-last")
+            dismissError();
         QVERIFY(choice && choice->isVisible());
-        QVERIFY(!installed);
-        const bool accept = QByteArray(QTest::currentDataTag()) == "update-now";
+        QCOMPARE(installs, 0);
+        const bool accept = scenario.endsWith("update-now");
         auto *action = choice->findChild<QPushButton *>(accept ? "updateNow" : "updateNotNow");
         QVERIFY(action);
-        action->click();
-        QCOMPARE(installed, accept);
+        QVERIFY(click(canvas, action));
+        QVERIFY(!choice || !choice->isVisible());
+        QCOMPARE(installs, int(accept));
         QCOMPARE(checks, 1);
-        QVERIFY(!choice->isVisible());
-        QVERIFY(storage::readPreferences(paths.preferences())
-                        .object.value("automatic_update_checks")
-                        .toBool());
+        if (scenario == "viewer-error-first")
+            dismissError();
+        if (viewer) {
+            QVERIFY(viewer->isVisible());
+            QCOMPARE(host.window()->focusWidget(), viewer);
+            viewer->closeImage();
+            QCOMPARE(installs, int(accept));
+        }
+        if (!failWrite)
+            QVERIFY(storage::readPreferences(paths.preferences())
+                            .object.value("automatic_update_checks")
+                            .toBool());
     } else {
-        QVERIFY(!installed);
+        QCOMPARE(installs, 0);
     }
 }
 
-// Checks that the profile-reset notice shows in the open reader with the backup folder and closes on confirm.
+// Checks that the profile-reset notice says in the open reader that the data is backed up and closes on confirm.
 void ReaderLifecycleTests::recoveryNoticeAfterFirstPage()
 {
     const auto paths = testPaths();
@@ -140,8 +212,13 @@ void ReaderLifecycleTests::recoveryNoticeAfterFirstPage()
     CloseHost cleanup{ host };
     storage::ProfileRecovery recovery;
     recovery.settings = true;
-    const auto startup = profileRecoveryNotice(recovery, ".adds/kobalt/backups");
+    const auto startup = profileRecoveryNotice(recovery);
     const auto message = startup.message;
+    storage::ProfileRecovery skipped;
+    skipped.importFailed = true;
+    const auto notImported = profileRecoveryNotice(skipped);
+    QCOMPARE(notImported.title, strings::get("recovery.import_title"));
+    QCOMPARE(notImported.message, strings::get("recovery.import"));
     host.configureServices = [startup](ReaderHostServices &services) {
         services.lifecycle.startupNotice = startup;
     };
@@ -156,7 +233,7 @@ void ReaderLifecycleTests::recoveryNoticeAfterFirstPage()
     QTRY_VERIFY((notice = host.window()->findChild<QWidget *>("recoveryNotice"))
                 && notice->isVisible());
     auto *text = host.window()->findChild<QLabel *>("recoveryNoticeMessage");
-    QVERIFY(text && text->text() == message && message.contains(".adds/kobalt/backups"));
+    QVERIFY(text && text->text() == message && message.contains(strings::get("recovery.backups")));
     auto *confirm = host.window()->findChild<QPushButton *>("recoveryNoticeConfirm");
     QVERIFY(confirm);
     confirm->click();
@@ -171,17 +248,40 @@ void ReaderLifecycleTests::benchmarkNoticeAfterRun()
                                      { "status", "failed" },
                                      { "reason", "the reader did not close" } });
     const QString folder = ".adds/kobalt/diagnostics";
-    const auto finished = benchmarkNotice({ completed, skipped }, true, folder);
-    QCOMPARE(finished.title, strings::get("benchmark.finished"));
-    QVERIFY(finished.message.contains(strings::get("benchmark.counts").arg(1).arg(1).arg(0))
+    const BenchmarkTitles titles(
+            qt::object({ { "success_title", "Validated" }, { "failure_title", "Not validated" } }));
+    const auto finished = benchmarkNotice({ completed, skipped }, true, folder, titles);
+    QCOMPARE(finished.title, titles.finished);
+    QVERIFY(finished.message.contains(strings::get("benchmark.timings").arg(1).arg(0).arg(1))
             && finished.message.contains(folder));
-    const auto aborted = benchmarkNotice({ completed, failed, skipped }, true, folder);
-    QCOMPARE(aborted.title, strings::get("benchmark.failed"));
+    // Checks are counted apart from the timings.
+    const auto check = qt::object(
+            { { "id", "check.search" }, { "kind", "check" }, { "status", "completed" } });
+    const auto validated = benchmarkNotice({ completed, check, check }, true, folder, titles);
+    QVERIFY(validated.message.contains(strings::get("benchmark.checks").arg(2).arg(0).arg(0))
+            && validated.message.contains(strings::get("benchmark.timings").arg(1).arg(0).arg(0)));
+    int started = 0;
+    const auto stopped =
+            benchmarkStoppedNotice("check.search", folder, titles, [&started] { ++started; });
+    QVERIFY(stopped.title == titles.failed && stopped.message.contains("check.search")
+            && stopped.message.contains(folder));
+    const auto between = benchmarkStoppedNotice("run", folder, titles, {});
+    QVERIFY(between.message.contains(strings::get("benchmark.stopped")));
+    const auto aborted = benchmarkNotice({ completed, failed, skipped }, true, folder, titles);
+    QCOMPARE(aborted.title, titles.failed);
+    // A scenario file without a title gets the general one.
+    QCOMPARE(benchmarkNotice({ failed }, true, folder, BenchmarkTitles(QJsonObject())).title,
+             strings::get("benchmark.failed"));
     QVERIFY(aborted.message.contains("book.close")
             && aborted.message.contains("the reader did not close")
             && aborted.message.contains(folder));
-    QCOMPARE(benchmarkNotice({ completed }, false, folder).title, strings::get("benchmark.failed"));
-    QCOMPARE(benchmarkNotice({}, true, folder).title, strings::get("benchmark.failed"));
+    QCOMPARE(benchmarkNotice({ completed }, false, folder, titles).title, titles.failed);
+    // Skipping every check validates nothing.
+    const auto skippedCheck =
+            qt::object({ { "id", "check.light" }, { "kind", "check" }, { "status", "skipped" } });
+    QCOMPARE(benchmarkNotice({ completed, skippedCheck }, true, folder, titles).title,
+             titles.failed);
+    QCOMPARE(benchmarkNotice({}, true, folder, titles).title, titles.failed);
 
     const auto paths = testPaths();
     ReaderFixture host(paths, testFonts, testPlaceholder);
@@ -207,6 +307,16 @@ void ReaderLifecycleTests::benchmarkNoticeAfterRun()
     QVERIFY(confirm);
     confirm->click();
     QTRY_VERIFY(!host.window()->findChild<QWidget *>("benchmarkNotice"));
+    // After a run that stopped, only the second button starts a new one.
+    for (const auto *button : { "benchmarkNoticeConfirm", "benchmarkNoticeAction" }) {
+        QVERIFY(host.window()->showNotice(stopped));
+        QCOMPARE(started, 0);
+        auto *choice = host.window()->findChild<QPushButton *>(button);
+        QVERIFY(choice && choice->isVisible());
+        choice->click();
+        QTRY_VERIFY(!host.window()->findChild<QWidget *>("benchmarkNotice"));
+    }
+    QCOMPARE(started, 1);
 }
 
 // Checks that activity saves wait for a batch without timers, save at once on low battery until charging, and cool down after a failure.

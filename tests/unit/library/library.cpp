@@ -6,6 +6,7 @@
 #include "library/scanner.h"
 #include "storage/record_writer.h"
 #include "storage/profile_database.h"
+#include "storage/reader_storage.h"
 #include "support/diagnostics.h"
 #include "support/main_thread.h"
 #include <QSqlQuery>
@@ -18,6 +19,7 @@
 #include <QImage>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <algorithm>
 #include <zlib.h>
 #include "check.h"
 
@@ -172,19 +174,411 @@ QStringList titles(const QVector<const Book *> &books)
         result.append(item->displayTitle());
     return result;
 }
+
+bool sameBook(const Book &a, const Book &b)
+{
+    return a.key == b.key && a.folder == b.folder && a.name == b.name && a.title == b.title
+            && a.author == b.author && a.cover == b.cover && a.series == b.series
+            && a.seriesIndex == b.seriesIndex && a.size == b.size && a.modified == b.modified
+            && a.added == b.added && a.opened == b.opened && a.metadata == b.metadata
+            && a.percent == b.percent && a.finished == b.finished && a.mark == b.mark
+            && a.hidden == b.hidden;
+}
+
+void checkFixedLibrary(const QTemporaryDir &root)
+{
+    const auto device = root.filePath("onboard");
+    const auto profile = root.filePath("kobo-profile");
+    const auto preferred = device + "/.adds/kobalt/books";
+    const auto outside = device + "/Shelf/one.epub";
+    const auto nested = preferred + "/Series/Vol 1/two.EPUB3";
+    const auto direct = preferred + "/three.epub";
+    const auto sample = epub("One", "", true, { 40, 60 });
+    write(outside, sample);
+    write(device + "/protected.epub", sample);
+    write(device + "/.adds/other/four.epub", sample);
+    write(device + "/.kobo/kepub/store-book.epub", sample);
+    write(device + "/.kobo/images/five.epub", sample);
+    write(device + "/.kobo-images/six.epub", sample);
+    write(device + "/.private/seven.epub", sample);
+    write(device + "/.Trashes/501/deleted.epub", sample);
+
+    std::atomic<bool> checkedOutside{ false }, pauseListing{ false }, excludeOutside{ false };
+    QSemaphore listing, resume;
+    LocalSource::Options options;
+    options.excluded = [&](const QString &path) {
+        if (path == outside && pauseListing.exchange(false)) {
+            listing.release();
+            require(resume.tryAcquire(1, 4000), "The global scan did not resume");
+        }
+        if (!path.startsWith(preferred + '/'))
+            checkedOutside.store(true);
+        return (path == outside && excludeOutside.load()) || path.endsWith("/protected.epub");
+    };
+    const auto source = std::make_shared<LocalSource>(options);
+    const auto scan = [&](Store &store, bool onOpen = false) {
+        checkedOutside.store(false);
+        store.scan(onOpen);
+        require(!store.index().books.contains(outside),
+                "The global book remained available while checking the private folder");
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (store.scanning() && elapsed.elapsed() < 10000)
+            QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 50);
+        require(!store.scanning(), "The fixed Library scan did not finish");
+    };
+    const auto checkNested = [&](Store &store) {
+        scan(store);
+        require(!checkedOutside.load(), "A dedicated Library also scanned the rest of the drive");
+        require(store.index().visibleCount() == 1 && store.index().books.contains(nested)
+                        && !store.index().books.contains(outside),
+                "The dedicated Library did not show only its nested EPUB3");
+    };
+
+    {
+        Store store(root.filePath("host-only-profile"), source);
+        store.setFixedFolder({ device, "Kobo" }, preferred);
+        qint64 lastRead = 100;
+        store.setHostCatalogue([&](const std::atomic_bool &) {
+            Scanner::HostBook shared;
+            shared.book.key = outside;
+            shared.book.nativeId = "shared-id";
+            shared.book.opened = lastRead;
+            return QVector<Scanner::HostBook>{ shared };
+        });
+        scan(store);
+        store.removeFromRecent(outside);
+        excludeOutside = true;
+        scan(store);
+        const auto retained = store.index().books.value(outside);
+        require(retained.nativeId == "shared-id" && !store.index().isRecent(retained)
+                        && store.index().settings.dismissedRecent.value(outside) == lastRead,
+                "Losing the local entry must not restore a dismissed catalogue book");
+        ++lastRead;
+        scan(store);
+        require(store.index().isRecent(store.index().books.value(outside)),
+                "A later catalogue opening must restore the host-only book");
+        excludeOutside = false;
+    }
+    {
+        Store store(profile, source);
+        store.setFixedFolder({ device, "Kobo" }, preferred);
+        scan(store);
+        require(checkedOutside.load() && store.index().visibleCount() == 1
+                        && store.index().books.contains(outside),
+                "The full Library missed a book or included a hidden or protected one");
+        store.setOpened(outside);
+        store.setProgress(outside, 38, false);
+        store.setMark(outside, Book::Mark::Finished);
+
+        // The native shelf is rebuilt from the host, including on a cached
+        // scan. An exact match shares one tile without replacing local state.
+        const auto providerKey = device + "/protected.epub";
+        const auto cover = device + "/host-cover.png";
+        QImage thumbnail(31, 44, QImage::Format_RGB32);
+        thumbnail.fill(Qt::black);
+        require(thumbnail.save(cover), "Write the host's recent cover");
+        bool enabled = true;
+        qint64 lastRead = 100;
+        store.setHostCatalogue([&](const std::atomic_bool &) {
+            Scanner::HostBook shared, provider;
+            shared.book.key = outside;
+            shared.book.nativeId = "shared-id";
+            shared.book.percent = 62;
+            shared.book.opened = lastRead;
+            shared.coverPath = cover;
+            provider.book.key = providerKey;
+            provider.book.nativeId = "provider-id";
+            provider.book.opened = enabled ? 0 : lastRead;
+            provider.allowSystemReader = true;
+            provider.supported = [&] { return enabled; };
+            return QVector<Scanner::HostBook>{ shared, provider };
+        });
+        scan(store);
+        const auto shared = store.index().books.value(outside);
+        require(store.index().visibleCount() == 2 && shared.nativeId == "shared-id"
+                        && shared.status() == Status::Reading && shared.percent == 62
+                        && store.coverPath(shared.cover) == cover
+                        && store.index().books.value(providerKey).nativeId == "provider-id",
+                "The host owns the shared tile's progress, cover and opening");
+        const auto revision = store.indexRevision();
+        store.setMark(outside, Book::Mark::Unread);
+        store.removeBook(outside);
+        require(store.indexRevision() == revision
+                        && sameBook(store.index().books.value(outside), shared),
+                "Stale Library actions edited a host-owned book");
+        Store::CheckedBooks recent;
+        bool ready = false;
+        store.checkRecentBooks({}, {}, 5, [&](const Store::CheckedBooks &books, bool) {
+            recent = books;
+            ready = true;
+        });
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!ready && elapsed.elapsed() < 5000)
+            QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 50);
+        require(ready && recent.size() == 1 && recent.first().first == outside
+                        && recent.first().second.size() == thumbnail.size(),
+                "Recent books must resolve a catalogue thumbnail on its worker");
+        store.removeFromRecent(outside);
+        const auto saved = Settings::fromJson(store.index().settings.json());
+        require(saved.dismissedRecent.value(outside) == lastRead,
+                "The native dismissal lost its opening time when saving settings");
+        scan(store);
+        require(!store.index().isRecent(store.index().books.value(outside)),
+                "A scan restored a dismissed native book without a new opening");
+        ++lastRead;
+        scan(store);
+        require(store.index().isRecent(store.index().books.value(outside)),
+                "Reopening a native book did not restore it to Recent books");
+        enabled = false;
+        scan(store);
+        require(store.index().visibleCount() == 1 && !store.index().books.contains(providerKey),
+                "Disabling a provider left an unavailable book on the shelf");
+        const auto *locked = store.index().recentBook(providerKey);
+        require(locked && locked->nativeId == "provider-id",
+                "A downloaded purchase must still be available through the system reader");
+        store.removeFromRecent(providerKey);
+        scan(store);
+        require(!store.index().recentBook(providerKey),
+                "A scan restored a dismissed purchase without a new opening");
+        ++lastRead;
+        scan(store);
+        require(store.index().recentBook(providerKey) && !store.index().books.contains(providerKey),
+                "Reopening a purchase restores only its Recent books entry");
+        store.setHostCatalogue({});
+        scan(store);
+        require(!store.index().recentBook(providerKey),
+                "A retired host catalogue left a stale system-reader choice");
+        require(store.coverPath(shared.cover).isEmpty(),
+                "A retired catalogue thumbnail must not resolve in Kobalt's cover cache");
+        require(store.index().books.value(outside).nativeId.isEmpty()
+                        && store.index().books.value(outside).percent == 38
+                        && store.index().books.value(outside).status() == Status::Finished,
+                "Removing the native catalogue changed Kobalt's saved book");
+
+        // A slow Nickel lookup must not keep the cached Library blank once
+        // Kobalt has ruled out a private collection.
+        pauseListing.store(true);
+        store.scan(true);
+        require(listing.tryAcquire(1, 4000), "The global scan did not reach the book");
+        QCoreApplication::processEvents();
+        const bool available = store.index().books.contains(outside);
+        resume.release();
+        store.finishScan();
+        require(available, "Cached books stayed hidden during the global scan");
+
+        write(preferred + "/notes.txt", sample);
+        write(preferred + "/.hidden.epub", sample);
+        write(preferred + "/.Trash/deleted.epub", sample);
+        write(preferred + "/protected.epub", sample);
+        write(preferred + "/broken.epub", "not a zip");
+        write(preferred + "/locked.epub",
+              epub("Locked", "", true, { 10, 10 }, { { "META-INF/license.lcpl", "{}" } }));
+        scan(store);
+        require(checkedOutside.load() && store.index().visibleCount() == 1
+                        && store.index().books.contains(outside),
+                "Hidden, unsupported, protected or unreadable books restricted the Library");
+
+        auto settings = store.index().settings;
+        settings.checkAtStart = false;
+        store.setSettings(settings);
+        write(nested, epub("Two", "", true, { 40, 60 }));
+        checkNested(store);
+    }
+    {
+        Store fresh(root.filePath("fresh-kobo-profile"), source);
+        fresh.setFixedFolder({ device, "Kobo" }, preferred);
+        checkNested(fresh);
+    }
+    {
+        Store reopened(profile, source);
+        reopened.setFixedFolder({ device, "Kobo" }, preferred);
+        require(!reopened.index().settings.checkAtStart && reopened.index().books.isEmpty(),
+                "The old collection was visible before the startup check");
+        checkNested(reopened);
+        const auto series = preferred + "/Series";
+        const auto access = QFile::permissions(series);
+        require(QFile::setPermissions(series, QFileDevice::ExeOwner), "Block the private series");
+        checkNested(reopened);
+        write(direct, epub("Three", "", true, { 40, 60 }));
+        scan(reopened, true);
+        require(QFile::setPermissions(series, access), "Restore the private series");
+        require(!checkedOutside.load() && reopened.index().visibleCount() == 2
+                        && reopened.index().books.contains(direct),
+                "The dedicated Library did not combine direct and nested books");
+        require(QFile::remove(direct), "Could not remove the direct book");
+        checkNested(reopened);
+        require(QFile::remove(nested), "Could not remove the last dedicated book");
+        QSemaphore catalogue;
+        reopened.setHostCatalogue([&](const std::atomic_bool &cancelled) {
+            catalogue.release();
+            while (!cancelled.load())
+                QThread::yieldCurrentThread();
+            return QVector<Scanner::HostBook>();
+        });
+        reopened.scan();
+        require(catalogue.tryAcquire(1, 4000), "The switch to the global catalogue did not start");
+        reopened.finishScan();
+        require(reopened.index().books.contains(nested)
+                        && !reopened.index().books.contains(outside),
+                "Cancelling the switch to the global catalogue changed the private shelf");
+        reopened.setHostCatalogue({});
+        scan(reopened, true);
+        const auto restored = reopened.index().books.value(outside);
+        require(checkedOutside.load() && reopened.index().visibleCount() == 1
+                        && !reopened.index().books.contains(nested)
+                        && restored.mark == Book::Mark::Finished && restored.percent == 38
+                        && restored.opened > 0,
+                "Removing the last dedicated book lost the original Library or its progress");
+        scan(reopened, true);
+        require(!checkedOutside.load() && reopened.index().books.contains(outside),
+                "A startup with checks disabled rescanned the global Library");
+        write(direct, epub("Private", "", true, { 40, 60 }));
+        scan(reopened, true);
+        require(!checkedOutside.load() && reopened.index().visibleCount() == 1
+                        && reopened.index().books.contains(direct),
+                "The global cache hid a new dedicated Library");
+        require(QDir().rename(device, device + "-offline"), "Could not detach the test Library");
+        scan(reopened);
+        require(reopened.index().books.contains(direct)
+                        && !reopened.index().books.contains(outside),
+                "A failed listing exposed cached books outside the dedicated Library");
+        require(QDir().rename(device + "-offline", device), "Could not reattach the test Library");
+    }
+}
 } // namespace
 
 // Checks the Library catalogue: reading books and covers, series, the saved index, folder scans and finished status.
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    {
+        QTemporaryDir root;
+        require(root.isValid(), "Cannot create a firmware Recent books profile");
+        Store store(root.path(), std::make_shared<LocalSource>());
+        const auto local = store.indexRevision();
+        store.nativeRecentBooksChanged();
+        require(store.indexRevision() == local, "Returning Home invalidated a local shelf");
+        Store::RecentSource source;
+        source.load = [](Index &, const QString &, const QString &, int, const std::atomic_bool &) {
+            return Store::CheckedBooks{};
+        };
+        store.setRecentSource(source);
+        const auto before = store.indexRevision();
+        store.nativeRecentBooksChanged();
+        require(store.indexRevision() != before, "A firmware Recent row survived a resume");
+    }
+    for (const auto *suffix : { ".mD", ".Markdown", ".EPUB3", ".kepub.epub", ".epub" }) {
+        Book entry;
+        entry.name = QStringLiteral("Chapter.1") + suffix;
+        require(entry.displayTitle() == "Chapter.1", "Strip the book suffix from fallback titles");
+    }
+
+    {
+        QTemporaryDir root;
+        require(root.isValid(), "Cannot create a Markdown Library");
+        const auto books = root.filePath("books");
+        const auto note = books + "/A small note.Md";
+        const auto list = books + "/nested/Groceries.markdown";
+        write(note, "# Hi");
+        write(list, "- Apples\n- Pears");
+        write(books + "/binary.md", QByteArray("x\0z", 3));
+        write(books + "/.hidden.md", "ignored");
+        write(books + "/other.txt", "ignored");
+        Store store(root.filePath("profile"), std::make_shared<LocalSource>());
+        require(store.addBook(note) && store.index().books.value(note).title == "A small note",
+                "Could not add a single Markdown document");
+        store.addFolder({ books, "Notes" });
+        store.scan(false);
+        QElapsedTimer timer;
+        timer.start();
+        while (store.scanning() && timer.elapsed() < 10000)
+            QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 50);
+        require(!store.scanning() && store.index().visibleCount() == 2
+                        && store.index().books.value(list).title == "Groceries"
+                        && store.index().books.value(list).cover.isEmpty(),
+                "A Library scan must list only the readable Markdown documents");
+    }
+
+    {
+        Index index;
+        const auto choices = [&] {
+            return titles(index.recentBooks("current", 5, [](const Book &) { return true; }));
+        };
+        require(choices().isEmpty(), "An empty Library had recent books");
+        for (int i = 1; i <= 6; ++i) {
+            const auto key = QString::number(i);
+            index.books.insert(key, book(key, key, {}, 10 - i, i));
+        }
+        index.books.insert("current", book("current", "Current", {}, 7, 7));
+        index.books.insert("new", book("new", "New", {}, 9));
+        index.books.insert("hidden", book("hidden", "Hidden", {}, 8, 8));
+        index.books["hidden"].hidden = true;
+        index.books.insert("unread", book("unread", "Unread", {}, 9, 9));
+        index.books["unread"].mark = Book::Mark::Unread;
+        require((choices() == QStringList{ "6", "5", "4", "3", "2" }),
+                "The five recent switch targets did not follow successful opens");
+        for (int capacity : { 3, 6 }) {
+            int checked = 0;
+            const auto row = index.recentBooks("current", capacity, [&](const Book &) {
+                ++checked;
+                return true;
+            });
+            require(row.size() == capacity && checked == capacity,
+                    "Recent books must check only enough files to fill the drawer");
+        }
+        QStringList probes;
+        const auto available = index.recentBooks("current", 5, [&](const Book &candidate) {
+            probes.append(candidate.key);
+            return candidate.key != "5";
+        });
+        require((titles(available) == QStringList{ "6", "4", "3", "2", "1" }),
+                "A missing recent file did not make room for an older book");
+        require((probes == QStringList{ "6", "5", "4", "3", "2", "1" }),
+                "Recent books checked the wrong files or order");
+        index.books["3"].opened = 10;
+        index.books["6"].finished = true;
+        require((choices() == QStringList{ "3", "6", "5", "4", "2" }),
+                "Reopening an older book did not promote it exactly once");
+        index.settings.hideFinished = true;
+        index.removeBook("5");
+        require((choices() == QStringList{ "3", "4", "2", "1" }),
+                "Recent books exposed removed or hidden finished books");
+    }
+
+    {
+        QTemporaryDir root;
+        require(root.isValid(), "Cannot create local recent books fixture");
+        Index index;
+        for (int i = 1; i <= 8; ++i) {
+            const auto title = QString::number(i);
+            const auto path = root.filePath(title + ".epub");
+            if (i == 8)
+                require(QDir().mkdir(path), "Cannot create a directory in place of a book");
+            else if (i != 6)
+                write(path, "File");
+            index.books.insert(path, book(path, title, {}, i, i));
+        }
+        LocalSource local;
+        int probes = 0;
+        const auto available = index.recentBooks({}, 5, [&](const Book &candidate) {
+            ++probes;
+            return local.canRead(candidate);
+        });
+        require((titles(available) == QStringList{ "7", "5", "4", "3", "2" } && probes == 7),
+                "Local recent books included a directory or missing file, or checked too many files");
+        require(!local.canRead(book("content://expired", {}, {}, 1, 1)),
+                "A local source assumed that a document URI was accessible");
+    }
 
     // The Android Library applies a passage only after its own provider copy.
     {
         kobalt::android::LibraryOpen pending;
-        const auto request = pending.begin("book-a", "/body/p[2]");
+        const auto request = pending.begin("book-a", "/body/p[2]", "edition-a");
         const auto match = pending.complete(request);
-        require(match.key == "book-a" && match.position == "/body/p[2]",
+        require(match.key == "book-a" && match.position == "/body/p[2]"
+                        && match.fingerprint == "edition-a",
                 "Matching provider result lost its passage");
         require(pending.complete(request).key.isEmpty(), "Provider result was delivered twice");
 
@@ -195,13 +589,13 @@ int main(int argc, char **argv)
         require(pending.complete(current).position == "/body/p[6]",
                 "An obsolete copy consumed the newer passage");
 
-        const auto cancelled = pending.begin("book-a", "/body/p[8]");
+        const auto cancelled = pending.begin("book-a", "/body/p[8]", "edition-a");
         pending.cancel();
         require(pending.complete(cancelled).key.isEmpty(),
                 "An external open left the cancelled provider request active");
         const auto ordinary = pending.begin("book-b", {});
         const auto book = pending.complete(ordinary);
-        require(book.key == "book-b" && book.position.isEmpty(),
+        require(book.key == "book-b" && book.position.isEmpty() && book.fingerprint.isEmpty(),
                 "An ordinary book open inherited a cancelled passage");
 
         const auto failed = pending.begin("book-a", "/body/p[10]");
@@ -261,13 +655,17 @@ int main(int argc, char **argv)
     QTemporaryDir root;
     require(root.isValid(), "No temporary folder");
     {
+        const auto directory = root.filePath("round-trip");
         Index index;
+        require(index.loadDatabase(directory) && index.books.isEmpty(),
+                "A missing index was not an empty library");
         index.addFolder({ "/books", "Books" });
         require(!index.addFolder({ "/books", "Renamed" })
                         && index.folders.first().label == "Renamed",
                 "Adding a known folder did not relabel it");
         auto first = book("/books/a.epub", "A", "Ann Author", 10, 20, true);
         first.folder = "/books";
+        first.name = "a.epub";
         first.size = 5;
         first.modified = 6;
         first.percent = 40;
@@ -284,10 +682,9 @@ int main(int argc, char **argv)
         index.settings.hideFinished = true;
         index.settings.coverSize = CoverSize::Small;
         index.settings.checkAtStart = false;
-        const auto path = root.filePath("library.json");
-        require(index.save(path), "The index was not saved");
+        require(index.saveDatabase(directory), "The index was not saved");
         Index loaded;
-        require(loaded.load(path), "The index was not loaded");
+        require(loaded.loadDatabase(directory), "The index was not loaded");
         const auto again = loaded.books.value(first.key);
         require(again.title == "A" && again.opened == 20 && again.percent == 40 && again.finished
                         && again.mark == Book::Mark::Unread && again.cover == "abc.png"
@@ -303,11 +700,9 @@ int main(int argc, char **argv)
                         && loaded.settings.coverSize == CoverSize::Small
                         && Settings{}.coverSize == CoverSize::Medium,
                 "Settings did not survive saving");
-        Index missing;
-        require(missing.load(root.filePath("none.json")) && missing.books.isEmpty(),
-                "A missing index was not an empty library");
-        write(root.filePath("broken.json"), "{");
-        require(!missing.load(root.filePath("broken.json")), "A damaged index was accepted");
+        const auto damaged = root.filePath("broken");
+        write(damaged + "/library.json", "{");
+        require(!Index{}.loadDatabase(damaged), "A damaged index was accepted");
 
         const QVector<Entry> listing{ { "/books/a.epub", "/books", "a.epub", 5, 6 },
                                       { "/books/new.epub", "/books", "new.epub", 1, 1 } };
@@ -323,11 +718,66 @@ int main(int argc, char **argv)
                 "A book read by an older metadata version was not read again");
         plan = loaded.plan("/books", { { "/books/a.epub", "/books", "a.epub", 5, 7 } });
         require(plan.read.size() == 1, "A changed book was not read again");
+        {
+            // Android can keep the document ID, size and timestamp after a rename.
+            Index documents;
+            auto document = first;
+            document.folder = "content://provider/tree/books";
+            document.key = "content://provider/document/1";
+            document.name = "Old.md";
+            documents.books.insert(document.key, document);
+            Entry entry{ document.key, document.folder, document.name, 5, 6 };
+            require(documents.plan(document.folder, { entry }).read.isEmpty(),
+                    "Unchanged document needs no metadata read");
+            entry.name = "New.md";
+            const auto renamed = documents.plan(document.folder, { entry });
+            require(renamed.read.size() == 1 && renamed.read.first().name == entry.name
+                            && renamed.removed.isEmpty(),
+                    "A renamed document kept the old Markdown title");
+        }
         plan = loaded.plan("/books", {});
         require(plan.removed == QStringList{ "/books/a.epub" },
                 "A deleted file stayed in the library");
         require(!plan.removed.contains(loose.key), "A book outside the folder was removed");
 
+        {
+            // Another chosen folder can contain some of the removed books.
+            auto shared = loaded;
+            shared.addFolder({ "/", "Everything" });
+            QStringList changed;
+            require(shared.removeFolder("/books", &changed).isEmpty()
+                            && shared.books.size() == loaded.books.size() && !changed.isEmpty(),
+                    "Removing a folder also removed books that another folder contains");
+            for (const auto &key : changed)
+                require(shared.books.value(key).folder == "/",
+                        "A book kept the folder that was removed");
+            // Only a selected hidden root can own books below it.
+            Index hidden;
+            const auto saved = root.filePath("hidden-child");
+            require(hidden.loadDatabase(saved), "Cannot create nested Library");
+            hidden.addFolder({ "/books", "Books" });
+            hidden.books.insert(first.key, first);
+            hidden.addFolder({ "/books/.private", "Private" });
+            auto inside = book("/books/.private/sub/b.epub", "B", "Ann Author", 12);
+            inside.folder = "/books/.private";
+            inside.cover = "private.png";
+            hidden.books.insert(inside.key, inside);
+            require(hidden.saveDatabase(saved), "Cannot save hidden folder");
+            require(hidden.removeFolder(inside.folder) == QStringList{ inside.cover }
+                            && !hidden.books.contains(inside.key)
+                            && hidden.books.contains(first.key),
+                    "A parent inherited books below a hidden folder");
+            Index reopened;
+            require(hidden.saveDatabase(saved) && reopened.loadDatabase(saved)
+                            && !reopened.books.contains(inside.key)
+                            && reopened.books.contains(first.key),
+                    "Removing the hidden folder did not survive a reload");
+            auto beside = loaded;
+            beside.addFolder({ "/book", "Similar name" });
+            beside.removeFolder("/books");
+            require(beside.books.size() < loaded.books.size(),
+                    "A folder with a similar name kept the books of a removed folder");
+        }
         require(loaded.removeFolder("/books") == QStringList{ "abc.png" },
                 "Removing a folder lost its covers");
         require(loaded.folders.isEmpty() && loaded.books.size() == 1,
@@ -352,25 +802,42 @@ int main(int argc, char **argv)
         hidden.hidden = true;
         index.books.insert(hidden.key, hidden);
 
-        auto opened = arrange(index, { Sort::Opened, false, {} });
+        auto opened = arrange(index, { Sort::Opened, Filter::All, {} });
         require(titles(opened)
                         == QStringList({ "Persuasion", "Dracula", "Emma", "Émile", "Book 10",
                                          "Book 9", "1984" }),
                 "Recently opened did not put opened books first, then the newest additions");
-        require(titles(arrange(index, { Sort::Title, false, {} }))
+        require(titles(arrange(index, { Sort::Title, Filter::All, {} }))
                         == QStringList({ "1984", "Book 9", "Book 10", "Dracula", "Émile", "Emma",
                                          "Persuasion" }),
                 "Titles did not sort with numbers and accents");
-        require(titles(arrange(index, { Sort::Author, false, {} }))
+        require(titles(arrange(index, { Sort::Author, Filter::All, {} }))
                         == QStringList({ "Emma", "Persuasion", "1984", "Émile", "Dracula", "Book 9",
                                          "Book 10" }),
                 "Authors did not sort by surname, with unknown authors last");
-        require(titles(arrange(index, { Sort::Opened, false, "emile" })) == QStringList{ "Émile" },
+        require(titles(arrange(index, { Sort::Opened, Filter::All, "emile" }))
+                        == QStringList{ "Émile" },
                 "Search did not ignore accents");
-        require(titles(arrange(index, { Sort::Opened, false, "AUSTEN" })).size() == 2,
+        require(titles(arrange(index, { Sort::Opened, Filter::All, "AUSTEN" })).size() == 2,
                 "Search did not match authors");
-        require(!titles(arrange(index, { Sort::Opened, true, {} })).contains("Emma"),
+        require(!titles(arrange(index, { Sort::Opened, Filter::HideFinished, {} }))
+                         .contains("Emma"),
                 "Hide finished kept a finished book");
+
+        auto home = index;
+        home.books["8"].opened = 400;
+        home.books["1"].opened = 500;
+        home.books["1"].mark = Book::Mark::Unread;
+        require(titles(arrange(home, { Sort::Opened, Filter::Reading, {} }))
+                        == QStringList({ "Persuasion", "Dracula" }),
+                "Home must keep only visible in-progress books in opened order");
+        require(titles(arrange(home, { Sort::Opened, Filter::Reading, "austen" }))
+                        == QStringList{ "Persuasion" },
+                "Home search included a finished book");
+        home.books["2"].mark = Book::Mark::Finished;
+        home.books["4"].mark = Book::Mark::Unread;
+        require(arrange(home, { Sort::Opened, Filter::Reading, {} }).isEmpty(),
+                "Home kept a book marked finished or unread");
 
         auto series = index;
         series.books["2"].series = "Austen";
@@ -378,10 +845,10 @@ int main(int argc, char **argv)
         series.books["3"].series = "Austen";
         series.books["3"].seriesIndex = 10;
         series.books["4"].series = "Gothic";
-        require(titles(arrange(series, { Sort::Series, false, {} })).mid(0, 3)
+        require(titles(arrange(series, { Sort::Series, Filter::All, {} })).mid(0, 3)
                         == QStringList({ "Persuasion", "Emma", "Dracula" }),
                 "Series did not sort by name, then by position");
-        require(titles(arrange(series, { Sort::Opened, false, "gothic" }))
+        require(titles(arrange(series, { Sort::Opened, Filter::All, "gothic" }))
                         == QStringList{ "Dracula" },
                 "Search did not match series");
 
@@ -414,36 +881,7 @@ int main(int argc, char **argv)
         require(!card.list({ folder, "SD" }, cardFiles, cancelled) && cardFiles.isEmpty(),
                 "An unmounted card directory was reported as a successful listing");
 
-        // Kobo's Standalone Mode walks Kobalt's books folder with its
-        // subfolders, but no other hidden folder, such as Nickel's store
-        // books in .kobo/kepub, and leaves out the books that the host
-        // excludes.
-        {
-            const auto device = root.filePath("onboard");
-            write(device + "/one.epub", epub("One", "", true));
-            write(device + "/.adds/kobalt/books/two.epub", epub("Two", "", true));
-            write(device + "/.adds/kobalt/three.epub", epub("Three", "", true));
-            write(device + "/.adds/other/four.epub", epub("Four", "", true));
-            write(device + "/.kobo/kepub/store-book.epub", epub("Store", "", true));
-            write(device + "/protected.epub", epub("Protected", "", true));
-            write(device + "/.kobo/images/five.epub", epub("Five", "", true));
-            write(device + "/.kobo-images/six.epub", epub("Six", "", true));
-            write(device + "/.private/seven.epub", epub("Seven", "", true));
-            write(device + "/.Trashes/501/deleted.epub", epub("Deleted", "", true));
-            write(device + "/.adds/kobalt/books/Series/eight.epub", epub("Eight", "", true));
-            LocalSource::Options options;
-            options.kept = { device + "/.adds/kobalt/books" };
-            options.excluded = [](const QString &path) { return path.endsWith("/protected.epub"); };
-            LocalSource kobo(options);
-            QVector<Entry> found;
-            require(kobo.list({ device, "Kobo" }, found, cancelled), "The device was not listed");
-            QStringList names;
-            for (const auto &entry : found)
-                names << entry.name;
-            names.sort();
-            const QStringList expected{ "eight.epub", "one.epub", "two.epub" };
-            require(names == expected, "Hidden folders or kept folders were listed wrongly");
-        }
+        checkFixedLibrary(root);
 
         Index index;
         index.addFolder({ folder, "Shelf" });
@@ -453,6 +891,8 @@ int main(int argc, char **argv)
         public:
             bool complete = true;
             bool lostDuringRead = false;
+            // A device error ends every read of this file early.
+            QString damagedRead;
 
             bool available(const QString &) const override { return !lostDuringRead; }
 
@@ -472,6 +912,12 @@ int main(int argc, char **argv)
                     auto empty = std::make_unique<QBuffer>();
                     empty->open(QIODevice::ReadOnly);
                     return empty;
+                }
+                if (!damagedRead.isEmpty() && entry.name == damagedRead) {
+                    auto part = std::make_unique<QBuffer>();
+                    part->setData(local.open(entry)->read(entry.size / 2));
+                    part->open(QIODevice::ReadOnly);
+                    return part;
                 }
                 return local.open(entry);
             }
@@ -507,6 +953,19 @@ int main(int argc, char **argv)
         read = 0;
         run();
         require(read == 0 && removed.isEmpty(), "A second scan read unchanged books again");
+        const auto sub = folder + "/sub";
+        // The scan visits sub before the alphabetically earlier sibling.
+        const auto sibling = folder + "/other/added.epub";
+        write(sibling, epub("Added", "", false));
+        const auto access = QFile::permissions(sub);
+        require(QFile::setPermissions(sub, QFileDevice::ExeOwner), "Block a subfolder listing");
+        run();
+        require(QFile::setPermissions(sub, access), "Restore subfolder access");
+        require(read == 1 && index.books.value(sibling).title == "Added" && removed.isEmpty(),
+                "A blocked subfolder prevented a sibling addition or removed books");
+        read = 0;
+        run();
+        require(read == 0 && removed.isEmpty(), "The restored subfolder changed the shelf");
         write(folder + "/one.epub", epub("One revised", "First Author", true));
         write(folder + "/new.epub", epub("New", "Second Author", false));
         source->lostDuringRead = true;
@@ -515,9 +974,19 @@ int main(int argc, char **argv)
                 "A failed card read replaced catalog metadata");
         source->lostDuringRead = false;
         run();
-        require(read == 2 && index.visibleCount() == 3
+        require(read == 2 && index.visibleCount() == 4
                         && index.books.value(one.key).title == "One revised",
                 "Reinserting the card did not retry both books");
+        read = 0;
+        write(folder + "/three.epub", epub("Three", "", true));
+        source->damagedRead = "three.epub";
+        run();
+        require(read == 0 && !index.books.contains(folder + "/three.epub"),
+                "A book that could not be read to its end was saved as unreadable");
+        source->damagedRead.clear();
+        run();
+        require(read == 1 && index.books.value(folder + "/three.epub").title == "Three",
+                "A book did not return after a read error");
         read = 0;
         QFile::remove(folder + "/sub/two.EPUB");
         source->complete = false;
@@ -527,6 +996,63 @@ int main(int argc, char **argv)
         run();
         require(removed.size() == 1 && removed.first().endsWith("two.EPUB"),
                 "A deleted book was not reported");
+    }
+    // Cancel during the first fallback read after metadata inspection fails.
+    {
+        struct InterruptedSource final : Source
+        {
+            const std::atomic<bool> *stop = nullptr;
+            QSemaphore reading;
+            int opens = 0, chunks = 0;
+
+            bool list(const Folder &folder, QVector<Entry> &files,
+                      const std::atomic<bool> &cancelled) override
+            {
+                stop = &cancelled;
+                files.append({ "/books/broken.epub", folder.key, "broken.epub", 131072, 1 });
+                return true;
+            }
+
+            std::unique_ptr<QIODevice> open(const Entry &) override
+            {
+                if (++opens == 1) {
+                    auto empty = std::make_unique<QBuffer>();
+                    empty->open(QIODevice::ReadOnly);
+                    return empty;
+                }
+
+                struct Buffer final : QBuffer
+                {
+                    explicit Buffer(InterruptedSource &source) : source(source) { }
+
+                    InterruptedSource &source;
+
+                    qint64 readData(char *data, qint64 length) override
+                    {
+                        if (++source.chunks == 1) {
+                            source.reading.release();
+                            while (!source.stop->load())
+                                QThread::yieldCurrentThread();
+                        }
+                        return QBuffer::readData(data, length);
+                    }
+                };
+
+                auto input = std::make_unique<Buffer>(*this);
+                input->setData(QByteArray(131072, 'x'));
+                input->open(QIODevice::ReadOnly);
+                return input;
+            }
+        };
+
+        auto source = std::make_shared<InterruptedSource>();
+        Scanner scanner(source, root.filePath("covers"));
+        bool published = false;
+        scanner.read = [&](const Book &) { published = true; };
+        scanner.start({}, { { "/books", "Books" } });
+        require(source->reading.tryAcquire(1, 5000), "Fallback read did not start");
+        scanner.finish();
+        require(source->chunks == 1 && !published, "Cancelled scan read on or hid the book");
     }
     // An in-flight scan must not put back a folder the user removed.
     {
@@ -588,6 +1114,30 @@ int main(int argc, char **argv)
                 "A removed book with a leading FEFF returned");
     }
     {
+        const auto directory = root.filePath("oversized-library-fields");
+        write(directory + "/library.json", R"({"schema":1,"folders":[],"books":[
+            {"key":"book","size":1e40,"modified":-1e40,"added":77,"opened":9223372036854775808.0}]})");
+        Index index;
+        require(index.loadDatabase(directory) && index.books.size() == 1,
+                "A damaged timestamp prevented Library import");
+        const auto imported = index.books.value("book");
+        require(imported.size == 0 && imported.modified == 0 && imported.added == 77
+                        && imported.opened == 0 && imported.status() == Status::New,
+                "Invalid Library numbers changed valid fields during import");
+        require(kobalt::storage::profileTransaction(
+                        directory,
+                        [](QSqlDatabase &db) {
+                            return QSqlQuery(db).exec(
+                                    "UPDATE library_books SET size=-1e40,modified=123,added=1e40,opened=-1e40");
+                        })
+                        && index.loadDatabase(directory),
+                "A damaged timestamp prevented Library reopening");
+        const auto reopened = index.books.value("book");
+        require(reopened.size == 0 && reopened.modified == 123 && reopened.added == 0
+                        && reopened.opened == 0 && reopened.status() == Status::New,
+                "Invalid Library numbers changed valid fields on reopening");
+    }
+    {
         const auto directory = root.filePath("stored-library-fields");
         Index index;
         require(index.loadDatabase(directory), "Could not open the Library row fixture");
@@ -623,18 +1173,18 @@ int main(int argc, char **argv)
     }
     {
         const auto directory = root.filePath("book-batch");
-        Index legacy;
-        auto first = book("a", "First", "", 11);
-        auto last = book("z", "Last", "Author", 22, 33, true);
+        const auto first = book("a", "First", "", 11);
+        const auto last = book("z", "Last", "Author", 22, 33, true);
         const auto removed = book("old", "Removed", "Other", 44);
-        for (const auto &entry : { first, last, removed })
-            legacy.books.insert(entry.key, entry);
-        require(QDir().mkpath(directory) && legacy.save(directory + "/library.json"),
-                "Could not create the legacy Library batch");
+        write(directory + "/library.json", R"({"schema":1,"folders":[],"books":[
+            {"key":"a","name":"a.epub","title":"First","added":11},
+            {"key":"old","name":"old.epub","title":"Removed","author":"Other","added":44},
+            {"key":"z","name":"z.epub","title":"Last","author":"Author","added":22,
+             "opened":33,"finished":true}]})");
         Index index;
         require(index.loadDatabase(directory) && index.books.size() == 3
-                        && index.books.value(first.key).json() == first.json()
-                        && index.books.value(last.key).json() == last.json(),
+                        && sameBook(index.books.value(first.key), first)
+                        && sameBook(index.books.value(last.key), last),
                 "Import reused another book's values");
         index.removeBook(removed.key);
         index.books[first.key].title = "Changed first";
@@ -650,8 +1200,8 @@ int main(int argc, char **argv)
         Index saved;
         require(!index.saveDatabase(directory) && saved.loadDatabase(directory)
                         && saved.books.size() == 3 && saved.books.contains(removed.key)
-                        && saved.books.value(first.key).json() == first.json()
-                        && saved.books.value(last.key).json() == last.json(),
+                        && sameBook(saved.books.value(first.key), first)
+                        && sameBook(saved.books.value(last.key), last),
                 "A failed book write committed part of the batch");
         require(kobalt::storage::profileTransaction(directory,
                                                     [](QSqlDatabase &db) {
@@ -661,10 +1211,93 @@ int main(int argc, char **argv)
                 "Could not clear the Library write failure");
         require(index.saveDatabase(directory) && saved.loadDatabase(directory)
                         && saved.books.size() == 2 && !saved.books.contains(removed.key)
-                        && saved.books.value(first.key).json()
-                                == index.books.value(first.key).json()
-                        && saved.books.value(last.key).json() == index.books.value(last.key).json(),
+                        && sameBook(saved.books.value(first.key), index.books.value(first.key))
+                        && sameBook(saved.books.value(last.key), index.books.value(last.key)),
                 "Retry lost a book change or restored a removed book");
+    }
+    {
+        // The settings file has a size limit. Books removed from Recent share it.
+        const auto directory = root.filePath("full-settings");
+        Index index;
+        require(index.loadDatabase(directory), "Could not create the catalogue");
+        for (int i = 0; i < 400; ++i) {
+            const auto key = QString("/books/a folder with a long name/book %1.epub").arg(i);
+            index.books.insert(key, book(key, "Read", "Author", 1, 1000 + i));
+            index.dismissRecent(key);
+        }
+        require(index.saveDatabase(directory), "Removing many recent books stopped every save");
+        Index saved;
+        require(saved.loadDatabase(directory)
+                        && !saved.isRecent(index.books.value(
+                                "/books/a folder with a long name/book 399.epub")),
+                "The last book removed from Recent came back");
+        CatalogueChanges changes;
+        const auto added = book("/books/new.epub", "New", "Author", 2);
+        changes.books.insert(added.key, added);
+        changes.settingsChanged = true;
+        for (int i = 0; i < 400; ++i)
+            changes.settings.dismissedRecent.insert(
+                    QString("/books/%1/%1/book %2.epub").arg(QString(180, 'x')).arg(i), 0);
+        require(!changes.saveDatabase(directory), "Oversized Library settings unexpectedly saved");
+        require(saved.loadDatabase(directory) && saved.books.contains(added.key)
+                        && saved.settings.dismissedRecent == index.settings.dismissedRecent,
+                "A failed Library settings save lost a new book or changed the old settings");
+    }
+    {
+        const auto directory = root.filePath("bound-fields");
+        const auto path = directory + "/reader-settings.json";
+        write(path, R"({"schema":1,"library":{"extra":42,"view":"future","sort":"future",
+                    "cover_size":"future"}})");
+        Index index;
+        require(index.loadDatabase(directory) && index.settings.view == View::Grid
+                        && index.settings.sort == Sort::Opened
+                        && index.settings.coverSize == CoverSize::Medium
+                        && index.settings.checkAtStart && !index.settings.hideFinished,
+                "Unknown preferences did not use Library defaults");
+        const auto text = QChar(0xfeff) + QString("é") + QChar(0) + "tail";
+        auto entry = book(text + "key", text + "title", text + "author", 123, 456, true);
+        entry.folder = text + "folder";
+        entry.cover = text + "cover";
+        entry.series = text + "series";
+        entry.seriesIndex = 2.5;
+        entry.size = 4500000000LL;
+        entry.modified = 987;
+        entry.metadata = 4;
+        entry.percent = 59;
+        entry.mark = Book::Mark::Finished;
+        entry.hidden = true;
+        index.addFolder({ entry.folder, "Shelf" });
+        index.books.insert(entry.key, entry);
+        Book empty;
+        empty.key = "empty";
+        empty.seriesIndex = -1;
+        index.books.insert(empty.key, empty);
+        index.settings.view = View::Home;
+        index.settings.sort = Sort::Series;
+        index.settings.coverSize = CoverSize::Large;
+        require(index.saveDatabase(directory), "Could not write Library fields");
+        empty.seriesIndex = 0;
+        Index saved;
+        require(saved.loadDatabase(directory) && sameBook(saved.books.value(entry.key), entry)
+                        && sameBook(saved.books.value(empty.key), empty)
+                        && saved.settings.view == View::Home && saved.settings.sort == Sort::Series
+                        && saved.settings.coverSize == CoverSize::Large
+                        && kobalt::storage::readJson(path)
+                                        .value("library")
+                                        .toObject()
+                                        .value("extra")
+                                        .toInt()
+                                == 42,
+                "Binding changed Library fields or unknown preferences");
+        require(kobalt::storage::profileTransaction(
+                        directory,
+                        [](QSqlDatabase &db) {
+                            return QSqlQuery(db).exec(
+                                    "CREATE TEMP TRIGGER reject_repeat BEFORE INSERT ON library_books "
+                                    "BEGIN SELECT RAISE(ABORT,'unchanged book'); END");
+                        })
+                        && saved.saveDatabase(directory),
+                "The second set of bindings did not match the stored row");
     }
     {
         const auto folder = root.filePath("folder-writes");
@@ -746,6 +1379,32 @@ int main(int argc, char **argv)
                         && saved.books.value("last").percent == 42
                         && saved.books.value("unrelated").title == "New title",
                 "Retry lost an incremental Library edit or rewrote an unrelated book");
+    }
+    {
+        const auto history = root.filePath("dismissed-recent");
+        Index seed;
+        require(seed.loadDatabase(history), "Could not open Recent books fixture");
+        seed.books.insert("first", book("first", "First", "", 1));
+        require(seed.saveDatabase(history), "Could not seed Recent books");
+        {
+            Store shelf(history, std::make_shared<LocalSource>());
+            shelf.setOpened("first");
+            shelf.setProgress("first", 38, false);
+            const auto prior = shelf.index().books.value("first").opened;
+            shelf.removeFromRecent("first");
+            shelf.setSettings(Settings{});
+            shelf.save();
+            Index saved;
+            require(saved.loadDatabase(history), "Could not read the Recent books setting");
+            const auto removed = saved.books.value("first");
+            require(!saved.isRecent(removed) && removed.opened == prior && removed.percent == 38
+                            && removed.status() == Status::Reading && !removed.hidden,
+                    "Removing from Recent books changed the Library or lost progress");
+            shelf.setOpened("first");
+            shelf.save();
+            require(saved.loadDatabase(history) && saved.isRecent(saved.books.value("first")),
+                    "Opening the book again did not restore it to Recent books");
+        }
     }
     // A slow profile writer must not hold up input when the Library save timer fires.
     {
@@ -918,13 +1577,118 @@ int main(int argc, char **argv)
         }
         Store reopened(folder, std::make_shared<LocalSource>());
         require(reopened.index().books.size() == 1, "The store did not save its books");
-        QFile::remove(bookPath);
+        // A book on a USB stick that is not connected waits for its return.
+        const auto single = QFileInfo(bookPath).absoluteFilePath();
+        const auto original = reopened.index().books.value(single);
+        const auto stick = folder + "/disconnected.epub";
+        int updates = 0;
+        reopened.changed = [&](Store::Change change) { updates += change == Store::Change::Books; };
+        require(QFile::rename(bookPath, stick), "Disconnect the book");
         reopened.scan();
-        require(reopened.index().books.isEmpty(),
-                "A single book whose file is gone stayed in the library");
+        const auto away = reopened.index().books.value(single);
+        require(away.unavailable && away.opened == original.opened && away.cover == original.cover
+                        && updates == 1,
+                "A single book whose file is gone did not stay in the library as unavailable");
+        reopened.scan();
+        require(updates == 1, "An unchanged scan updated the library view");
+        require(QFile::rename(stick, bookPath), "Connect the book");
+        reopened.scan();
+        require(!reopened.index().books.value(single).unavailable && updates == 2,
+                "A single book whose file came back stayed unavailable");
+        reopened.changed = {};
         const auto progress = savedProgress(
                 QJsonObject{ { "percent", 42 }, { "finished_position", "/body/p[3]" } });
         require(progress.percent == 42 && progress.finished, "Saved reader progress was not read");
+    }
+    // QMap yields key order, so permute the fields assigned to those keys.
+    for (const auto sort : { Sort::Title, Sort::Author, Sort::Series }) {
+        const QStringList expected{ "٢", "10", "a" };
+        int permutation[]{ 0, 1, 2 };
+        do {
+            Index index;
+            for (int i = 0; i < 3; ++i) {
+                const auto name = expected[permutation[i]];
+                const auto key = QString::number(i);
+                auto item = book(key, sort == Sort::Title ? name : key, name, 1);
+                item.series = name;
+                index.books.insert(item.key, item);
+            }
+            QStringList ordered;
+            for (const auto *item : arrange(index, { sort, Filter::All, {} }))
+                ordered.append(item->author);
+            require(ordered == expected,
+                    "Mixed decimal digits and letters changed order with input order");
+        } while (std::next_permutation(permutation, permutation + 3));
+    }
+    {
+        Index index;
+        auto first = book("a", "٠۲", "Ann ٢", 1);
+        auto second = book("b", "2", "Ann 02", 1);
+        first.series = "٠2";
+        first.seriesIndex = 3;
+        second.series = "2";
+        second.seriesIndex = 1;
+        index.books.insert(first.key, first);
+        index.books.insert(second.key, second);
+        for (const auto sort : { Sort::Title, Sort::Author })
+            require(titles(arrange(index, { sort, Filter::All, {} })) == (QStringList{ "٠۲", "2" }),
+                    "Equal numbers did not fall back to the book key");
+        require(titles(arrange(index, { Sort::Series, Filter::All, {} }))
+                        == (QStringList{ "2", "٠۲" }),
+                "Equal series numbers did not fall back to series position");
+        require(titles(arrange(index, { Sort::Title, Filter::All, "۲" })) == QStringList{ "٠۲" },
+                "Numeric sorting changed search or display text");
+        index.books["a"].title = QStringLiteral("\U000104A2"); // Osmanya digit two
+        index.books["b"].title = "10";
+        require(arrange(index, { Sort::Title, Filter::All, {} }).first()->key == "a",
+                "A decimal digit outside the BMP sorted after ten");
+        index.books["a"].title = QStringLiteral("Book ٠\U000104A2３");
+        index.books["b"].title = "Book 10";
+        require(arrange(index, { Sort::Title, Filter::All, {} }).first()->key == "b",
+                "A number written in three scripts was split into separate runs");
+    }
+    {
+        Index index;
+        auto one = book("a", "Volume 0002B", "Jane Brontë", 1);
+        auto two = book("b", "Volume 2A", "Jane Bronte", 1);
+        auto missing = book("c", "Volume 001", {}, 1);
+        one.series = "Saga 02";
+        two.series = "Sága 2";
+        for (const auto &item : { one, two, missing })
+            index.books.insert(item.key, item);
+        for (auto sort : { Sort::Opened, Sort::Added, Sort::Title })
+            require(titles(arrange(index, { sort, Filter::All, {} }))
+                            == (QStringList{ missing.title, two.title, one.title }),
+                    "A numeric tie hid the title suffix");
+        for (auto sort : { Sort::Author, Sort::Series })
+            require(titles(arrange(index, { sort, Filter::All, {} }))
+                            == (QStringList{ two.title, one.title, missing.title }),
+                    "Author or series ties changed the order of titles or missing metadata");
+
+        index.books["a"].author = "Mary Adams";
+        index.books["b"].series = "Saga 10";
+        for (auto sort : { Sort::Author, Sort::Series })
+            require(arrange(index, { sort, Filter::All, {} }).first()->key == one.key,
+                    "A metadata change left an outdated sort key");
+
+        // A combining mark alone folds to nothing but still counts as a supplied name.
+        index.books["b"].series = index.books["b"].author = QStringLiteral("\u0301");
+        for (auto sort : { Sort::Author, Sort::Series })
+            require(arrange(index, { sort, Filter::All, {} }).first()->key == two.key,
+                    "A supplied name was sorted as missing after folding");
+    }
+    {
+        Index index;
+        for (const auto &item :
+             { book("a", "C", {}, 5, 2), book("b", "B", {}, 5, 2), book("c", "A", {}, 5, 1),
+               book("d", "Z", {}, 4, 2), book("e", "Page 11", {}, 1), book("f", "Page 2", {}, 1) })
+            index.books.insert(item.key, item);
+        require(titles(arrange(index, { Sort::Opened, Filter::All, {} }))
+                        == (QStringList{ "B", "C", "Z", "A", "Page 2", "Page 11" }),
+                "An opening tie mixed addition dates or lost a title");
+        require(titles(arrange(index, { Sort::Added, Filter::All, {} }))
+                        == (QStringList{ "A", "B", "C", "Z", "Page 2", "Page 11" }),
+                "An addition tie used opening dates instead of titles");
     }
     std::puts("library checks passed");
     return 0;

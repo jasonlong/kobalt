@@ -1,6 +1,8 @@
+#include "ui/controls/panel.h"
+#include "ui/controls/labels/interface_label.h"
 #include "render/page_content.h"
 #include "image_viewer.h"
-#include "ui/controls/buttons.h"
+#include "ui/controls/buttons/cell_button.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
 #include "platform/api/display_refresh.h"
@@ -121,6 +123,10 @@ protected:
                                   Qt::AlignCenter);
             return;
         }
+        const bool moving = mouseDown || !contacts.isEmpty() || wheelActive;
+        platform::prepareImagePaint(this, painter,
+                                    moving ? platform::ImageSurface::ViewerGesture
+                                           : platform::ImageSurface::Illustration);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         const QSizeF shown = image.size() * scale(presentedZoom);
         const QPointF top = QRectF(rect()).center() + presentedOffset
@@ -173,10 +179,12 @@ protected:
 
     void wheelEvent(QWheelEvent *event) override
     {
+        event->accept();
+        if (!event->angleDelta().y())
+            return;
         wheelActive = true;
         zoomBy(event->angleDelta().y() > 0 ? 1.25 : .8);
         wheelTimer.start();
-        event->accept();
     }
 
     bool event(QEvent *event) override

@@ -181,12 +181,28 @@ void ReaderLifecycleTests::exactRotationLock()
     QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 30000);
     rotation.start(Qt::PortraitOrientation);
     QCOMPARE(shown, Qt::InvertedPortraitOrientation);
+    QJsonObject presentation;
+    initializeDiagnostics(testPaths().directory + "/diagnostics", false);
+    pauseDiagnostics(false);
+    const auto restore = qScopeGuard([] {
+        setDiagnosticObserver({});
+        pauseDiagnostics(true);
+    });
+    setDiagnosticObserver([&](const QJsonObject &event) {
+        if (event.value("event") == QLatin1String("reader-orientation-show"))
+            presentation = event;
+    });
     auto *window = host.window();
     Canvas canvas(window, nativeSize);
     canvas.resize(900, 900);
     canvas.show();
     QVERIFY(QTest::qWaitForWindowExposed(&canvas));
     QTRY_VERIFY(window->readyForPresentation());
+    QCOMPARE(presentation.value("orientation").toInt(), int(Qt::PortraitOrientation));
+    QCOMPARE(presentation.value("shown_orientation").toInt(),
+             int(shownOrientation(QGuiApplication::primaryScreen())));
+    QCOMPARE(presentation.value("width").toInt(), window->width());
+    QCOMPARE(presentation.value("height").toInt(), window->height());
     QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
     QVERIFY(click(canvas, window->findChild<QPushButton *>("navigationLayout")));
     auto *portrait = window->findChild<QPushButton *>("orientation1");
@@ -230,6 +246,7 @@ void ReaderLifecycleTests::exactRotationLock()
 
     QVERIFY(click(canvas, window->findChild<QPushButton *>("navigationLayout")));
     QTRY_VERIFY(!lock->isVisible());
+    QTRY_VERIFY(!window->pendingStorageSave());
     const auto savedRotation = storage::readJson(testPaths().preferences());
     QCOMPARE(savedRotation.value("locked_orientation").toInt(),
              int(Qt::InvertedPortraitOrientation));
@@ -260,6 +277,7 @@ void ReaderLifecycleTests::exactRotationLock()
     QTRY_VERIFY(!lock->isVisible());
     QVERIFY(clickAt(canvas, QPoint(nativeSize.width() / 2, nativeSize.height() / 2)));
     QTRY_COMPARE(shown, Qt::LandscapeOrientation);
+    QTRY_VERIFY(!window->pendingStorageSave());
     const auto unlocked = storage::readJson(testPaths().preferences());
     QCOMPARE(unlocked.value("locked_orientation").toInt(-1), int(Qt::PrimaryOrientation));
     QVERIFY(unlocked.value("auto_rotate").toBool());

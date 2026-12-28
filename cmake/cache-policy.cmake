@@ -1,6 +1,6 @@
 # Parsed-book compatibility is explicit, not a fingerprint of build inputs.
 # Retain the beta 7 policy token so compatible updates can reuse its caches.
-# Bump documentCacheFormat for incompatible parser/preprocessing changes.
+# Change only the affected parser's format in document_cache.h.
 set(layout_policy "849b421de582bf6b89f84263eab8e27dabd97cc0a8cfc807504f170a6ac35b2a")
 
 # Increment for layout/metrics changes not covered by CREngine's formatting
@@ -45,7 +45,25 @@ set(layout_policy "849b421de582bf6b89f84263eab8e27dabd97cc0a8cfc807504f170a6ac35
 # Version 38: keep non-linear sections with nested footnote asides in one flow and adjacent non-linear spine items separate.
 # Version 39: include lists and block quotes in Gutenberg page notes.
 # Version 40: rebuild page spacing maps for floated opening letters in spans.
-set(rendering_version 40)
+# Version 41: repaginate drop caps with the selected reading font.
+# Version 42: repaginate tall table rows with staggered lines.
+# Version 43: repaginate vertical text with centered punctuation, Chinese exclamation or question marks, or fonts without vertical metrics.
+# Version 44: repaginate vertical text with upright symbols, letters or private characters, combining marks, tate-chu-yoko,
+# emphasis marks, ruby, superscript, list markers, or Latin text next to punctuation. Repaginate books that mix
+# vertical and horizontal chapters, text with Bopomofo tones or Hangul letters, and horizontal text with variation selectors.
+# Repaginate vertical text with the default margins of paragraphs, headings, quotes or lists. Balance full vertical pages.
+# Version 45: repaginate text with emoji.
+# Version 46: repaginate blocks, tables, table cells, floats and inline blocks that cross the writing mode around them,
+# and vertical text with images, tables, floats or initial-letter.
+# Version 47: repaginate blocks with a page note or a page break that cross the writing mode around them, tall table rows
+# with such blocks, and slices of chapters without a writing mode.
+# Version 48: repaginate vertical text with inline blocks or floats, and tall table rows with centered cells
+# or with blocks that cross the writing mode.
+# Version 49: repaginate forced page breaks above negative margins, and slices after blocks taller than their text.
+# Version 50: repaginate multi-page inline boxes, lines that fit only a repeated hyphen
+# and MathML operators without italic correction. The parsed book remains valid.
+# Version 51: repaginate boxes without text, such as a plate, below a forced page break.
+set(rendering_version 51)
 file(GLOB cache_patterns CONFIGURE_DEPENDS
     "${KOBALT_ROOT}/assets/hyph/*.pattern" "${KOBALT_ROOT}/assets/hyph/*.khg")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${cache_patterns})

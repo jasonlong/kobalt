@@ -19,9 +19,11 @@ import android.database.Cursor;
 import android.database.ContentObserver;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.Build;
 import android.view.View;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.KeyCharacterMap;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -29,9 +31,7 @@ import android.view.WindowInsetsAnimation;
 import android.widget.Toast;
 import org.qtproject.qt.android.bindings.QtActivity;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
@@ -63,7 +63,6 @@ public class KobaltActivity extends QtActivity {
     private static final int PICK_FOLDER = 42;
     private static final int PICK_RESOURCE_FOLDER = 50;
     private native void prepareDictionaries(String directory);
-    private static final long MAX_BOOK_BYTES = 128L * 1024 * 1024;
     private final ExecutorService importer = Executors.newSingleThreadExecutor();
     private final PickerDelivery picker = new PickerDelivery();
     private BooxDevice boox;
@@ -78,7 +77,23 @@ public class KobaltActivity extends QtActivity {
     private final ExecutorService lightWriter = Executors.newSingleThreadExecutor();
     private BooxRefresh booxRefresh;
     private boolean resumed;
+    private boolean presented, pageVisible;
+    private int readingMinutes;
+    private final Handler timeoutHandler = new Handler(Looper.getMainLooper());
+    private final ReadingTimeout timeout = new ReadingTimeout(new ReadingTimeout.Window() {
+        public long now() { return SystemClock.uptimeMillis(); }
+        public void schedule(Runnable expiry, long delay) { timeoutHandler.postDelayed(expiry, delay); }
+        public void cancel(Runnable expiry) { timeoutHandler.removeCallbacks(expiry); }
+        public void keepScreenOn(boolean keep) {
+            // Evaluation runs have their own permanent flag, including in the Library.
+            if (getPackageName().equals("com.nicoverbruggen.kobalt.eval")) return;
+            if (keep) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    });
     private boolean reading = false, libraryDark = false;
+    private boolean fullscreenPage;
+    private boolean restoringLibrary;
     private volatile boolean readingGeometryReady = false;
     private volatile boolean libraryGeometryReady = false;
     private volatile long libraryContentSize;
@@ -88,6 +103,10 @@ public class KobaltActivity extends QtActivity {
 
     // Qt checks the generation again when its queued open reaches the reader.
     public boolean currentBookRequest(long generation) { return picker.current(generation); }
+    public boolean finishBookRequest(long generation, boolean accept) {
+        return picker.finishBook(generation, accept);
+    }
+    public boolean cancelPendingImport() { return picker.cancelImport(); }
     public void supersedeBookRequest() { picker.beginBook(); }
     private native boolean turnPage(int direction, int volumeKey);
     private int volumeButtons;
@@ -101,12 +120,40 @@ public class KobaltActivity extends QtActivity {
         super.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
     }
 
+    private void updateReadingTimeout() {
+        timeout.update(resumed, presented, pageVisible, readingMinutes);
+    }
+
+    public void setReadingTimeout(int minutes) {
+        runOnUiThread(() -> { readingMinutes = minutes; updateReadingTimeout(); });
+    }
+
+    public void setReadingPageVisible(boolean visible) {
+        runOnUiThread(() -> { pageVisible = visible; updateReadingTimeout(); });
+    }
+
+    // Fullscreen begins under the loader. Wait for the actual reader handoff.
+    public void readerPresented() { presented = true; updateReadingTimeout(); }
+    public void readerRetired() { presented = false; updateReadingTimeout(); }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() != MotionEvent.ACTION_CANCEL) timeout.input();
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) timeout.input();
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        final boolean firstPress = event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0;
+        if (firstPress) timeout.input();
         final int key = event.getKeyCode();
         final boolean next = key == KeyEvent.KEYCODE_VOLUME_DOWN || key == KeyEvent.KEYCODE_PAGE_DOWN;
         final boolean previous = key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_PAGE_UP;
         if (next || previous) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            if (firstPress) {
                 if (picker.ready() && turnPage(next ? 1 : -1, key == KeyEvent.KEYCODE_VOLUME_UP ? 1
                         : key == KeyEvent.KEYCODE_VOLUME_DOWN ? 2 : 0)) {
                     pageKeys.add(key);
@@ -150,6 +197,8 @@ public class KobaltActivity extends QtActivity {
         }
         booxRefresh = new BooxRefresh();
         super.onCreate(state);
+        if (getPackageName().equals("com.nicoverbruggen.kobalt.eval"))
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         brightnessObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
             @Override public void onChange(boolean selfChange) { readSystemBrightness(); }
         };
@@ -174,7 +223,8 @@ public class KobaltActivity extends QtActivity {
                     return insets;
                 }
                 @Override public void onEnd(WindowInsetsAnimation animation) {
-                    barAnimations.remove(animation);
+                    if (barAnimations.remove(animation) && barAnimations.isEmpty() && restoringLibrary)
+                        decor.requestApplyInsets();
                 }
             });
         }
@@ -185,6 +235,18 @@ public class KobaltActivity extends QtActivity {
             // Publish actual activity bounds once ready and whenever they change.
             final int width = decor.getWidth(), height = decor.getHeight();
             if (booxRefresh != null) booxRefresh.publish(decor, resumed && hasWindowFocus());
+            if (Build.VERSION.SDK_INT < 30 && reading) {
+                // Qt can reapply LAYOUT_STABLE after the first fullscreen frame.
+                // Do not reflow an accepted page turn around the hidden bars.
+                int flags = decor.getSystemUiVisibility();
+                int corrected = legacyReadingFlags(flags);
+                if (corrected != flags) {
+                    readingGeometryReady = false;
+                    decor.setSystemUiVisibility(corrected);
+                    decor.requestApplyInsets();
+                    return true;
+                }
+            }
             WindowInsets insets = decor.getRootWindowInsets();
             boolean hidden = false;
             boolean libraryBarsVisible = false;
@@ -214,6 +276,8 @@ public class KobaltActivity extends QtActivity {
                 libraryBarsVisible = Build.VERSION.SDK_INT >= 30
                     ? insets.isVisible(WindowInsets.Type.statusBars()) : !hidden;
                 if (Build.VERSION.SDK_INT >= 30) {
+                    if (restoringLibrary && barAnimations.isEmpty() && !insets.isVisible(WindowInsets.Type.ime()))
+                        restoreLibraryBars(insets, decor);
                     android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                     left = safe.left; top = safe.top; right = safe.right; bottom = safe.bottom;
                 } else {
@@ -228,7 +292,15 @@ public class KobaltActivity extends QtActivity {
                     }
                 }
             }
-            if (picker.ready() && width > 0 && height > 0 && (width != surfaceWidth || height != surfaceHeight
+            // The navigation bar can appear before the keyboard and outlast it,
+            // even if the editor opens and closes between two draws. Only ignore
+            // that bar over an already fullscreen page, never on a new surface.
+            final boolean samePage = reading && width == surfaceWidth && height == surfaceHeight;
+            final boolean keyboardOverBook = Build.VERSION.SDK_INT >= 30 && samePage && insets != null
+                && (insets.isVisible(WindowInsets.Type.ime())
+                    || (fullscreenPage && !hidden && !libraryBarsVisible && !isInMultiWindowMode()));
+            if (!keyboardOverBook) fullscreenPage = reading && hidden;
+            if (picker.ready() && !keyboardOverBook && width > 0 && height > 0 && (width != surfaceWidth || height != surfaceHeight
                     || left != surfaceLeft || top != surfaceTop || right != surfaceRight || bottom != surfaceBottom
                     || corner != surfaceCorner)) {
                 surfaceWidth = width; surfaceHeight = height;
@@ -258,6 +330,7 @@ public class KobaltActivity extends QtActivity {
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
+        timeout.focus(focus);
         if (!focus) { pageKeys.clear(); if (booxRefresh != null) booxRefresh.cancel(); }
         if (focus) {
             immersive();
@@ -270,6 +343,39 @@ public class KobaltActivity extends QtActivity {
             }
         }
     }
+    static int legacyReadingFlags(int flags) {
+        int hidden = View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+        return (flags & hidden) == hidden ? flags & ~View.SYSTEM_UI_FLAG_LAYOUT_STABLE : flags;
+    }
+
+    private static final int LIGHT_BARS = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+
+    static boolean libraryBarsNeedRestore(boolean bothVisible, int behavior, int appearance, boolean dark) {
+        return !bothVisible || behavior == WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                || (appearance & LIGHT_BARS) != (dark ? 0 : LIGHT_BARS);
+    }
+
+    // Qt can reapply fullscreen or change icon contrast during rotation.
+    // Retry once after layout. Never wait for a gesture bar to become visible.
+    private void restoreLibraryBars(WindowInsets insets, View decor) {
+        WindowInsetsController controller = getWindow().getInsetsController();
+        if (controller == null) return;
+        restoringLibrary = false;
+        boolean bothVisible = insets.isVisible(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+        if (libraryBarsNeedRestore(bothVisible, controller.getSystemBarsBehavior(),
+                controller.getSystemBarsAppearance(), libraryDark)) {
+            showLibraryBars(controller);
+            decor.requestApplyInsets();
+        }
+    }
+
+    private void showLibraryBars(WindowInsetsController controller) {
+        controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_DEFAULT);
+        controller.show(WindowInsets.Type.systemBars());
+        controller.setSystemBarsAppearance(libraryDark ? 0 : LIGHT_BARS, LIGHT_BARS);
+    }
+
     private void immersive() {
         applyScreenBrightness();
         applyScreenWarmth();
@@ -277,14 +383,10 @@ public class KobaltActivity extends QtActivity {
             getWindow().setDecorFitsSystemWindows(false);
             WindowInsetsController controller = getWindow().getInsetsController();
             if (controller != null) {
-                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                if (reading) controller.hide(WindowInsets.Type.systemBars());
-                else {
-                    controller.show(WindowInsets.Type.systemBars());
-                    int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                    controller.setSystemBarsAppearance(libraryDark ? 0 : lightBars, lightBars);
-                }
+                if (reading) {
+                    controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.systemBars());
+                } else showLibraryBars(controller);
             }
         } else {
             // LAYOUT_STABLE retains bar insets even after the bars hide on Android 9/10.
@@ -299,8 +401,18 @@ public class KobaltActivity extends QtActivity {
     public void readerLibraryDark(boolean dark) {
         runOnUiThread(() -> { libraryDark = dark; if (!reading) immersive(); });
     }
-    public void showStartup() { runOnUiThread(() -> { readingGeometryReady = false; libraryGeometryReady = false; reading = false; immersive(); }); }
-    public void showReading() { runOnUiThread(() -> { readingGeometryReady = false; libraryGeometryReady = false; reading = true; immersive(); }); }
+    public void showStartup() { setReadingMode(false); }
+    public void showReading() { setReadingMode(true); }
+    private void setReadingMode(boolean active) {
+        runOnUiThread(() -> {
+            readingGeometryReady = false;
+            libraryGeometryReady = false;
+            restoringLibrary = !active && reading && Build.VERSION.SDK_INT >= 30;
+            reading = active;
+            immersive();
+            if (restoringLibrary) getWindow().getDecorView().requestApplyInsets();
+        });
+    }
     public boolean readerGeometryReady() { return readingGeometryReady; }
     public boolean libraryGeometryReady() { return libraryGeometryReady; }
     public long libraryContentSize() { return libraryContentSize; }
@@ -320,10 +432,12 @@ public class KobaltActivity extends QtActivity {
         applyScreenBrightness();
         applyScreenWarmth();
         resumed = true;
+        updateReadingTimeout();
         KosyncWork.setActive(this, true);
     }
     @Override protected void onPause() {
         resumed = false;
+        updateReadingTimeout();
         KosyncWork.setActive(this, false);
         if (booxRefresh != null) booxRefresh.cancel();
         super.onPause();
@@ -375,7 +489,10 @@ public class KobaltActivity extends QtActivity {
     public void chooseBook() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("application/epub+zip");
+        intent.setType("*/*");
+        // Some document providers label Markdown as plain text. Check the suffix on import.
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                "application/epub+zip", "text/markdown", "text/x-markdown", "text/plain" });
         try { startActivityForResult(intent, PICK_BOOK); }
         catch (android.content.ActivityNotFoundException error) { toast("No document picker is installed."); }
     }
@@ -417,6 +534,26 @@ public class KobaltActivity extends QtActivity {
         if (kind < 0 || kind >= UserFolders.KINDS.length) return "";
         return getSharedPreferences("user-folders", MODE_PRIVATE).getString(UserFolders.KINDS[kind] + "-label", "");
     }
+    static java.util.List<UserFolders.Entry> listResourceFolder(Cursor cursor, Function<String, String> documentUri,
+            BiFunction<Cursor, String, Object> extra) throws java.io.IOException {
+        if (!completeListing(cursor, extra)) throw new java.io.IOException("Cannot read the selected folder");
+        ArrayList<UserFolders.Entry> entries = new ArrayList<>();
+        while (entries.size() < 2049 && cursor.moveToNext()) entries.add(new UserFolders.Entry(cursor.getString(0),
+                documentUri.apply(cursor.getString(1)), DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2)),
+                cursor.isNull(3) ? -1 : cursor.getLong(3), cursor.isNull(4) ? 0 : cursor.getLong(4)));
+        return entries;
+    }
+
+    private static Object folderExtra(Cursor cursor, String key) {
+        Bundle extras = cursor.getExtras();
+        return DocumentsContract.EXTRA_LOADING.equals(key) ? extras.getBoolean(key) : extras.getString(key);
+    }
+
+    private static boolean completeListing(Cursor cursor, BiFunction<Cursor, String, Object> extra) {
+        return cursor != null && !Boolean.TRUE.equals(extra.apply(cursor, DocumentsContract.EXTRA_LOADING))
+                && extra.apply(cursor, DocumentsContract.EXTRA_ERROR) == null;
+    }
+
     // Called on the reader opening worker after the previous reader has retired.
     public boolean refreshUserFolders() {
         boolean fontsChanged = false;
@@ -427,18 +564,14 @@ public class KobaltActivity extends QtActivity {
                 String id = DocumentsContract.isTreeUri(document) && !key.contains("/document/")
                         ? DocumentsContract.getTreeDocumentId(document) : DocumentsContract.getDocumentId(document);
                 Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(document, id);
-                java.util.List<UserFolders.Entry> entries = new java.util.ArrayList<>();
                 try (Cursor cursor = getContentResolver().query(children, new String[] {
                         DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                         DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE,
                         DocumentsContract.Document.COLUMN_LAST_MODIFIED }, null, null, null)) {
-                    if (cursor == null) throw new java.io.IOException("Cannot read the selected folder");
-                    while (entries.size() < 2049 && cursor.moveToNext()) entries.add(new UserFolders.Entry(cursor.getString(0),
-                            DocumentsContract.buildDocumentUriUsingTree(document, cursor.getString(1)).toString(),
-                            DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2)),
-                            cursor.isNull(3) ? -1 : cursor.getLong(3), cursor.isNull(4) ? 0 : cursor.getLong(4)));
+                    return listResourceFolder(cursor,
+                            child -> DocumentsContract.buildDocumentUriUsingTree(document, child).toString(),
+                            KobaltActivity::folderExtra);
                 }
-                return entries;
             }
             public InputStream open(String key) throws java.io.IOException {
                 return getContentResolver().openInputStream(Uri.parse(key));
@@ -459,7 +592,7 @@ public class KobaltActivity extends QtActivity {
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (code == ApkUpdate.ALLOW_INSTALL) updates.install(false);
-        if (code == PICK_BOOK && result == RESULT_OK && data != null) importBook(data.getData());
+        if (code == PICK_BOOK && result == RESULT_OK && data != null) importBook(data);
         if (code >= PICK_RESOURCE_FOLDER && code < PICK_RESOURCE_FOLDER + UserFolders.KINDS.length
                 && result == RESULT_OK && data != null && data.getData() != null) {
             Uri tree = data.getData();
@@ -520,7 +653,7 @@ public class KobaltActivity extends QtActivity {
         }
     }
     // Called from the library's scan thread. Returns name, document URI, size
-    // and modification time for every EPUB below the folder, or null when the
+    // and modification time for every book below the folder, or null when the
     // folder cannot be read. Hidden folders are skipped.
     public String[] listLibraryFolder(String treeUri) {
         try {
@@ -533,11 +666,7 @@ public class KobaltActivity extends QtActivity {
                     id -> resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id),
                             columns, null, null, null),
                     id -> DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(),
-                    (cursor, key) -> {
-                        Bundle extras = cursor.getExtras();
-                        return DocumentsContract.EXTRA_LOADING.equals(key)
-                                ? extras.getBoolean(key) : extras.getString(key);
-                    });
+                    KobaltActivity::folderExtra);
         } catch (Exception error) {
             return null;
         }
@@ -555,14 +684,16 @@ public class KobaltActivity extends QtActivity {
                 // A partial listing must not delete books that were not reached.
                 if (visited++ == 20000) return null;
                 try (Cursor cursor = query.apply(folders.removeFirst())) {
-                    if (cursor == null
-                            || Boolean.TRUE.equals(extra.apply(cursor, DocumentsContract.EXTRA_LOADING))
-                            || extra.apply(cursor, DocumentsContract.EXTRA_ERROR) != null) return null;
+                    if (!completeListing(cursor, extra)) return null;
                     while (cursor.moveToNext()) {
                         String id = cursor.getString(0), name = cursor.getString(1), type = cursor.getString(2);
-                        if (id == null || name == null || name.startsWith(".")) continue;
+                        // Hidden entries need no ID. Skipping an unknown or visible book could delete its Library row.
+                        if (name == null || name.isEmpty()) return null;
+                        if (name.startsWith(".")) continue;
+                        // Without a type we cannot tell whether this row has children.
+                        if (id == null || id.isEmpty() || type == null || type.isEmpty()) return null;
                         if (DocumentsContract.Document.MIME_TYPE_DIR.equals(type)) { folders.add(id); continue; }
-                        if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".epub")) continue;
+                        if (LibraryFiles.extension(name).isEmpty()) continue;
                         found.add(documentUri.apply(id));
                         found.add(name);
                         found.add(Long.toString(cursor.isNull(3) ? 0 : cursor.getLong(3)));
@@ -587,49 +718,37 @@ public class KobaltActivity extends QtActivity {
     public String syncFilename(String path) {
         return getSharedPreferences("book-filenames", MODE_PRIVATE).getString(path, "");
     }
-    private void rememberSyncFilename(Uri uri, String path) {
+    private String documentName(Uri uri) {
         try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                String name = cursor.getString(0);
-                if (name != null && !name.isEmpty())
-                    getSharedPreferences("book-filenames", MODE_PRIVATE).edit().putString(path, name).apply();
-            }
+            if (cursor != null && cursor.moveToFirst()) return cursor.getString(0);
         } catch (Exception error) {
             // Providers may omit names. Binary matching still works without one.
         }
+        return null;
+    }
+    static void rememberImportFilename(SharedPreferences.Editor editor, String path, String name) {
+        // A reimport can reuse a private path even when the new provider has no filename.
+        if (name == null || name.isEmpty()) editor.remove(path).apply();
+        else editor.putString(path, name).apply();
+    }
+    static boolean stageLibraryFilename(PickerDelivery picker, long generation,
+            SharedPreferences.Editor editor, String path, String name) {
+        // A folder path identifies the same document. A failed name query must not erase its last name.
+        return picker.stageLibraryBook(generation, () -> {
+            if (name != null && !name.isEmpty()) editor.putString(path, name).apply();
+        });
     }
     // Copies a library book to the reader's cache path, unless the copy there
     // is current, then opens it. Only the open book is kept in the cache.
     public void openLibraryBook(String uri, String destination, long size, long modified, long request) {
         final long generation = picker.beginBook();
         importer.execute(() -> {
-            File target = new File(destination);
-            File temporary = null;
             try {
-                File folder = target.getParentFile();
-                if (folder == null || (!folder.isDirectory() && !folder.mkdirs())) throw new java.io.IOException("Cannot create the book cache");
-                if (modified <= 0 || !target.isFile() || target.length() != size || target.lastModified() != modified) {
-                    temporary = File.createTempFile("library-", ".part", folder);
-                    try (InputStream input = getContentResolver().openInputStream(Uri.parse(uri));
-                         FileOutputStream output = new FileOutputStream(temporary)) {
-                        if (input == null) throw new java.io.IOException("Cannot read this book");
-                        byte[] buffer = new byte[65536];
-                        int count;
-                        while ((count = input.read(buffer)) != -1) {
-                            if (!picker.current(generation)) return;
-                            output.write(buffer, 0, count);
-                        }
-                        output.getFD().sync();
-                    }
-                    // Publish the provider timestamp with the copy. A replacement can have an older date.
-                    temporary.setLastModified(Math.max(0L, modified));
-                    if (!temporary.renameTo(target)) throw new java.io.IOException("Cannot save this book");
-                }
-                rememberSyncFilename(Uri.parse(uri), destination);
-                File[] others = folder.listFiles();
-                if (others != null)
-                    for (File other : others)
-                        if (!other.equals(target) && other.getName().endsWith(".epub")) other.delete();
+                Uri document = Uri.parse(uri);
+                if (!LibraryFiles.cache(new File(destination), size, modified,
+                        () -> getContentResolver().openInputStream(document), () -> picker.current(generation))) return;
+                if (!stageLibraryFilename(picker, generation, getSharedPreferences("book-filenames", MODE_PRIVATE).edit(),
+                        destination, documentName(document))) return;
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     picker.book(generation, () -> openBook(destination, request, generation));
@@ -637,75 +756,66 @@ public class KobaltActivity extends QtActivity {
             } catch (Exception error) {
                 runOnUiThread(() -> {
                     if (!picker.current(generation) || isDestroyed()) return;
-                    toast("Could not open EPUB: " + error.getMessage());
+                    toast("Could not open book. " + error.getMessage());
                     // An empty path returns the library from its loading view.
                     if (picker.ready()) openBook("", request, generation);
                 });
-            } finally {
-                if (temporary != null) temporary.delete();
             }
         });
     }
     private void receive(Intent intent) {
-        if (isBookIntent(intent)) importBook(intent.getData());
+        if (isBookIntent(intent)) importBook(intent);
     }
     private void toast(String message) {
         runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
     }
-    private void importBook(Uri uri) {
+    private void importBook(Intent intent) {
+        Uri uri = intent.getData();
+        String intentType = intent.getType();
         if (uri == null || !"content".equals(uri.getScheme())) {
-            toast("Open an EPUB through Android's document picker.");
+            toast("Open a book through Android's document picker.");
             return;
         }
-        final long generation = picker.beginBook();
+        final long generation = picker.beginImport();
         importer.execute(() -> {
-            File temporary = null;
+            if (!picker.current(generation)) return;
             try {
-                File books = new File(getFilesDir(), "books");
-                if (!books.isDirectory() && !books.mkdirs()) throw new java.io.IOException("Cannot create book storage");
-                temporary = File.createTempFile("import-", ".part", books);
-                MessageDigest hash = MessageDigest.getInstance("SHA-256");
-                try (InputStream input = getContentResolver().openInputStream(uri);
-                     FileOutputStream output = new FileOutputStream(temporary)) {
-                    if (input == null) throw new java.io.IOException("Cannot read this document");
-                    byte[] buffer = new byte[65536];
-                    long total = 0;
-                    int count;
-                    while ((count = input.read(buffer)) != -1) {
-                        if (!picker.current(generation)) return;
-                        total += count;
-                        if (total > MAX_BOOK_BYTES) throw new java.io.IOException("EPUB exceeds the 128 MiB import limit");
-                        output.write(buffer, 0, count);
-                        hash.update(buffer, 0, count);
-                    }
-                    if (total == 0) throw new java.io.IOException("This document is empty");
-                    output.getFD().sync();
+                String name = documentName(uri);
+                String type = LibraryFiles.extension(name).isEmpty()
+                        ? PickerDelivery.label(null, () -> getContentResolver().getType(uri)) : null;
+                // Load preferences on the importer. Qt only publishes the prepared
+                // edit in memory, leaving the disk write to Android's apply().
+                SharedPreferences.Editor editor = getSharedPreferences("book-filenames", MODE_PRIVATE).edit();
+                LibraryFiles.Import copy = LibraryFiles.importBook(new File(getFilesDir(), "books"), name,
+                        type, intentType,
+                        () -> getContentResolver().openInputStream(uri), () -> picker.current(generation));
+                if (copy == null) return;
+                final String path = copy.file.getAbsolutePath();
+                if (!picker.stageImport(generation, () -> rememberImportFilename(editor, path, name),
+                        () -> importer.execute(copy::discard))) {
+                    copy.discard();
+                    return;
                 }
-                StringBuilder key = new StringBuilder();
-                for (byte value : hash.digest()) key.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-                File destination = new File(books, key + ".epub");
-                if (!destination.exists() && !temporary.renameTo(destination)) throw new java.io.IOException("Cannot save this document");
-                final String path = destination.getAbsolutePath();
-                rememberSyncFilename(uri, path);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     picker.book(generation, () -> openBook(path, 0, generation));
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
-                    if (picker.current(generation) && !isDestroyed()) toast("Could not open EPUB: " + error.getMessage());
+                    if (!picker.current(generation) || isDestroyed()) return;
+                    toast("Could not open book. " + error.getMessage());
+                    picker.book(generation, () -> openBook("", 0, generation));
                 });
-            } finally {
-                if (temporary != null) temporary.delete();
             }
         });
     }
     public void exitReader() { finishAndRemoveTask(); }
     @Override protected void onDestroy() {
+        readerRetired();
         picker.destroy();
         if (brightnessObserver != null) getContentResolver().unregisterContentObserver(brightnessObserver);
         if (booxRefresh != null) booxRefresh.cancel();
-        importer.shutdownNow();
+        importer.shutdown(); // Drain cleanup for a cancelled private copy.
         lightWriter.shutdown();
         updates.close();
         super.onDestroy();

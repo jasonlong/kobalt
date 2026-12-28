@@ -1,4 +1,5 @@
 #include "activity_records.h"
+#include "bookmark_store.h"
 #include "profile_database.h"
 #include "activity_days.h"
 #include "support/diagnostics.h"
@@ -122,7 +123,7 @@ bool readSessions(QSqlDatabase &db, ActivityRecords *records, bool overview, con
 // `reading-day:<ISO date>:<opening>` records, as the sleep widget reads them.
 // A damaged record is skipped instead of failing the whole screen.
 bool readDays(QSqlDatabase &db, const QString &excludeOpening, ActivityRecords *records,
-              const QDate &first = {}, const QDate &last = {})
+              const QDate &first = {}, const QDate &last = {}, bool streakOnly = false)
 {
     const QString prefix = QStringLiteral("reading-day:");
     QSqlQuery query(db);
@@ -133,8 +134,12 @@ bool readDays(QSqlDatabase &db, const QString &excludeOpening, ActivityRecords *
     query.addBindValue(prefix + last.toString(Qt::ISODate) + QChar(0xffff));
     if (!query.exec())
         return false;
+    QString countedDay;
     while (query.next()) {
         const auto name = query.value(0).toString();
+        // Once a day qualifies, later openings cannot change the streak.
+        if (!countedDay.isEmpty() && name.startsWith(countedDay))
+            continue;
         const auto parts = name.mid(prefix.size()).split(':');
         if (parts.size() != 2 || parts[1] == excludeOpening || query.value(1).toInt() != 1)
             continue;
@@ -145,6 +150,8 @@ bool readDays(QSqlDatabase &db, const QString &excludeOpening, ActivityRecords *
             || milliseconds > 9007199254740991.0)
             continue;
         records->days[date] += qint64(milliseconds);
+        if (streakOnly && records->days.value(date) >= activity::readingDayMinimum)
+            countedDay = prefix + parts[0] + ':';
         if (!payload.value("book").toString().isEmpty())
             records->recordedDays[date] += qint64(milliseconds);
     }
@@ -205,11 +212,22 @@ bool readCaptionSessions(QSqlDatabase &db, const QDate &first, const QDate &last
 bool readCaption(QSqlDatabase &db, const QString &excludeOpening, const QDate &today,
                  const QMap<QDate, qint64> &unsaved, ActivityRecords *records)
 {
+    // Start with one week. For longer streaks, read up to 16 weeks
+    // at once to avoid two queries for every seven days.
+    int days = 7;
     for (QDate last = today; last.isValid();) {
-        const QDate first = last.addDays(-6);
+        const QDate first = last.addDays(1 - days);
+        days = qMin(112, days * 4);
         ActivityRecords window;
-        if (!readDays(db, excludeOpening, &window, first, last)
-            || !readCaptionSessions(db, first, last, &window))
+        if (!readDays(db, excludeOpening, &window, first, last, last != today))
+            return false;
+        // Only today's time is displayed. Older estimates can extend a
+        // streak, but cannot undo a day that already meets the minimum.
+        bool needSessions = last == today;
+        for (auto date = last; !needSessions && date >= first; date = date.addDays(-1))
+            needSessions =
+                    window.days.value(date) + unsaved.value(date) < activity::readingDayMinimum;
+        if (needSessions && !readCaptionSessions(db, first, last, &window))
             return false;
         const auto totals = activity::readingDays(window, last, {});
         for (auto date = last; date >= first; date = date.addDays(-1)) {
@@ -234,6 +252,12 @@ bool readBooks(QSqlDatabase &db, ActivityRecords *records)
     while (query.next()) {
         const auto identity = query.value(0).toString();
         const auto state = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
+        if (identity.startsWith("file://")) {
+            const auto key = BookmarkStore::bookKey(
+                    identity, state.value("fingerprint").toString().toLatin1());
+            if (!key.isEmpty())
+                records->progressBooks.insert(identity, key);
+        }
         if (state.contains("percent"))
             records->percent.insert(identity, qBound(0, state.value("percent").toInt(), 100));
         if (!state.value("finished_position").toString().isEmpty())
@@ -260,10 +284,16 @@ bool readHidden(QSqlDatabase &db, QSet<QString> *hidden, bool *writable = nullpt
         const auto document = QJsonDocument::fromJson(query.value(1).toByteArray());
         const auto books = document.object().value("books");
         readable = query.value(0).toInt() == 1 && document.isObject() && books.isArray();
-        if (readable)
-            for (const auto &book : books.toArray())
-                if (book.isString())
-                    hidden->insert(book.toString());
+        if (readable) {
+            for (const auto &book : books.toArray()) {
+                if (!book.isString()) {
+                    readable = false;
+                    hidden->clear();
+                    break;
+                }
+                hidden->insert(book.toString());
+            }
+        }
     }
     if (writable)
         *writable = readable;
@@ -390,9 +420,14 @@ bool readWordCounts(QSqlDatabase &db, const QDate &weekStart, ActivityRecords *r
 {
     QSqlQuery query(db);
     query.setForwardOnly(true);
-    if (!query.prepare("SELECT COUNT(*),COUNT(CASE WHEN created>=? THEN 1 END) FROM saved_words"))
+    // looked_up >= created, so the lookup index covers every new word.
+    // Check creation time too, since an older word can be looked up again.
+    if (!query.prepare("SELECT (SELECT COUNT(*) FROM saved_words),"
+                       "(SELECT COUNT(*) FROM saved_words WHERE looked_up>=? AND created>=?)"))
         return false;
-    query.addBindValue(QDateTime(weekStart, QTime(0, 0)).toMSecsSinceEpoch());
+    const auto monday = QDateTime(weekStart, QTime(0, 0)).toMSecsSinceEpoch();
+    query.addBindValue(monday);
+    query.addBindValue(monday);
     if (!query.exec() || !query.next())
         return false;
     records->words = query.value(0).toLongLong();

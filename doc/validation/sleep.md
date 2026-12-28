@@ -1,5 +1,7 @@
 # Sleep, USB and power checks
 
+Label `sleep`. Build `mac-tests`, then run `ctest --preset mac -L sleep` from the repository root. `ctest --preset mac -N -L sleep` lists its tests.
+
 `lifecycle.sleepPillOmitsUnknownProgress` compares the sleeping and charging Pill when progress is unknown and when it is zero.
 
 `lifecycle.sleepGalleryCancelsInterruptedPresses` checks that a touch cancellation or page change during a press does not choose a sleep screen on release. A new tap still chooses the visible design. `lifecycle.sleepCustomEditorShowsTheCover` also checks that a page button leaves the gallery on its current page while the editor covers it.
@@ -10,20 +12,19 @@ Asset verification uses the actual USB handoff and completed remount. The lifecy
 
 `lifecycle.sleepOpeningSaveFailure` saves one reading position, moves to a different page, and rejects the SQLite checkpoint for that page. It checks the last durable position during sleep, recovery on wake, a second sleep while Retry is visible, and the different outcomes for required saves and low-battery shutdown. It also checks ordinary reader sleep with the same storage failure. When the opening is parked, the standby callback starts a due SQLite WAL checkpoint and waits for it to finish. At 5% battery with the failure still in place, a parked opening permits standby on every poll and starts no new save. `platform.native-lifecycle` drives sleep, PIN, unlock and cancelled USB through Nickel signals. It checks that only an idle, parked opening save permits standby while the opening is still being cleaned up. `platform.shutdown` checks that power-off, battery-low power-off and reboot wait for the reader's save, also behind a sleep or PIN screen, and that Nickel receives each request once. It runs the ten-second deadline with a save that never ends and with an active writer, and checks that Nickel then continues without waiting for the writer. `lifecycle.usbSavesBeforeReleaseWithinDeadline` checks the USB save, and runs its three-second deadline while Nickel's session never ends.
 
-Label `sleep`. Build `mac-tests`, then run `ctest --preset mac -L sleep` from the repository root. `ctest --preset mac -N -L sleep` lists its tests.
-
 These checks cover sleep screens and snapshots, sleep and wake, session timeouts, USB export, shutdown, power-off screens and the native lifecycle adapter. The `lifecycle` checks drive the production reader with controlled host callbacks and an injected clock. The `platform` checks drive the production Kobo adapters with controlled Nickel signals, substitute native window types and a real profile database.
 
 | Test | Checks |
 | --- | --- |
 | `platform.native-lifecycle` | The Kobo lifecycle adapter: standby refused while a book opens, the sleep-view handoff and its fallback, PIN rotation, USB entry and power-off |
 | `platform.shutdown` | Power-off, battery-low power-off and reboot, and the Nickel Screensaver fixture |
+| `platform.shutdown-sleep-only` | Nickel Screensaver with the older sleep hooks and no power-off function |
 | `platform.kobo-power-screen` | The native power and sleep views and their database reads |
 | `platform.sleep-persistence` | The sleep-image writer and native-cover references |
 | `platform.usb-removal` | Detecting that Kobalt was removed over USB, once per USB session |
 | `desktop.deviceEmulation` | Sleep and power-off designs, wake, simulated unlock, and return to the Library through the desktop preview toolbar |
 
-`platform.shutdown` loads `tests/support/screensaver_fixture.cpp` as a shared library with Nickel Screensaver's old call-through behavior and NickelHook descriptor. The fixture does not contain Screensaver's image composition or real Nickel firmware.
+The shutdown checks load `tests/support/screensaver_fixture.cpp` and `tests/support/sleep_only_fixture.cpp` in separate processes. Both identify themselves as Nickel Screensaver. A third fixture, `tests/support/power_forwarder.cpp`, represents an unrelated mod that forwards power-off to the previous callback. The checks cover cooperating hooks and reject a cycle. These fixtures do not include Screensaver's image composition or real Nickel firmware.
 
 `platform.sleep-persistence` does not measure Kobo storage. The opt-in device benchmark is described in [Sleep persistence benchmark](../release-evaluation.md#sleep-persistence-benchmark).
 

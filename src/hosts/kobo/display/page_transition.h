@@ -18,7 +18,8 @@ inline bool pageNeedsFullUpdate(const QWidget *reader, bool color)
 // too. Only a failed sweep falls back to the `repair` cleanup.
 template <class Submit>
 bool submitPageTransition(QBackingStore *store, QWidget *reader, int direction, bool dark,
-                          quint64 ordinary, quint64 repair, Submit submit)
+                          SweepMode mode, quint64 ordinary, quint64 repair, Submit submit,
+                          quint64 sweepFlags = 0)
 {
     if (!direction || !pageAnimationsEnabled(pageAnimationSupport(), dark))
         return false;
@@ -40,8 +41,8 @@ bool submitPageTransition(QBackingStore *store, QWidget *reader, int direction, 
             && pixels->format() != QImage::Format_RGBA8888_Premultiplied)) {
         return false;
     }
-    armPageAnimation(direction, screen, dark);
-    submit(QRegion(screen), ordinary);
+    armPageAnimation(direction, screen, dark, mode);
+    submit(QRegion(screen), ordinary | sweepFlags);
     const bool swept = pageAnimationSucceeded();
     const bool failed = pageAnimationResult() == PageAnimationResult::Fallback;
     cancelPageAnimation();

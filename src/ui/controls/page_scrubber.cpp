@@ -1,8 +1,11 @@
+#include "ui/controls/labels/private_text_label.h"
 #include "support/page_labels.h"
 #include "page_scrubber.h"
 #include "page_thumbnail.h"
-#include "buttons.h"
-#include "panels.h"
+#include "ui/controls/buttons/button.h"
+#include "ui/controls/buttons/caption_button.h"
+#include "ui/controls/buttons/dismiss_button.h"
+#include "panel.h"
 #include "text.h"
 #include "ui/style/fonts.h"
 #include "ui/style/metrics.h"
@@ -88,8 +91,8 @@ PageScrubber::PageScrubber(QWidget *parent)
     indicator->setObjectName("bookPositionIndicator");
     indicator->setAccessibleName(strings::get("reader.book_position"));
     indicator->hide();
-    preceding = new NavigationButton<PageThumbnail>(this);
-    following = new NavigationButton<PageThumbnail>(this);
+    preceding = new NavigationButton<PageThumbnail>(this, ControlIcon::Previous);
+    following = new NavigationButton<PageThumbnail>(this, ControlIcon::Next);
     preceding->setObjectName("previewPreviousPage");
     following->setObjectName("previewNextPage");
     preceding->setAccessibleName(strings::get("common.previous_page"));
@@ -100,24 +103,12 @@ PageScrubber::PageScrubber(QWidget *parent)
         thumbnail->hide();
     }
     connect(preceding, &QPushButton::clicked, this, [this] {
-        if (chapterBar) {
+        if (selecting())
             turnPreview(-1);
-            return;
-        }
-        if (selecting() && candidate > 0) {
-            choose(candidate - 1);
-            requestPreview();
-        }
     });
     connect(following, &QPushButton::clicked, this, [this] {
-        if (chapterBar) {
+        if (selecting())
             turnPreview(1);
-            return;
-        }
-        if (selecting() && candidate < totalPages - 1) {
-            choose(candidate + 1);
-            requestPreview();
-        }
     });
     const auto button = [this](const char *name, ControlIcon icon, const QString &label) {
         auto *result = new NavigationButton<Button>(this);
@@ -129,11 +120,9 @@ PageScrubber::PageScrubber(QWidget *parent)
         setLook(result, Look().unedged().padded(0).minimumHeight(0));
         return result;
     };
-    auto *back = button("navigationPrevious", ControlIcon::Previous,
-                        strings::get("common.previous_page"));
-    auto *forward = button("navigationNext", ControlIcon::Next, strings::get("common.next_page"));
-    previous = back;
-    next = forward;
+    previous = button("navigationPrevious", ControlIcon::PreviousChapter,
+                      strings::get("reader.previous_chapter"));
+    next = button("navigationNext", ControlIcon::NextChapter, strings::get("reader.next_chapter"));
     zoomOut = button("scrubberZoomOut", ControlIcon::Minus, strings::get("reader.zoom_out"));
     zoomIn = button("scrubberZoomIn", ControlIcon::Plus, strings::get("reader.zoom_in"));
     connect(previous, &QPushButton::clicked, this, [this] { step(-1); });
@@ -210,8 +199,7 @@ PageScrubber::PageScrubber(QWidget *parent)
         arrange();
         if (selecting()) {
             clearPreview();
-            setProperty("preview_ready", false);
-            renderTimer.start();
+            requestPreview();
         }
     });
     barRule = new Panel(this, Qt::TopEdge);
@@ -232,6 +220,8 @@ PageScrubber::PageScrubber(QWidget *parent)
         auto *result = new NavigationButton<CaptionButton>(
                 actions, CaptionButton::Presentation::CompactAction);
         result->setObjectName(name);
+        // The frame owns the height. Rounded button minima can cover its bottom edge.
+        setLook(result, Look().minimumHeight(0));
         buttonIcon(result, icon);
         result->hide();
         return result;
@@ -420,13 +410,13 @@ void PageScrubber::zoom(int direction)
         return;
     }
     zoomLevel += direction;
-    centerRange(selecting() ? candidate : current);
+    centerRange(selecting() ? selectedPage() : current);
     syncRange();
     arrange();
-    if (selecting()) {
+    // Zoom changes the slider range but keeps the page and card size.
+    if (selecting() && !ready) {
         clearPreview();
-        setProperty("preview_ready", false);
-        renderTimer.start();
+        requestPreview();
     }
 }
 
@@ -443,31 +433,51 @@ void PageScrubber::pan(int first)
 void PageScrubber::choose(int page)
 {
     const int target = qBound(0, page, totalPages - 1);
-    if (candidate == target) {
+    if (candidate == target && pendingTurn < 0) {
         return;
     }
-    auto retained = thumbnails.overlap(candidate, target);
+    auto retained = thumbnails.overlap(selectedPage(), target);
+    pendingTurn = -1;
     if (!selecting() || displayedPage < 0 || qAbs(target - displayedPage) > 1) {
         clearPreview();
     }
-    pendingPreview = -1;
+    pendingPreviews.clear();
     thumbnails.prepare(std::move(retained));
     candidate = target;
     ready = false;
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+    syncSelection();
+    arrange();
+    renderTimer.start();
+}
+
+void PageScrubber::syncSelection()
+{
     if (candidate < rangeFirst || candidate > rangeLast) {
         centerRange(candidate);
     }
     syncRange();
-    barRule->setSoftEdges(true);
-    position->setValue(candidate);
-    setProperty("preview_page", target);
+    setProperty("preview_page", candidate);
     setProperty("preview_ready", false);
-    updateButtons();
-    updateMask();
-    arrange();
-    renderTimer.start();
-    update();
+}
+
+void PageScrubber::previewTurn(int page)
+{
+    const int target = qBound(0, page, totalPages - 1);
+    if (target == selectedPage())
+        return;
+    if (displayedPage < 0) {
+        choose(target);
+    } else {
+        // A drag follows the finger. A tap keeps the last complete frame,
+        // including its position, until all the replacement cards are ready.
+        thumbnails.prepare(thumbnails.overlap(selectedPage(), target));
+        pendingTurn = target;
+        pendingPreviews.clear();
+        ready = false;
+        setProperty("preview_ready", false);
+    }
+    requestPreview();
 }
 
 void PageScrubber::setCurrentPageBookmarked(bool marked)
@@ -506,23 +516,6 @@ void PageScrubber::setBookmarkedPages(const QVector<int> &pages)
     }
 }
 
-void PageScrubber::setChapterJumps(bool enabled, bool keepNavigation)
-{
-    enabled = enabled || chapterBar;
-    if (chapterJumps == enabled) {
-        return;
-    }
-    if (!keepNavigation)
-        cancel();
-    chapterJumps = enabled;
-    buttonIcon(previous, enabled ? ControlIcon::PreviousChapter : ControlIcon::Previous);
-    buttonIcon(next, enabled ? ControlIcon::NextChapter : ControlIcon::Next);
-    previous->setAccessibleName(
-            strings::get(enabled ? "reader.previous_chapter" : "common.previous_page"));
-    next->setAccessibleName(strings::get(enabled ? "reader.next_chapter" : "common.next_page"));
-    updateButtons();
-}
-
 void PageScrubber::setChapterBar(bool enabled, bool keepNavigation)
 {
     if (chapterBar == enabled)
@@ -559,12 +552,9 @@ void PageScrubber::updateButtons()
     position->setEnabled(!chapterBar && totalPages > 1);
     const int page = selecting() ? candidate : current;
     previous->setEnabled(chapterBar ? chapterIndex > 0
-                                 : chapterJumps
-                                 ? !chapters.isEmpty() && page > chapters.first().first
-                                 : page > 0);
-    next->setEnabled(chapterBar             ? chapterIndex + 1 < chapterCount
-                             : chapterJumps ? !chapters.isEmpty() && page < chapters.last().first
-                                            : page < totalPages - 1);
+                                    : !chapters.isEmpty() && page > chapters.first().first);
+    next->setEnabled(chapterBar ? chapterIndex + 1 < chapterCount
+                                : !chapters.isEmpty() && page < chapters.last().first);
     zoomOut->setEnabled(zoomLevel > 0);
     zoomIn->setEnabled(zoomSpan(zoomLevel + 1) < zoomSpan(zoomLevel));
 }
@@ -577,24 +567,18 @@ void PageScrubber::step(int direction)
             chapterRequested(target);
         return;
     }
-    if (!chapterJumps) {
-        turnPreview(direction);
-        return;
-    }
-    const int page = selecting() ? candidate : current;
+    const int page = selecting() ? selectedPage() : current;
     if (direction > 0) {
         for (const auto &chapter : chapters) {
             if (chapter.first > page) {
-                choose(chapter.first);
-                requestPreview();
+                previewTurn(chapter.first);
                 return;
             }
         }
     } else {
         for (int i = chapters.size() - 1; i >= 0; --i) {
             if (chapters[i].first < page) {
-                choose(chapters[i].first);
-                requestPreview();
+                previewTurn(chapters[i].first);
                 return;
             }
         }
@@ -610,30 +594,35 @@ void PageScrubber::turnPreview(int direction)
             pageRequested(direction);
         return;
     }
-    const int page = selecting() ? candidate : current;
-    const int target = qBound(0, page + direction, totalPages - 1);
-    if (target != page) {
-        choose(target);
-        requestPreview();
-    }
+    const int page = selecting() ? selectedPage() : current;
+    if (page + direction >= 0 && page + direction < totalPages)
+        previewTurn(page + direction);
 }
 
 void PageScrubber::requestPreview()
 {
     renderTimer.stop();
-    if (!selecting() || !previewRequested || pendingPreview >= 0) {
+    if (!selecting() || !previewRequested || !pendingPreviews.isEmpty()) {
         return;
     }
-    // The session accepts one outstanding preview. Publish the entire
-    // strip in one frame after the last reply.
-    const int page = thumbnails.nextPage(candidate, totalPages);
-    if (page >= 0) {
+    // Send all missing pages in one job so the engine can keep working
+    // while the display refreshes. Chapter turns use separate layout jobs.
+    while (true) {
+        const int page = thumbnails.nextPage(selectedPage(), totalPages);
+        if (page < 0)
+            break;
+        pendingPreviews.append(page);
+        if (chapterBar)
+            break;
+    }
+    if (!pendingPreviews.isEmpty()) {
         auto bounds = imageBounds().size();
-        if (bounds.width() > 1024 || bounds.height() > 1024) {
+        // Match the session's pixel budget. Capping each axis separately
+        // makes tall cards rescale a nearly fitted image on every paint.
+        if (qint64(bounds.width()) * bounds.height() > 1024 * 1024) {
             bounds.scale(1024, 1024, Qt::KeepAspectRatio);
         }
-        pendingPreview = page;
-        previewRequested(page, bounds);
+        previewRequested(pendingPreviews, bounds);
         return;
     }
     publishPreviews();
@@ -641,22 +630,39 @@ void PageScrubber::requestPreview()
 
 void PageScrubber::setPreview(int page, QImage image, bool bookmarked)
 {
-    if (!selecting() || page != pendingPreview || !isVisible()) {
+    if (!selecting() || !isVisible() || !pendingPreviews.removeOne(page)) {
         return;
     }
-    pendingPreview = -1;
-    thumbnails.store(candidate, page, std::move(image), bookmarked);
+    thumbnails.store(selectedPage(), page, std::move(image), bookmarked);
     requestPreview();
 }
 
 void PageScrubber::publishPreviews()
 {
-    if (thumbnails.image(1).isNull() || ready) {
+    if (ready)
+        return;
+    if (thumbnails.image(1).isNull()) {
+        // A failed jump must not leave the visible page pointing at a
+        // different target. The next tap can retry from the old strip.
+        if (pendingTurn >= 0) {
+            pendingTurn = -1;
+            thumbnails.clear();
+            ready = candidate == displayedPage;
+            setProperty("preview_ready", ready);
+        }
         return;
     }
     preview = thumbnails.image(1);
     preceding->setImage(thumbnails.image(0));
     following->setImage(thumbnails.image(2));
+    if (pendingTurn >= 0) {
+        candidate = pendingTurn;
+        pendingTurn = -1;
+        syncSelection();
+        preceding->setVisible(candidate > 0);
+        following->setVisible(candidate < totalPages - 1);
+        updateCaption();
+    }
     displayedPage = candidate;
     preceding->bookmarked =
             chapterBar ? thumbnails.bookmarked(0) : bookmarkedPages.contains(candidate - 1);
@@ -675,8 +681,9 @@ void PageScrubber::clearPreview()
     following->setImage({});
     thumbnails.clear();
     displayedPage = -1;
+    // A resize discards images but keeps the requested destination.
     ready = false;
-    pendingPreview = -1;
+    pendingPreviews.clear();
     setProperty("preview_ready", false);
     preceding->update();
     following->update();
@@ -684,13 +691,21 @@ void PageScrubber::clearPreview()
 
 void PageScrubber::beginNavigation()
 {
-    if (!selecting() || navigationPending)
+    if (navigationPending)
         return;
+    // Navigate can open with a prepared book. Show blank cards until the
+    // first render supplies whole-book page numbers.
+    if (!selecting()) {
+        if (!isVisible() || !isEnabled())
+            return;
+        choose(current);
+    }
     // Keep the published strip opaque while the reading page and replacement
     // previews render. Cancelling the view would expose the full-size page.
     navigationPending = true;
     renderTimer.stop();
-    pendingPreview = -1;
+    pendingTurn = -1;
+    pendingPreviews.clear();
     ready = false;
     setProperty("preview_ready", false);
     thumbnails.clear();
@@ -723,6 +738,7 @@ void PageScrubber::cancel()
     const bool wasSelecting = selecting();
     renderTimer.stop();
     candidate = -1;
+    pendingTurn = -1;
     syncActions();
     setAttribute(Qt::WA_OpaquePaintEvent, false);
     barRule->setSoftEdges(true);
@@ -744,7 +760,8 @@ void PageScrubber::cancel()
 QRect PageScrubber::previewBounds() const
 {
     const int gap = scrubber::gap;
-    const int room = qMax(1, width() - 2 * gap);
+    // Even wide pages need a tappable strip on each side.
+    const int room = qMax(1, width() - 2 * (gap + qMin(px(64), width() / 8)));
     const int pageHeight = qMax(1, panelBounds().top() - actionsHeight());
     const int availableHeight = qMax(1, pageHeight - 2 * gap);
     const int targetHeight =
@@ -1053,11 +1070,9 @@ void PageScrubber::arrange()
     stay->setVisible(hasReturn);
     actions->setVisible(rowHeight > 0);
     const QRect center = previewBounds();
-    const QSize side(qMax(1, qRound(center.width() * .92)), qMax(1, qRound(center.height() * .92)));
-    const int y = center.center().y() - side.height() / 2;
-    preceding->setGeometry(center.left() - int(scrubber::gap) - side.width(), y, side.width(),
-                           side.height());
-    following->setGeometry(center.right() + 1 + int(scrubber::gap), y, side.width(), side.height());
+    const int stride = center.width() + int(scrubber::gap);
+    preceding->setCardGeometry(center.translated(-stride, 0));
+    following->setCardGeometry(center.translated(stride, 0));
     preceding->setVisible(selecting() && candidate > 0);
     following->setVisible(selecting() && candidate < totalPages - 1);
     barRule->setSoftEdges(true);
@@ -1168,10 +1183,10 @@ void PageScrubber::beginPointer(QPoint point)
     pressPosition = point;
     pointerActive = selecting() && !panelBounds().contains(point);
     pointerMoved = false;
-    pressedCard = previewBounds().contains(point)                             ? 0
-            : preceding->isVisible() && preceding->geometry().contains(point) ? 1
-            : following->isVisible() && following->geometry().contains(point) ? 2
-                                                                              : -1;
+    pressedCard = previewBounds().contains(point)                       ? 0
+            : preceding->isVisible() && preceding->containsPoint(point) ? 1
+            : following->isVisible() && following->containsPoint(point) ? 2
+                                                                        : -1;
 }
 
 void PageScrubber::movePointer(QPoint point)
@@ -1188,19 +1203,17 @@ void PageScrubber::release(QPoint point)
     pointerActive = false;
     const auto delta = point - pressPosition;
     if (pointerMoved) {
-        if (!chapterBar && qAbs(delta.x()) >= px(40) && qAbs(delta.x()) > qAbs(delta.y()) * 1.5) {
-            choose(qBound(0, candidate + (delta.x() < 0 ? 1 : -1), totalPages - 1));
-            requestPreview();
-        }
+        if (qAbs(delta.x()) >= px(40) && qAbs(delta.x()) > qAbs(delta.y()) * 1.5)
+            turnPreview(delta.x() < 0 ? 1 : -1);
         return;
     }
     if (pressedCard == 0 && previewBounds().contains(point)) {
         if (previewReady() && accepted)
             accepted(candidate);
-    } else if (pressedCard == 1 && preceding->geometry().contains(point)) {
-        preceding->click();
-    } else if (pressedCard == 2 && following->geometry().contains(point)) {
-        following->click();
+    } else if (pressedCard == 1 && preceding->containsPoint(point)) {
+        turnPreview(-1);
+    } else if (pressedCard == 2 && following->containsPoint(point)) {
+        turnPreview(1);
     } else if (previewDismissible && !panelBounds().contains(point)) {
         cancel();
     }

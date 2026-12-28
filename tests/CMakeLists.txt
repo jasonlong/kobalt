@@ -23,6 +23,9 @@ set_property(SOURCE
     "${KOBALT_ROOT}/tests/integration/desktop/main.cpp"
     "${KOBALT_ROOT}/tests/integration/sleep/kobo_power_screen.cpp" "${KOBALT_ROOT}/tests/integration/sleep/kobo_shutdown.cpp"
     "${KOBALT_ROOT}/tests/unit/ui/ui.cpp"
+    "${KOBALT_ROOT}/tests/unit/ui/controls/text_field.cpp"
+    "${KOBALT_ROOT}/tests/unit/app/reader/window/opening_fonts.cpp"
+    "${KOBALT_ROOT}/tests/unit/hosts/kobo/native_lifecycle.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS KOBALT_VERSION="${KOBALT_VERSION}")
 
 include("${CMAKE_CURRENT_LIST_DIR}/integration/desktop/tests.cmake")
@@ -33,7 +36,7 @@ target_compile_options(kobalt-reader-inputs PRIVATE -Wall -Wextra -Werror)
 target_compile_definitions(kobalt-reader-inputs PRIVATE
     KOBALT_TEST_ASSET_ROOT="${KOBALT_ASSETS}" KOBALT_VERSION="${KOBALT_VERSION}")
 target_link_libraries(kobalt-reader-inputs PRIVATE kobalt-core)
-# Archive the existing objects so each standalone check links only the
+# Archive the existing objects so each individual check links only the
 # production objects it uses, without compiling another implementation.
 add_library(kobalt-regression-runtime STATIC "${KOBALT_ROOT}/src/hosts/kobo/common/standby_diagnostics.cpp")
 set_target_properties(kobalt-regression-runtime PROPERTIES AUTOMOC OFF)
@@ -42,7 +45,7 @@ add_custom_target(kobalt-tests DEPENDS kobalt-desktop-tests kobalt-eval-compare)
 
 include("${CMAKE_CURRENT_LIST_DIR}/integration/platform.cmake")
 
-add_custom_target(kobalt-fast-tests DEPENDS kobalt-desktop-tests kobalt-eval-compare)
+add_custom_target(kobalt-fast-tests DEPENDS kobalt-desktop-tests kobalt-eval-compare kobalt-android-library-tests)
 
 include("${CMAKE_CURRENT_LIST_DIR}/integration/lifecycle/tests.cmake")
 
@@ -51,6 +54,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/integration/sleep.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/integration/reader_ui/tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/regressions.cmake")
+
+include("${CMAKE_CURRENT_LIST_DIR}/integration/kindle/tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/areas.cmake")
 

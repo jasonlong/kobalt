@@ -1,12 +1,12 @@
-# Android standalone reader
+# Android reader
 
-Reading time pauses when Android puts the app to sleep or it becomes inactive. It resumes when the app is active and the reading page is visible. A book that finishes opening in the background does not start counting time until the app becomes active.
+Reading time pauses when Android puts the app to sleep or it becomes inactive. It resumes when the app is active and the reading page is visible. A book that finishes opening in the background does not start counting time until the app becomes active. If Android pauses the app while a close error is on screen, Kobalt tries to save the reading position. The error stays on screen so you can retry the failed save.
 
 - Debug builds appear as Kobalt on the home screen. They use a separate app ID from releases and add `-debug` to the displayed version. Both apps can be installed together. Each keeps its own books, settings and reading progress.
 
-- Android uses the shared reader UI and unprotected EPUB pipeline without Nickel. The app starts in the [library](library.md#library). On first use, Open a single book opens the document picker; Choose folder opens the system folder picker and scans for books.
-- Books opened individually or through another app's Open with menu join the library and open immediately. Imports are copied into app-private storage, with a 128 MiB limit. Reading position, bookmarks and settings stay on the device.
-- While opening, Kobalt shows the same loading layout, logo, progress bar and delayed hint as Kobo. System Back cancels opening or returns from the reader to the library. At the root library, system Back leaves the app.
+- Android opens unprotected EPUB and [Markdown](library.md#markdown) books. The app starts in the [library](library.md#library). On first use, Open a single book opens the document picker; Choose folder opens the system folder picker and scans for books.
+- Books opened individually or through another app's Open with menu join the library and open immediately. Kobalt copies imports to private storage. You can import EPUBs up to 1 GiB. This import limit does not apply to books opened from a selected folder. Markdown files must be 10 MiB or smaller. Some document pickers also show plain text files. Select `.md` or `.markdown` for Markdown. Reading position, bookmarks and settings stay on the device.
+- While opening, Kobalt shows the same loading layout, logo, progress bar and delayed hint as Kobo. System Back cancels opening, including a folder book that Android is still copying, or returns from the reader to the Library. At the root Library, system Back leaves the app.
 - By default, Volume Down and Page Down advance on the initial key press; Volume Up and Page Up go back.
   - Settings > Controls > Hardware buttons maps each available volume button to Previous page, Next page or Do nothing while reading. Page Up and Page Down keep their directions. Devices without volume keys hide Hardware buttons.
   - These keys follow the reading order in both left-to-right and right-to-left books; touch swipes follow the page direction. Holding or releasing a key does not request another turn. Device button remapping can affect when Android delivers these events.
@@ -17,12 +17,16 @@ Reading time pauses when Android puts the app to sleep or it becomes inactive. I
 - The reader clock follows the 12-hour or 24-hour format selected in Android settings.
 - Android follows the device’s rotation setting on the start screen, in the library and on the reading page. Its Layout menu omits Kobo’s manual rotation controls.
 - Android shows system bars on the start screen and in the library, and hides them while reading.
+- In Settings > Display > Keep screen awake, choose 2 minutes (the default), 5 minutes, 15 minutes or 30 minutes. Use system timeout leaves the screen entirely under Android's control.
+  - The interval starts when the reading page appears. Touches, scrolling and key presses, including the volume and page buttons, restart it. Redrawing the page does not.
+  - Kobalt releases the screen when the interval ends, the reading menu or Settings opens, the book closes or the app loses focus. Android decides when to turn off the screen. You can still lock the device at any time.
   - The Library, the surrounding app surface and system-bar icons use the saved light or dark theme, including after returning from a book.
   - The book-opening screen stays visible until the system bars finish hiding and the first page is ready at the final reading size, with its discovered images loaded.
   - If a system bar is still visible 1.5 seconds after the first page is ready, the page shows with the current geometry, so a device that cannot hide a bar still opens the book.
 - On Android, the Library stays inside the system safe area, below the status bar and above the navigation bar.
   - While a book is open, the system bars are hidden and a camera cutout at the top or bottom becomes the reader's safe area: the page paper fills the band, the text and the menu bars start inside it, and footer text keeps clear of the rounded screen corners that Android 12 and later report.
 - A cutout at the side stays outside the Library and reader as equal margins on both sides. Their content stays centred. The bands follow rotation and inset changes.
+- The Android keyboard does not change the layout of an open book. The page behind it keeps its text, and note and preset dialogs move above the keyboard.
 - On a bookmarked reading page, the ribbon continues through the top camera band to the screen edge. The text and controls keep their safe-area positions.
 
 ## Resource Folders
@@ -39,8 +43,7 @@ Reading time pauses when Android puts the app to sleep or it becomes inactive. I
 
 - The font and dictionary imports skip macOS metadata files whose names start with `._`. Fonts use `.ttf` or `.otf` files, directly in the selected folder or up to two folder levels below it. Custom icons use the [SVG format and limits](annotations.md#bookmarks) and must be directly in their selected folder.
 
-- Dictionaries use the existing StarDict reader: unpack matching `.ifo`, `.idx` and `.dict.dz` files, with optional `.syn`, `LICENSE` and `ATTRIBUTION` files, in the selected folder or up to two levels below it.
-  - The supported metadata is StarDict 2.4.2 with `sametypesequence=h`. Keep each dictionary's matching basenames. Invalid dictionaries are omitted. Selected-folder dictionaries appear in the lookup selector alongside downloaded dictionaries; they are not deleted by the downloaded-dictionary manager.
+- Extract [custom StarDict dictionaries](dictionaries.md#custom-stardict-dictionaries) in the selected folder or up to two levels below it. They appear in the lookup selector alongside downloaded dictionaries. Removing a download leaves the selected folder intact.
 
 - Discovery checks at most 256 entries for icons and 2,048 entries for fonts or dictionaries.
   - Each font is limited to 100 MiB and each dictionary file to 512 MiB. A working copy is limited to 1 GiB. If a folder exceeds these limits or copying fails, Kobalt retains its previous successful copy.

@@ -1,5 +1,7 @@
 #include "reading_book.h"
 #include "appearance_settings.h"
+#include "bookmark_session.h"
+#include "highlight_session.h"
 #include "reader_session.h"
 #include "settings/text_presets.h"
 #include "storage/profile_database.h"
@@ -7,7 +9,6 @@
 #include "support/diagnostics.h"
 #include "support/qt_compat.h"
 #include <QCoreApplication>
-#include <QJsonDocument>
 #include <utility>
 
 namespace kobalt {
@@ -135,29 +136,9 @@ QJsonObject ReadingBook::persistedCheckpoint(const QJsonObject &state) const
                              "rough_item_pages_estimated",
                              "chapter_load_ms" })
         checkpoint.remove(key);
-    const auto fits = [&checkpoint] {
-        return QJsonDocument(checkpoint).toJson(QJsonDocument::Compact).size()
-                <= storage::maxJsonBytes;
-    };
-    // The page estimate is optional and can be rebuilt. Its read spine items
-    // go first, then the whole record.
-    if (checkpoint.contains("page_estimate") && !fits()) {
-        auto estimate = checkpoint.value("page_estimate").toObject();
-        estimate.remove("read");
-        checkpoint["page_estimate"] = estimate;
-        if (!fits())
-            checkpoint.remove("page_estimate");
-    }
-    // Image views are optional. Trim their oldest entries rather than letting
-    // them prevent a reading-position checkpoint from fitting its record limit.
-    auto views = checkpoint.value("image_views").toArray();
-    while (!views.isEmpty() && !fits()) {
-        views.removeAt(0);
-        if (views.isEmpty())
-            checkpoint.remove("image_views");
-        else
-            checkpoint["image_views"] = views;
-    }
+    if (!state.contains("main_text_hints"))
+        checkpoint.remove("main_text_hints");
+    storage::trimBookState(checkpoint);
     return checkpoint;
 }
 
@@ -217,9 +198,23 @@ void ReadingBook::Persistence::resumeDeferredCheckpoints()
             Qt::QueuedConnection);
 }
 
-bool ReadingBook::checkpoint(QJsonObject *snapshot, bool background)
+void flushSleepCheckpoint(BookmarkSession &bookmarks, HighlightSession &highlights)
 {
-    return persistence.checkpoint(snapshot, background, positionSaveEpoch);
+    bookmarks.flush();
+    highlights.flush();
+    storage::checkpointProfile();
+}
+
+QJsonObject ReadingBook::queueCheckpoint()
+{
+    QJsonObject snapshot;
+    persistence.checkpoint(&snapshot, true, positionSaveEpoch);
+    return snapshot;
+}
+
+bool ReadingBook::checkpoint(QJsonObject *snapshot)
+{
+    return persistence.checkpoint(snapshot, false, positionSaveEpoch);
 }
 
 bool ReadingBook::Persistence::checkpoint(QJsonObject *snapshot, bool background, quint64 epoch)
@@ -341,6 +336,45 @@ struct ReadingBook::Persistence::CloseCheckpoint
     quint64 request, epoch;
 };
 
+std::function<void(const ReadingProgress &)>
+ReadingBook::hostProgressAcknowledgement(bool final) const
+{
+    if (unresolvedNativeImport || bridge)
+        return {};
+    std::weak_ptr<ReadingBook *> guard;
+    if (!final)
+        guard = alive;
+    return [paths = paths_, identity = identity_, path = statePath, guard,
+            fingerprint = QString::fromLatin1(digest)](const ReadingProgress &committed) {
+        // The firmware assigns the timestamp. Patch only the matching book,
+        // keeping a newer local page if another checkpoint ran in the meantime.
+        auto saved = storage::readBookState(paths, identity, path);
+        if (saved.status != storage::ReadStatus::Ok || saved.object.value("book") != identity
+            || saved.object.value("fingerprint") != fingerprint)
+            return;
+        if (saved.object.value("nickel_progress").toObject() != committed.json()) {
+            saved.object["nickel_progress"] = committed.json();
+            if (!storage::writeBookCheckpoint(paths, identity, saved.object, path))
+                diagnostic("host-baseline-save-failed", {}, DiagnosticSeverity::Warning);
+        }
+        qt::invoke(
+                QCoreApplication::instance(),
+                [guard, committed] {
+                    if (auto live = guard.lock()) {
+                        auto &book = **live;
+                        if (book.baseline == committed)
+                            return;
+                        book.baseline = committed;
+                        book.reconciliation.reset(committed);
+                        // A local save queued before this acknowledgement may still
+                        // carry the old baseline. Supersede it while the book is live.
+                        book.queueCheckpoint();
+                    }
+                },
+                Qt::QueuedConnection);
+    };
+}
+
 void ReadingBook::checkpointForClose(std::function<void(bool)> done)
 {
     persistence.checkpointForClose(std::move(done), positionSaveEpoch);
@@ -416,7 +450,8 @@ void ReadingBook::Persistence::finishCloseCheckpoint(const CloseCheckpoint &save
         });
         return;
     }
-    saved = (!source.history || source.history->savesSucceeded()) && saved;
+    // `saved` covers the reading history of this checkpoint, which commits in the
+    // same transaction. History recorded since then belongs to the next save.
     closeCheckpointPending = false;
     saves::settled();
     if (saved && save.request == checkpointRequest) {

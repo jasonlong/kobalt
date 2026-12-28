@@ -176,12 +176,138 @@ void DesktopTests::viewportChanges()
     QCOMPARE(fixture.state().value("position"), position);
 }
 
-// Checks the image viewer from Zoom image and a cover hold: zoom, pan, Fit, touch gestures, dismissal and kept zoom and pan.
+// Checks that a resize while the app is suspended is laid out when the app returns.
+void DesktopTests::viewportWhileSuspended()
+{
+    bool suspended = false;
+    Fixture fixture(false, false, false, true, false, false, [&](ReaderHostServices &services) {
+        services.lifecycle.suspended = [&suspended] { return suspended; };
+    });
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    auto *reader = fixture.window.readerWindow();
+    QTRY_VERIFY(reader->readyForPresentation());
+    auto *page = dynamic_cast<ReadingPage *>(fixture.widget("readingPage"));
+    auto *resize = reader->findChild<QTimer *>("viewportResizeTimer");
+    QVERIFY(page && resize);
+    fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(0);
+    QTRY_VERIFY(reader->readyForPresentation());
+    QSignalSpy skipped(resize, &QTimer::timeout);
+    suspended = true;
+    fixture.window.resize(900, 700);
+    QTRY_COMPARE(skipped.count(), 1);
+    QVERIFY(page->viewportTransition());
+    suspended = false;
+    emit qGuiApp->applicationStateChanged(Qt::ApplicationActive);
+    QTRY_VERIFY(reader->readyForPresentation());
+    QVERIFY(!page->viewportTransition());
+    QCOMPARE(page->image.size(),
+             QSize(page->width(), page->height() - page->topHeight() - page->bottomHeight()));
+}
+
+// Checks that a resize while a Text change is applied reaches the book.
+void DesktopTests::viewportDuringApply()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    openPrologueBody(fixture);
+    auto *reader = fixture.window.readerWindow();
+    auto *page = dynamic_cast<ReadingPage *>(fixture.widget("readingPage"));
+    auto *resize = reader->findChild<QTimer *>("viewportResizeTimer");
+    QVERIFY(page && resize);
+    fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(0);
+    QTRY_VERIFY(reader->readyForPresentation());
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("navigationText"));
+    QVERIFY(fixture.press("navigationText"));
+    QTRY_VERIFY(previewSettled(fixture));
+    QVERIFY(fixture.press("appearanceLarger"));
+    QTRY_VERIFY(previewSettled(fixture));
+    const auto release = std::make_shared<QSemaphore>();
+    qt::invoke(engineWorker(), [release] { release->acquire(); }, Qt::QueuedConnection);
+    const auto unblock = qScopeGuard([release] { release->release(); });
+    // Leaving the panel applies the change to the whole book.
+    QVERIFY(fixture.press("navigationSeek"));
+    QTRY_VERIFY(fixture.state().value("busy").toBool());
+    QSignalSpy resized(resize, &QTimer::timeout);
+    fixture.window.resize(900, 700);
+    QTRY_COMPARE(resized.count(), 1);
+    release->release();
+    QTRY_VERIFY(fixture.visible("pageScrubber") && !fixture.state().value("busy").toBool());
+    QTRY_VERIFY(!page->viewportTransition());
+    QTRY_COMPARE(page->image.size(),
+                 QSize(page->width(), page->height() - page->topHeight() - page->bottomHeight()));
+}
+
 void DesktopTests::settingsTextPreviewPages()
 {
     textPreviewPages();
+
+    // Markdown previews use the original stream. Text and Layout must keep
+    // the bookmarked passage when they reflow the document and on reopen.
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(2);
+    QFile file(fixture.directory.filePath("notes.md"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    const auto text = "# Notes\n\n" + QByteArray("One **short** paragraph.\n\n").repeated(200);
+    QCOMPARE(file.write(text), text.size());
+    file.close();
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(file.fileName());
+    QTRY_COMPARE(opened.count(), 1);
+    QTRY_VERIFY(fixture.readingReady());
+    QVERIFY(fixture.turnPage(1));
+    QVERIFY(fixture.turnPage(1));
+    auto *page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QVERIFY(page && fixture.click(page, page->bookmarkCorner().center()));
+    QTRY_VERIFY(page->bookmarked);
+    const auto original = fixture.state();
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("navigationText"));
+    QTRY_VERIFY(fixture.visible("appearanceLarger"));
+    QVERIFY(fixture.press("appearanceLarger"));
+    QTRY_VERIFY(previewSettled(fixture));
+    QVERIFY(fixture.state().value("preview_ready").toBool());
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.readingReady());
+    const int pixels = fixture.state().value("font_pixels").toInt();
+    QVERIFY(pixels > original.value("font_pixels").toInt());
+    QVERIFY(fixture.press("readingPage"));
+    QVERIFY(fixture.press("navigationLayout"));
+    QTRY_VERIFY(fixture.visible("orientation2"));
+    QVERIFY(fixture.press("appearanceWider"));
+    QTRY_VERIFY(previewSettled(fixture));
+    QVERIFY(fixture.press("orientation2"));
+    QTRY_VERIFY(previewSettled(fixture));
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.readingReady());
+    const auto edited = fixture.state();
+    QTRY_COMPARE(storage::readJson(fixture.paths.preferences()).value("orientation").toInt(),
+                 int(Qt::LandscapeOrientation));
+    QVERIFY(edited.value("margin_pixels").toInt() > original.value("margin_pixels").toInt());
+    QTRY_VERIFY(page->bookmarked);
+    QCOMPARE(fixture.state().value("position"), original.value("position"));
+    fixture.window.readerWindow()->close();
+    QTRY_VERIFY(fixture.window.idle());
+    fixture.window.openBook(file.fileName());
+    QTRY_COMPARE(opened.count(), 2);
+    QTRY_VERIFY(fixture.readingReady());
+    page = static_cast<ReadingPage *>(fixture.widget("readingPage"));
+    QTRY_VERIFY(page && page->bookmarked);
+    const auto reopened = fixture.state();
+    QCOMPARE(reopened.value("orientation").toInt(), int(Qt::LandscapeOrientation));
+    for (const auto *key : { "position", "font_pixels", "margin_pixels" })
+        QCOMPARE(reopened.value(key), edited.value(key));
 }
 
+// Checks the image viewer from Zoom image and a cover hold: zoom, pan, Fit, touch gestures, dismissal and kept zoom and pan.
 void DesktopTests::imageViewer_data()
 {
     screenshotVariants();
@@ -192,6 +318,32 @@ void DesktopTests::imageViewer()
     QFETCH(int, preset);
     QFETCH(bool, dark);
     checkImageViewer(preset, dark, false);
+}
+
+// Checks that a resize while the viewer loads an image does not lose the image.
+void DesktopTests::imageViewerDuringResize()
+{
+    Fixture fixture;
+    QVERIFY(fixture.prepared);
+    QSignalSpy opened(&fixture.window, &desktop::Window::bookOpened);
+    fixture.window.openBook(book);
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 10000);
+    auto *reader = fixture.window.readerWindow();
+    fixture.window.findChild<QComboBox *>("desktopScreenPicker")->setCurrentIndex(0);
+    QTRY_VERIFY(reader->readyForPresentation());
+    QVERIFY(fixture.press("readingPage"));
+    QTRY_VERIFY(fixture.visible("scrubberImage"));
+    const auto gate = holdEngine();
+    const auto release = qScopeGuard([gate] { gate->release.release(); });
+    QVERIFY(fixture.press("scrubberImage"));
+    QTRY_VERIFY(fixture.visible("imageViewer"));
+    QSignalSpy resized(reader->findChild<QTimer *>("viewportResizeTimer"), &QTimer::timeout);
+    fixture.window.resize(900, 700);
+    QTRY_COMPARE(resized.count(), 1);
+    gate->release.release();
+    QTRY_VERIFY(!fixture.state().value("busy").toBool());
+    QVERIFY(fixture.visible("imageViewer"));
+    QTRY_VERIFY(fixture.widget("imageCanvas")->property("imageReady").toBool());
 }
 
 // Checks the page-animation setting for each support value: availability, explanation, toggle and typography.
@@ -225,8 +377,9 @@ void DesktopTests::pageAnimationDarkMode()
     QFETCH(bool, dark);
     QFETCH(QJsonValue, preference);
     const bool initiallyEnabled = preference.toBool(false);
-    for (auto support : { PageAnimationSupport::Uncertain, PageAnimationSupport::Supported,
-                          PageAnimationSupport::Unavailable }) {
+    for (auto support :
+         { PageAnimationSupport::Uncertain, PageAnimationSupport::UncertainBothThemes,
+           PageAnimationSupport::Supported, PageAnimationSupport::Unavailable }) {
         auto light = std::make_shared<GestureLightState>();
         Fixture fixture(dark, false, false, true, false, false,
                         [support, light](ReaderHostServices &services) {

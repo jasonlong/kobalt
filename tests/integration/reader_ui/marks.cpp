@@ -1,9 +1,9 @@
 #include "reader_ui.h"
-#include "app/reader/panels/bookmark_list.h"
-#include "app/reader/panels/note_editor.h"
+#include "app/reader/annotations/bookmark_list.h"
+#include "app/reader/annotations/note_editor.h"
 #include "support/strings.h"
-#include "ui/controls/highlight_palette.h"
-#include "ui/controls/rows.h"
+#include "ui/controls/highlights/highlight_swatch.h"
+#include "ui/controls/rows/list_row.h"
 #include "ui/controls/text.h"
 #include "ui/style/fonts.h"
 #include "ui/style/look.h"
@@ -18,6 +18,9 @@
 #include <QPushButton>
 #include <QSet>
 #include <QTest>
+#include <QTextEdit>
+#include <QLineEdit>
+#include "reading/crosspoint.h"
 
 using namespace kobalt;
 
@@ -89,6 +92,21 @@ void ReaderUiTests::noteEditorPassageLines()
     for (int i = 0; i < 40; ++i)
         longPassage += QStringLiteral("the remarkable optimism of someone who had never ");
     QCOMPARE(lineCount(longPassage), 3);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    NoteEditor editor(&host, {}, "Add note", { "word", "Chapter", "shaded", "yellow", font }, {},
+                      crosspoint::policy);
+    auto *box = host.findChild<QTextEdit *>("noteText");
+    auto *warning = host.findChild<QLabel *>("noteError");
+    auto *save = host.findChild<QPushButton *>("noteSave");
+    QVERIFY(box && warning && save);
+    const QString limit(2048, QChar(0xe9));
+    box->setPlainText(limit);
+    QVERIFY(!warning->isVisible());
+    box->setPlainText(limit + "x");
+    QVERIFY(warning->isVisible() && save->isEnabled());
+    QCOMPARE(warning->text(), strings::get("crosspoint.size"));
+    box->setPlainText(limit);
+    QVERIFY(!warning->isVisible());
 }
 
 void ReaderUiTests::marksSortingAndAnnotationRows_data()
@@ -200,6 +218,22 @@ void ReaderUiTests::marksSortingAndAnnotationRows()
     pinned.pinIcon = "map";
     list.showBookmarks({ pinned, b });
     checkNames("bookmark", "bookmarkMore", pinned.pinName, strings::get("bookmarks.actions"));
+    list.canSyncPinName = [](const QString &name) { return crosspoint::policy.acceptsName(name); };
+    auto *more = list.findChild<QPushButton *>("bookmarkMore0");
+    QVERIFY(more);
+    more->click();
+    auto *modify = owner.findChild<QPushButton *>("bookmarkPin");
+    QVERIFY(modify);
+    modify->click();
+    auto *input = owner.findChild<QLineEdit *>("pinName");
+    auto *warning = owner.findChild<QLabel *>("pinSyncWarning");
+    auto *cancel = owner.findChild<QPushButton *>("pinCancel");
+    QVERIFY(input && warning && cancel);
+    input->setText(QString(65, QChar(0xe9)));
+    QVERIFY(warning->isVisible());
+    input->setText(QString(64, QChar(0xe9)));
+    QVERIFY(!warning->isVisible());
+    cancel->click();
     list.showAnnotations({ c, b, a });
     QCoreApplication::processEvents();
     QCOMPARE(row()->grab().toImage(), annotationImage);
@@ -314,10 +348,47 @@ void ReaderUiTests::marksSortingAndAnnotationRows()
             list.findChild<QPushButton *>("bookmarkListNext")->click();
     }
     QCOMPARE(visited.size(), many.size());
+    // Two named bookmarks share the current page beyond the first list screen.
+    auto shared = many;
+    shared[22].current = shared[23].current = true;
+    shared[22].pinName = "Index";
+    shared[23].pinName = "Glossary";
+    shared[22].localId = "index-id";
+    shared[23].localId = "glossary-id";
+    shared[23].pinIcon = "star";
+    shared[23].position = shared[22].position;
+    shared[23].page = shared[22].page;
+    list.showBookmarks(shared);
+    list.revealCurrentBookmark();
+    auto *target = list.findChild<QPushButton *>("bookmarkMore22");
+    QVERIFY(target && target->isVisible());
+    // The later item comes first on a shared page because its sourceOrder is 0.
+    QVERIFY(target->accessibleName().contains("Glossary"));
+    QString requested;
+    list.pinRequested = [&](const QString &id, const QString &name, const QString &icon) {
+        if (name.isEmpty() && icon.isEmpty())
+            requested = id;
+        return true;
+    };
+    target->click();
+    auto *unpinTarget = owner.findChild<QPushButton *>("bookmarkUnpin");
+    QVERIFY(unpinTarget && unpinTarget->isVisible());
+    unpinTarget->click();
+    QCOMPARE(requested, QString("glossary-id"));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    requested.clear();
+    list.removeRequested = [&](const QString &id) { requested = id; };
+    target->click();
+    auto *removeTarget = owner.findChild<QPushButton *>("bookmarkDelete");
+    QVERIFY(removeTarget && removeTarget->isVisible());
+    removeTarget->click();
+    QCOMPARE(requested, QString("glossary-id"));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     // Sorting moves this short middle row without changing its contents
     // or height, because the preceding long row becomes a short row.
     a.page = 0;
     b.page = 1;
+    b.localId = "second-id";
     c.page = 2;
     auto d = a;
     d.position = "fourth";
@@ -363,7 +434,7 @@ void ReaderUiTests::marksSortingAndAnnotationRows()
                     QVERIFY(remove && remove->isVisible());
                     remove->click();
                 }
-                QCOMPARE(removed, QString("second"));
+                QCOMPARE(removed, annotations ? QString("second") : QString("second-id"));
             }
         }
     }
@@ -464,14 +535,21 @@ void ReaderUiTests::annotationDetailsOnlyLoadVisiblePage()
                 + QStringLiteral(" A long quotation with enough words to fill two lines. ")
                           .repeated(6);
     };
-    list.annotationDetails = [&](const QStringList &ids, QVector<BookmarkRow> *details) {
+    list.annotationDetails = [&](const QStringList &ids, QVector<BookmarkRow> &details) {
         requests.append(ids);
-        for (const auto &id : ids) {
-            BookmarkRow row;
-            row.position = wrongId ? "wrong-id" : id;
+        if (details.size() != ids.size())
+            return false;
+        for (int i = 0; i < ids.size(); ++i) {
+            auto &row = details[i];
+            const auto &id = ids[i];
+            if (row.position != id || row.page != id.toInt())
+                return false;
+            if (wrongId)
+                row.position = "wrong-id";
             row.chapter = "Chapter " + id;
             row.excerpt = excerpt(id);
-            details->append(row);
+            row.style.clear();
+            row.color.clear();
         }
         return !fail;
     };
@@ -504,8 +582,7 @@ void ReaderUiTests::annotationDetailsOnlyLoadVisiblePage()
     auto *firstRow = static_cast<ui::ListRow *>(list.findChild<QWidget *>("annotation0"));
     QVERIFY(firstRow);
     QCOMPARE(firstRow->detailLabel()->text(), excerpt("0"));
-    // Hydration must preserve the compact row's appearance, not the default
-    // style and color in the returned detail record.
+    // The compact row still supplies the style and color when details omit them.
     BookmarkList full(&owner);
     full.setGeometry(list.geometry());
     auto complete = compact.first();

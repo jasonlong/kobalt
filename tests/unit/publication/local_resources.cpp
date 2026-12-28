@@ -1,97 +1,21 @@
 #include "check.h"
+#include "open_descriptor.h"
+#include "zip_fixture.h"
+#include "publication/book_provider.h"
 #include "publication/local_resources.h"
 #include "publication/publication.h"
 #include "support/strings.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 #include <QtEndian>
 
 #include <thread>
 
-#include <zlib.h>
-
 using namespace kobalt;
-
-namespace {
-void u16(QByteArray &bytes, quint16 value)
-{
-    value = qToLittleEndian(value);
-    bytes.append(reinterpret_cast<const char *>(&value), 2);
-}
-
-void u32(QByteArray &bytes, quint32 value)
-{
-    value = qToLittleEndian(value);
-    bytes.append(reinterpret_cast<const char *>(&value), 4);
-}
-
-QByteArray zip(const QMap<QString, QByteArray> &files, bool deflated = false, bool badCrc = false)
-{
-    QByteArray bytes, directory;
-    for (auto it = files.cbegin(); it != files.cend(); ++it) {
-        const auto name = it.key().toUtf8(), data = it.value();
-        QByteArray packed = data;
-        if (deflated) {
-            z_stream stream{};
-            require(deflateInit2(&stream, 1, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK,
-                    "deflate init");
-            packed.resize(compressBound(data.size()));
-            stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.constData()));
-            stream.avail_in = data.size();
-            stream.next_out = reinterpret_cast<Bytef *>(packed.data());
-            stream.avail_out = packed.size();
-            require(deflate(&stream, Z_FINISH) == Z_STREAM_END, "deflate fixture");
-            packed.resize(stream.total_out);
-            deflateEnd(&stream);
-        }
-        const quint32 offset = bytes.size();
-        const auto crc = crc32(0, reinterpret_cast<const Bytef *>(data.constData()), data.size())
-                ^ (badCrc && it.key() == "data.bin" ? 1U : 0U);
-        u32(bytes, 0x04034b50);
-        u16(bytes, 20);
-        u16(bytes, 0);
-        u16(bytes, deflated ? 8 : 0);
-        u32(bytes, 0);
-        u32(bytes, crc);
-        u32(bytes, packed.size());
-        u32(bytes, data.size());
-        u16(bytes, name.size());
-        u16(bytes, 0);
-        bytes += name;
-        bytes += packed;
-        u32(directory, 0x02014b50);
-        u16(directory, 20);
-        u16(directory, 20);
-        u16(directory, 0);
-        u16(directory, deflated ? 8 : 0);
-        u32(directory, 0);
-        u32(directory, crc);
-        u32(directory, packed.size());
-        u32(directory, data.size());
-        u16(directory, name.size());
-        u16(directory, 0);
-        u16(directory, 0);
-        u16(directory, 0);
-        u16(directory, 0);
-        u32(directory, 0);
-        u32(directory, offset);
-        directory += name;
-    }
-    const quint32 offset = bytes.size();
-    bytes += directory;
-    u32(bytes, 0x06054b50);
-    u16(bytes, 0);
-    u16(bytes, 0);
-    u16(bytes, files.size());
-    u16(bytes, files.size());
-    u32(bytes, directory.size());
-    u32(bytes, offset);
-    u16(bytes, 0);
-    return bytes;
-}
-} // namespace
 
 int main(int argc, char **argv)
 {
@@ -108,7 +32,8 @@ int main(int argc, char **argv)
                                        QByteArray(3 * ResourceCache::blockBytes + 9, 'a') } };
     auto write = [&](bool compressed = false, bool badCrc = false) {
         QFile file(path);
-        const auto bytes = zip(files, compressed, badCrc);
+        const auto bytes = test::zipFixture::zip(
+                files, badCrc ? QStringLiteral("data.bin") : QString(), compressed);
         require(file.open(QIODevice::WriteOnly | QIODevice::Truncate)
                         && file.write(bytes) == bytes.size(),
                 "write EPUB");
@@ -120,16 +45,123 @@ int main(int argc, char **argv)
         }
         return result;
     };
+    const auto &registry = BookProviders::builtIn();
+    const BookRequest request{ path, "book" };
+    const auto *epub = registry.resolve(request);
+    require(epub && epub->id == "epub" && registry.resolve({ "title.EPUB3" }) == epub
+                    && registry.resolve({ "no-extension", "id", "application/x-kobo-epub+zip" })
+                            == epub,
+            "resolve EPUB by extension or media type");
+    require(!registry.resolve({ "title.txt" }) && !registry.resolve({ "title.mdown" })
+                    && !registry.resolve({ "title.mkd" })
+                    && !registry.resolve({ path, {}, "application/pdf" })
+                    && !registry.resolve({ path, {}, {}, BookAccess::Native }),
+            "unknown, different media type and native-only requests stay unsupported");
+    require(!epub->open(request, nullptr, nullptr), "recognized but missing file fails to open");
+    const BookRequest note{ directory.filePath("note.MaRkDoWn") };
+    const auto *markdown = registry.resolve(note);
+    require(markdown && markdown->id == "markdown" && registry.resolve({ "note.MD" }) == markdown
+                    && registry.extensions().contains("markdown")
+                    && registry.extensions().contains("md")
+                    && !registry.resolve({ note.path, {}, "application/pdf" })
+                    && !registry.resolve({ note.path, {}, {}, BookAccess::Native }),
+            "Markdown must match only local files by suffix");
+    const auto save = [&](const QByteArray &text) {
+        QFile file(note.path);
+        require(file.open(QIODevice::WriteOnly) && file.write(text) == text.size(),
+                "write Markdown");
+    };
+    for (const auto &invalid : { QByteArray(), QByteArray(" \r\n"), QByteArray("a\0b", 3),
+                                 QByteArray("\xff\xfe"), QByteArray(10 * 1024 * 1024 + 1, 'a') }) {
+        save(invalid);
+        require(!markdown->open(note, nullptr, nullptr), "invalid Markdown was accepted");
+    }
+    save("\xef\xbb\xbf# Hi");
+    BookInspection inspected;
+    auto endpoint = markdown->open(note, &inspected, nullptr);
+    require(endpoint && endpoint->active() && !endpoint->port(), "open a short UTF-8 note");
+    auto access = std::make_shared<SourceLease>();
+    auto factory = endpoint->resources(access);
+    endpoint.reset();
+    auto noteResources = factory(inspected.publication.sizes(), {}, {});
+    require(noteResources && noteResources->format() == ResourceCache::Format::Markdown
+                    && noteResources->fresh()->format() == ResourceCache::Format::Markdown
+                    && noteResources->readBounded("note.MaRkDoWn", 4) == "# Hi"
+                    && !noteResources->contains("../other.md")
+                    && !noteResources->contains("https://example.org/image.png"),
+            "a Markdown provider supplies only its named document");
+    save("# Ho");
+    BookInspection changed;
+    require(markdown->open(note, &changed, nullptr)
+                    && changed.publication.fingerprint() != inspected.publication.fingerprint(),
+            "a same-length Markdown change kept the old cache key");
+    access->revoke();
+    require(noteResources->fresh()->readBounded("note.MaRkDoWn", 4).isEmpty(),
+            "a revoked Markdown source still returned its text");
+
+    // Once inspected, reading the first member must not visit the directory again.
+    class Archive : public QBuffer
+    {
+    public:
+        qint64 limit = 0;
+
+        qint64 readData(char *data, qint64 length) override
+        {
+            if (limit && pos() + length > limit)
+                return -1;
+            return QBuffer::readData(data, length);
+        }
+    } archive;
+
+    archive.setData(test::zipFixture::zip(files));
+    require(archive.open(QIODevice::ReadOnly | QIODevice::Unbuffered), "open test archive");
+    ZipResourceIndex index;
+    Publication publication;
+    require(publication.inspect(archive, nullptr, nullptr, &index), "inspect test archive");
+    archive.limit = archive.size() - 22;
+    ZipResource stream;
+    require(stream.open(archive, "mimetype", index) && stream.next() == files["mimetype"]
+                    && stream.finished() && stream.valid(),
+            "first resource reread the archive trailer");
     auto rejected = std::make_shared<std::atomic_bool>(false);
+    // Linux FAT can assign a new inode after the last descriptor closes.
+    write();
+    {
+        auto source = epub->open(request, nullptr, nullptr);
+        require(bool(source), "open publication for descriptor check");
+        auto cache = source->resources(std::make_shared<SourceLease>())(sizes(), {}, rejected);
+        source.reset();
+        const int fd = test::openDescriptor(path);
+        require(fd >= 0, "resource cache lost the inspected inode between reads");
+        require(test::closeOnExec(fd), "Do not pass the publication to a child process");
+        cache.reset();
+        struct stat current{};
+        require(::fstat(fd, &current) == -1, "closed publication retained its descriptor");
+    }
     for (bool compressed : { false, true }) {
         write(compressed);
-        auto source = native::openLocalPublication(path);
+        BookInspection inspection;
+        auto source = epub->open(request, &inspection, nullptr);
+        require(inspection.path == path && inspection.publication.sizes() == sizes(),
+                "inspection belongs to the selected source");
         require(source && source->active() && source->port() == 0,
                 "Local publication created a network endpoint");
         auto lease = std::make_shared<SourceLease>();
-        auto factory = source->resources(lease);
+        auto reopened = epub->open(request, &inspection, nullptr);
+        require(reopened && !inspection.index.empty(), "reuse the opening's checked directory");
+        auto factory = reopened->resources(lease);
         std::thread worker([&] {
             auto cache = factory(sizes(), "sans-serif", rejected);
+            {
+                ResourceCache::ReadBatch batch;
+                require(cache->readOptional("mimetype", 100, &batch) == files["mimetype"]
+                                && batch.archive.isOpen(),
+                        "A batch did not open the archive");
+                const int handle = batch.archive.handle();
+                require(cache->readOptional("book.opf", 100, &batch) == files["book.opf"]
+                                && batch.archive.handle() == handle,
+                        "A second member could not use the same archive");
+            }
             require(cache->readBounded("data.bin", ResourceCache::budgetBytes) == files["data.bin"],
                     "Block read differs");
             const auto requests = cache->statistics()["requests"].toInt();
@@ -147,8 +179,38 @@ int main(int argc, char **argv)
                     "Revocation allowed cached bytes to be read");
         });
         worker.join();
+        auto batchCache =
+                reopened->resources(std::make_shared<SourceLease>())(sizes(), {}, rejected);
+        ResourceCache::ReadBatch batch;
+        require(batchCache->readOptional("mimetype", 100, &batch) == files["mimetype"],
+                "Cannot start a scan before replacement");
+        require(QFile::rename(path, path + ".original"), "move inspected file");
+        require(QFile::copy(path + ".original", path), "replace with identical bytes");
+        require(batchCache->readOptional("book.opf", 100, &batch).isNull(),
+                "A batch accepted an archive replaced during the scan");
+        require(!epub->open(request, &inspection, nullptr), "accepted a replaced archive");
+        require(!stream.open(path, "mimetype", inspection.index),
+                "reindexed a replacement after publication inspection");
+        require(QFile::remove(path + ".original"), "remove original test file");
     }
     write();
+    {
+        // Moving the parent leaves the open file's change time untouched.
+        QDir root(directory.path());
+        const auto nested = root.filePath("shelf/book.epub");
+        require(root.mkdir("shelf") && QFile::copy(path, nested), "Create nested EPUB");
+        auto source = epub->open({ nested, "nested" }, nullptr, nullptr);
+        require(bool(source), "Inspect nested EPUB");
+        auto cache = source->resources(std::make_shared<SourceLease>())(sizes(), {}, rejected);
+        ResourceCache::ReadBatch batch;
+        require(cache->readOptional("mimetype", 100, &batch) == files["mimetype"],
+                "Open nested archive");
+        require(root.rename("shelf", "previous") && root.mkdir("shelf")
+                        && QFile::copy(path, nested),
+                "Replace parent with an identical book");
+        require(cache->readOptional("book.opf", 100, &batch).isNull(),
+                "Batch kept reading a book under a renamed parent");
+    }
     {
         auto lease = std::make_shared<SourceLease>();
         lease->cancel();
@@ -208,6 +270,11 @@ int main(int argc, char **argv)
                 localResourceFactory(path, std::make_shared<SourceLease>())(sizes(), {}, rejected);
         require(cache->size("data.bin") < 0 && cache->failure() == ResourceCache::Failure::Transfer,
                 "Invalid resource CRC was accepted");
+        ResourceCache::ReadBatch batch;
+        require(cache->fresh()
+                        ->readOptional("data.bin", ResourceCache::budgetBytes, &batch)
+                        .isNull(),
+                "A batch accepted an invalid resource CRC");
     }
     strings::showKeys(false);
     const auto xmlError = strings::get("error.publication_package_xml_is_invalid");

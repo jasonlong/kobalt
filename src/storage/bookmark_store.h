@@ -16,6 +16,9 @@ struct Bookmark
     QDateTime created; // UTC.
     QString name = {}, icon = {};
 
+    // SQLite identity survives a position edit. It is not part of bookmark content.
+    QString localId = {};
+
     bool pinned() const { return !icon.isEmpty(); }
 
     bool operator==(const Bookmark &other) const
@@ -39,13 +42,16 @@ public:
     // The folder name for a book, or an empty string when it has no stable key.
     static QString bookKey(const QString &identity, const QByteArray &fingerprint);
 
-    // An omitted database path uses kobalt.sqlite under root for standalone stores.
+    // An omitted database path uses kobalt.sqlite under root for local stores.
     BookmarkStore(QString root, QString identity, QByteArray fingerprint, QString title,
                   QString database = {});
     // Reads the book's folder. A sideloaded file that changed has a new
     // fingerprint; its bookmarks then come from the folder that last saw its
     // path, and the next save writes them to the new folder.
     bool load(QString *error = nullptr);
+
+    void setPairings(const AnnotationPairings &changes) { databaseState_.pairings = changes; }
+
     bool save(QString *error = nullptr);
 
     bool available() const { return !key_.isEmpty(); }
@@ -62,9 +68,8 @@ public:
 
     void setBookmarks(QVector<Bookmark> bookmarks);
 
-    // One bookmark per page: bookmarks whose `page` is the same become one,
-    // made by `atPage` from that page and the oldest creation date. Bookmarks
-    // whose position no longer resolves (page < 0) are kept unchanged.
+    // Merge unnamed, unpinned bookmarks on the same page at the page start
+    // with the oldest creation date. Keep named, pinned and unresolved positions.
     // Returns whether anything changed.
     bool merge(const std::function<int(const QString &)> &page,
                const std::function<Bookmark(int page, const QDateTime &created)> &atPage);

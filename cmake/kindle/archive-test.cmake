@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
 get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+include("${root}/tests/build/embedded_files.cmake")
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef suffix)
 set(fixture "${BUILD}/test-tmp/package-${suffix}")
 set(input "${fixture}/package")
 foreach(name bin/kobalt bin/kobalt-device-info bin/kobalt-power-bridge bin/kobalt-repaint bin/qt.conf
         plugins/platforms/libqkindle.so plugins/sqldrivers/libqsqlite.so
-        plugins/tls/libqopensslbackend.so launcher/launch.sh launcher/supervisor.sh launcher/show-loading.sh
+        plugins/tls/libqopensslbackend.so launcher/launch.sh launcher/runtime.sh launcher/supervisor.sh launcher/show-loading.sh
         launcher/check-storage.sh launcher/check-model.sh licenses/Kobalt-MIT.txt
         lib/libQt6Core.so.6 lib/libQt6Gui.so.6 lib/libQt6Widgets.so.6 lib/libQt6Network.so.6
         lib/libQt6Sql.so.6 lib/libQt6Sensors.so.6 lib/libssl.so.3 lib/libcrypto.so.3
@@ -29,7 +30,7 @@ file(WRITE "${input}/kobalt/bin/unexpected-tool" "must not ship\n")
 file(WRITE "${fixture}/build_info.h" "constexpr auto kobaltCommit = \"123abcd\";\nconstexpr auto kobaltBuildNumber = \"12345\";\n#define KOBALT_COMMIT_MODIFIED 1\n")
 
 function(archive succeeds)
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env CI=1 "${CMAKE_COMMAND}" "-DBUILD=${fixture}" -P "${CMAKE_CURRENT_LIST_DIR}/archive.cmake"
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env CI=1 "${CMAKE_COMMAND}" "-DBUILD=${fixture}" ${ARGN} -P "${CMAKE_CURRENT_LIST_DIR}/archive.cmake"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE output)
     if(succeeds AND NOT result EQUAL 0)
         message(FATAL_ERROR "Archive failed: ${output}")
@@ -41,6 +42,33 @@ endfunction()
 file(COPY "${input}" "${fixture}/build_info.h" DESTINATION "${fixture}-softfp")
 file(WRITE "${fixture}-softfp/package/kobalt/launcher/target" "kindle-softfp\n")
 file(WRITE "${fixture}-softfp/package/kobalt/bin/kobalt" "soft-float fixture\n")
+
+file(WRITE "${input}/device-eval" "")
+archive(FALSE)
+archive(FALSE -DEVAL=ON)
+file(WRITE "${fixture}-softfp/package/device-eval" "")
+# A runtime without the scenario player cannot become an evaluation package.
+archive(FALSE -DEVAL=ON)
+foreach(runtime "${input}" "${fixture}-softfp/package")
+    file(RENAME "${runtime}/kobalt/bin/kobalt" "${runtime}/normal-reader")
+    file(WRITE "${runtime}/kobalt/bin/kobalt" "the host cannot report whether the reader is busy\nthe sync server has no progress\n:/eval/tools/eval/scenarios.json\n")
+endforeach()
+# A catalog path in the code does not embed the evaluation resources.
+archive(FALSE -DEVAL=ON)
+foreach(runtime "${input}" "${fixture}-softfp/package")
+    append_embedded_files("${runtime}/kobalt/bin/kobalt" scenarios.json
+        kobalt-benchmark.kepub.epub kobalt-validation.ifo kobalt-validation.idx kobalt-validation.dict)
+endforeach()
+archive(TRUE -DEVAL=ON)
+if(NOT EXISTS "${fixture}/Kobalt-kindle-eval.zip" OR EXISTS "${fixture}/Kobalt-kindle-universal.zip")
+    message(FATAL_ERROR "Evaluation runtimes must only produce the evaluation ZIP")
+endif()
+file(REMOVE "${input}/device-eval" "${fixture}-softfp/package/device-eval")
+# Without its marker file, the same runtime must not become a normal package.
+archive(FALSE)
+foreach(runtime "${input}" "${fixture}-softfp/package")
+    file(RENAME "${runtime}/normal-reader" "${runtime}/kobalt/bin/kobalt")
+endforeach()
 
 # A dirty incremental install must not leak profiles, logs or extra binaries.
 archive(TRUE)
@@ -56,6 +84,10 @@ if(NOT EXISTS "${fixture}/extracted/kobalt/launcher/show-loading.sh"
     message(FATAL_ERROR "The Kindle scriptlet needs the loading screen helper and splash image")
 endif()
 file(READ "${fixture}/extracted/Kobalt-build.json" metadata)
+string(JSON trial GET "${metadata}" readerTrial)
+if(trial)
+    message(FATAL_ERROR "The regular archive is marked as a trial")
+endif()
 string(JSON experimental GET "${metadata}" experimental)
 string(JSON modified GET "${metadata}" modified)
 string(JSON revision GET "${metadata}" commit)
@@ -69,6 +101,18 @@ file(READ "${fixture}/extracted/documents/Kobalt.sh" scriptlet)
 if(NOT scriptlet MATCHES "# Name: Kobalt\n# Icon: /mnt/us/kobalt/launcher/kobalt-cover\\.png"
         OR NOT EXISTS "${fixture}/extracted/kobalt/launcher/kobalt-cover.png")
     message(FATAL_ERROR "Missing Kobalt Library entry or cover")
+endif()
+# A manual reassembly must still identify the private build.
+foreach(runtime "${input}" "${fixture}-softfp/package")
+    file(WRITE "${runtime}/kobalt/assets/manifest.json" [=[{"version":"test","readerTrial":true}]=])
+endforeach()
+archive(TRUE)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${zip}" Kobalt-build.json
+    WORKING_DIRECTORY "${fixture}/extracted" COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${fixture}/extracted/Kobalt-build.json" metadata)
+string(JSON trial GET "${metadata}" readerTrial)
+if(NOT trial)
+    message(FATAL_ERROR "Missing local trial provenance")
 endif()
 # Regeneration must replace the archive checksum as well as the archive.
 archive(TRUE)

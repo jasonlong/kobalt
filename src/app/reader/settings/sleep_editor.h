@@ -1,6 +1,6 @@
 #pragma once
 #include "render/sleep_frame.h"
-#include "ui/controls/panels.h"
+#include "ui/controls/panel.h"
 
 #include <QCache>
 #include <QHash>
@@ -10,17 +10,16 @@
 #include <QVector>
 #include <functional>
 
-class QLabel;
 class QPushButton;
 
 namespace kobalt::ui {
 class CellButton;
 class DescribedOption;
-class InterfaceLabel;
 } // namespace kobalt::ui
 
 namespace kobalt::reader {
 class SleepEditorPreview;
+class SleepStepLabel;
 
 // One full-screen page for two jobs, so moving a status works the same in
 // both. The Custom editor chooses a backdrop and a status for sleep and for
@@ -39,6 +38,7 @@ public:
         sleep::Look preset{};
         // Arrange only: the position belongs to the open book.
         bool bookOnly = false;
+        bool bookAvailable = true;
         // Text and theme for the preview, as the gallery draws it.
         sleep::Snapshot sample{};
         QSize screen{};
@@ -50,8 +50,9 @@ public:
     ~SleepEditor() override;
 
     void setImages(const QImage &cover, const QImage &page, const QImage &overlay);
-    // A cover that finished decoding after the editor opened.
+    // Images that finished decoding after the editor opened.
     void setCover(const QImage &cover);
+    void setOverlay(const QImage &overlay);
     // The files in the wallpaper folders, sorted.
     void setWallpapers(const QStringList &names);
     // A decoded wallpaper; an empty name is the random one.
@@ -100,8 +101,7 @@ private:
     SleepEditorPreview *preview_ = nullptr;
     QWidget *stateRow_ = nullptr;
     QPushButton *sleepingTab_ = nullptr, *poweredOffTab_ = nullptr;
-    ui::InterfaceLabel *backdropValue_ = nullptr, *backdropCount_ = nullptr;
-    ui::InterfaceLabel *statusValue_ = nullptr, *statusCount_ = nullptr;
+    SleepStepLabel *backdropValue_ = nullptr, *statusValue_ = nullptr;
     ui::DescribedOption *same_ = nullptr, *bookOnly_ = nullptr;
     ui::CellButton *done_ = nullptr, *help_ = nullptr;
 };
